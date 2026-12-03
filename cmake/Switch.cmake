@@ -11,7 +11,8 @@
 
 # switch-mesa, all static with references both ways (EGL holds the driver), then libnx, which
 # the toolchain adds last.
-target_link_libraries(gt3r PRIVATE "$<LINK_GROUP:RESCAN,EGL,GLESv2,glapi,drm_nouveau>")
+# (Plain flags: CMake has no RESCAN link group for this toolchain.)
+target_link_libraries(gt3r PRIVATE -Wl,--start-group EGL GLESv2 glapi drm_nouveau -Wl,--end-group)
 
 nx_generate_nacp(
   OUTPUT ${CMAKE_BINARY_DIR}/gt3r.nacp
