@@ -825,6 +825,10 @@ private:
         (void)offer; // Xbox: ANGLE is the only 3D renderer (App::init), so no others are offered
         const char* gpu_desc = "Automatic: OpenGL ES through ANGLE (Direct3D 11), the Xbox's only 3D renderer. "
                                "Off: 2D-only fallback.";
+#elif GT3R_SWITCH
+        (void)offer; // Switch: the console's OpenGL ES driver is the only 3D renderer (App::init)
+        const char* gpu_desc = "Automatic: OpenGL ES 3 through the console's driver, the Switch's only 3D "
+                               "renderer. Off: 2D-only fallback.";
 #elif defined(SDL_PLATFORM_WINDOWS)
         offer("gles", "OpenGL ES (ANGLE)", GlesKind::Angle);
         offer("gles_driver", "OpenGL ES (driver)", GlesKind::Driver);

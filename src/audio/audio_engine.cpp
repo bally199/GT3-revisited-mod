@@ -45,7 +45,7 @@ private:
 };
 
 // Xbox: gt3r.log names each step of opening the output (a start once stopped in here).
-#if GT3R_UWP
+#if GT3R_UWP || GT3R_SWITCH
 #define UWP_AUDIO_STEP(...) LOG_INFO("Audio: " __VA_ARGS__)
 #else
 #define UWP_AUDIO_STEP(...) ((void)0)

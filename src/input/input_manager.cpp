@@ -348,7 +348,7 @@ void InputManager::assign_devices() {
                         p.device = d.id;
                         break;
                     }
-#if GT3R_UWP
+#if GT3R_UWP || GT3R_SWITCH
                 // Xbox: a pad's name follows the console's language (a UK locale on a Dev Mode
                 // console reported it pseudo-localised), so a controller chosen by name can stop
                 // matching, and the console has a keyboard as far as SDL knows, so the menus'
@@ -513,7 +513,7 @@ std::string InputManager::describe(int player, const InputSource& src) const {
 void InputManager::handle_event(const SDL_Event& e) {
     switch (e.type) {
     case SDL_EVENT_JOYSTICK_ADDED:
-#if GT3R_UWP
+#if GT3R_UWP || GT3R_SWITCH
         { // gt3r.log: which pads the game sees (Xbox: none came through at first)
             const char* name = SDL_GetJoystickNameForID(e.jdevice.which);
             LOG_INFO("Controller connected: %s%s", name ? name : "?", SDL_IsGamepad(e.jdevice.which) ? " (gamepad)" : "");
@@ -544,7 +544,7 @@ void InputManager::handle_event(const SDL_Event& e) {
         }
         break;
     case SDL_EVENT_GAMEPAD_BUTTON_DOWN:
-#if GT3R_UWP
+#if GT3R_UWP || GT3R_SWITCH
         // gt3r.log: each pad button as the game receives it (Xbox: checking what arrives).
         LOG_INFO("Pad %u button %s", unsigned(e.gbutton.which),
                  SDL_GetGamepadStringForButton(SDL_GamepadButton(e.gbutton.button)));
@@ -942,7 +942,7 @@ void InputManager::update(double dt) {
 }
 
 void InputManager::set_force_feedback(int player, const ForceFeedbackState& state) {
-#if GT3R_UWP
+#if GT3R_UWP || GT3R_SWITCH
     { // gt3r.log: who drives the pad's motors (vibration in replays)
         static double last = -10;
         if (time_ - last > 2.0) last = time_, LOG_INFO("Force feedback: player %d", player + 1);
@@ -1045,7 +1045,7 @@ PadState merge_pads(const std::vector<PadState>& pads) {
 }
 
 void InputManager::set_rumble(int player, const PadRumble& r) {
-#if GT3R_UWP
+#if GT3R_UWP || GT3R_SWITCH
     if (r.large || r.small) { // gt3r.log: who drives the pad's motors (vibration in replays)
         static double last = -10;
         if (time_ - last > 2.0) last = time_, LOG_INFO("Rumble: player %d, %u / %u", player + 1, unsigned(r.large), unsigned(r.small));

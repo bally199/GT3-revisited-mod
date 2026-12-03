@@ -23,7 +23,7 @@ void RaceScreen::start(App& app, const Replay* replay) {
     lang_ = app.language();
     if (game::GtModeSession* gs = game::gt_mode_session()) imperial_ = gs->gt().data().units.mph;
     imperial_ = speed_unit().value_or(imperial_);
-#if GT3R_UWP
+#if GT3R_UWP || GT3R_SWITCH
     const char* reflections = "half";
 #else
     const char* reflections = "on";

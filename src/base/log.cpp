@@ -4,7 +4,10 @@
 
 #include <cstdio>
 
-#if GT3R_UWP
+#if GT3R_SWITCH
+#include "platform/switch_nx.h"
+#endif
+#if GT3R_UWP || GT3R_SWITCH
 #include <SDL3/SDL_filesystem.h>
 #include <SDL3/SDL_stdinc.h>
 
@@ -12,10 +15,10 @@
 #include <string>
 #endif
 
-#if GT3R_UWP
+#if GT3R_UWP || GT3R_SWITCH
 namespace {
 
-// Xbox: no console, and SDL's log goes to the debugger only, so every log line, SDL's own
+// Xbox, Switch: no console, and SDL's log goes to the debugger only, so every log line, SDL's own
 // included (video, render: why a GL context failed), is also written to gt3r.log in the user
 // data folder (LocalState; Device Portal's File explorer shows it), started afresh at each launch.
 SDL_LogOutputFunction g_default_output = nullptr;
@@ -30,10 +33,15 @@ void SDLCALL uwp_log_output(void* userdata, int category, SDL_LogPriority priori
     std::lock_guard<std::mutex> lock(mutex);
     if (!tried) {
         tried = true;
+#if GT3R_SWITCH
+        // (The SD card: sdmc:/switch/gt3r/gt3r.log.)
+        file = std::fopen((gt3r::platform::switch_data_dir() + "gt3r.log").c_str(), "w");
+#else
         if (char* dir = SDL_GetPrefPath("GT3Revisited", "GT3Revisited")) {
             file = std::fopen((std::string(dir) + "gt3r.log").c_str(), "w");
             SDL_free(dir);
         }
+#endif
     }
     if (!file) return;
     static const char* const kPriorities[] = {"", "TRACE", "VERBOSE", "DEBUG", "INFO", "WARN", "ERROR", "CRITICAL"};
@@ -82,7 +90,7 @@ void log_message(LogLevel level, const char* fmt, ...) {
     case LogLevel::Warn: prio = SDL_LOG_PRIORITY_WARN; break;
     case LogLevel::Error: prio = SDL_LOG_PRIORITY_ERROR; break;
     }
-#if GT3R_UWP
+#if GT3R_UWP || GT3R_SWITCH
     static UwpLogSetup setup; // the first log line installs the gt3r.log output
     (void)setup;
 #endif

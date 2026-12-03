@@ -1,3 +1,4 @@
+#include "platform/switch_nx.h"
 #include "game/gt_save.h"
 
 #include "base/file.h"
@@ -612,6 +613,10 @@ std::string user_data_dir() {
         if (dir.back() != '/' && dir.back() != '\\') dir += '/';
         return dir;
     }
+#if GT3R_SWITCH
+    // Switch: the game's folder on the SD card (there is no home folder for SDL to find).
+    return platform::switch_data_dir();
+#endif
 #if defined(SDL_PLATFORM_IOS)
     // iOS: the app's Documents, which the Files app and Finder show as GT3 Revisited
     // (UIFileSharingEnabled): mods and the disc image go in, screenshots and saves come out, as

@@ -1,0 +1,45 @@
+name: switch-nx
+
+# The Nintendo Switch homebrew build (docs/dev/SWITCH.md): gt3r.nro, made with devkitPro's
+# devkitA64 image (libnx, switch-mesa and the tools are in it). Runs on pushes to the switch-nx
+# branch that touch the code or the build, and by hand (Actions > switch-nx > Run workflow).
+# The artifact holds gt3r.nro, for sdmc:/switch/gt3r/ on the SD card.
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [switch-nx]
+    paths:
+      - 'src/**'
+      - 'cmake/**'
+      - 'CMakeLists.txt'
+      - 'packaging/switch/**'
+      - 'third_party/**'
+      - '.github/workflows/switch-nx.yml'
+
+concurrency:
+  group: switch-nx-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  nro:
+    runs-on: ubuntu-24.04
+    container: devkitpro/devkita64:latest
+    steps:
+      - uses: actions/checkout@v4
+      # (The checkout belongs to another user than the container's: git, which the build uses
+      # to fetch and patch SDL, refuses it otherwise.)
+      - name: Trust the checkout
+        run: git config --global --add safe.directory '*'
+      - name: Configure
+        run: >
+          cmake -S . -B build-switch -G Ninja
+          -DCMAKE_TOOLCHAIN_FILE=$DEVKITPRO/cmake/Switch.cmake
+          -DCMAKE_BUILD_TYPE=Release
+      - name: Build
+        run: cmake --build build-switch --target gt3r_nro
+      - uses: actions/upload-artifact@v4
+        with:
+          name: gt3r-switch
+          path: build-switch/gt3r.nro
+          if-no-files-found: error

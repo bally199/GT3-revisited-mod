@@ -13,7 +13,9 @@
 #else
 #include <arpa/inet.h>
 #include <fcntl.h>
+#if !GT3R_SWITCH
 #include <ifaddrs.h>
+#endif
 #include <netdb.h>
 #include <netinet/in.h>
 #include <sys/select.h>
@@ -292,7 +294,9 @@ bool UdpSocket::wait_readable(int timeout_ms) const {
 
 std::vector<std::string> local_addresses() {
     std::vector<std::string> out;
-#if !defined(_WIN32)
+#if GT3R_SWITCH
+    // Switch: libnx has no getifaddrs; the lobby then shows no LAN address of its own.
+#elif !defined(_WIN32)
     ifaddrs* list = nullptr;
     if (getifaddrs(&list) != 0) return out;
     for (ifaddrs* i = list; i; i = i->ifa_next) {

@@ -31,6 +31,11 @@ float auto_render_scale(int pixel_w, int pixel_h, bool mobile) {
     (void)pixel_w, (void)pixel_h, (void)mobile;
     return 1.5f;
 #endif
+#if GT3R_SWITCH
+    // Switch: the screen's own 720p, to start from (a Tegra X1; docs/dev/SWITCH.md).
+    (void)pixel_w, (void)pixel_h, (void)mobile;
+    return 1.0f;
+#endif
     if (!mobile || pixel_w <= 0 || pixel_h <= 0) return 1.0f;
     // Height of the letterboxed 16:9 game area.
     float lines = std::min(float(pixel_h), float(pixel_w) * 9.0f / 16.0f);
@@ -43,7 +48,14 @@ float dynamic_ceiling(int pixel_w, int pixel_h) {
     return std::clamp(float(kDynamicMaxLines) / lines, 0.5f, 1.0f);
 }
 
-int default_msaa(bool mobile) { return mobile ? 2 : 4; }
+int default_msaa(bool mobile) {
+#if GT3R_SWITCH
+    (void)mobile;
+    return 1; // (off, to start from: the GPU's time goes to the frame rate first)
+#else
+    return mobile ? 2 : 4;
+#endif
+}
 
 bool is_mobile() {
 #if defined(SDL_PLATFORM_ANDROID) || defined(SDL_PLATFORM_IOS)

@@ -309,8 +309,8 @@ private:
 #if GT3R_XR
         vr_ = app.xr() != nullptr;
 #endif
-#if GT3R_UWP
-        vr_ = true; // Xbox: the game's own keyboard, typed with the pad (App::init)
+#if GT3R_UWP || GT3R_SWITCH
+        vr_ = true; // Xbox, Switch: the game's own keyboard, typed with the pad (App::init)
 #endif
         if (app.vfs()) {
             db_.load(*app.vfs());

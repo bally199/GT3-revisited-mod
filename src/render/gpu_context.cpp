@@ -1,3 +1,4 @@
+#include "base/threads.h"
 #include "render/gpu_context.h"
 
 #include "base/file.h"
@@ -794,9 +795,13 @@ void GpuContext::prefetch_textures(const std::vector<TextureSource>& textures) {
             }
         }
     };
-    const unsigned n = std::clamp(std::thread::hardware_concurrency(), 1u, 8u);
+    const unsigned n = std::clamp(cpu_threads(), 1u, 8u);
     std::vector<std::thread> helpers;
-    for (unsigned k = 1; k < n && k < textures.size(); ++k) helpers.emplace_back(work);
+    for (unsigned k = 1; k < n && k < textures.size(); ++k)
+        helpers.emplace_back([&work, k] {
+            worker_thread_started(int(k) - 1);
+            work();
+        });
     work();
     for (std::thread& h : helpers) h.join();
 }

@@ -1132,7 +1132,7 @@ SDL_Renderer* gt3r_gl_CreateGPURenderer(SDL_GPUDevice* device, SDL_Window* windo
     device->ubo_ranges = false;
 #endif
     if (!device->ubo_ranges) glGenBuffers(2 * kSlots, &device->slot_ubo[0][0]);
-#if GT3R_UWP
+#if GT3R_UWP || GT3R_SWITCH
     device->timing = has_extension("GL_EXT_disjoint_timer_query");
     LOG_INFO("OpenGL ES: GPU timing %s", device->timing ? "on" : "unavailable");
 #endif

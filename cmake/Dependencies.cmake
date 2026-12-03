@@ -55,6 +55,17 @@ if(CMAKE_SYSTEM_NAME STREQUAL "WindowsStore")
   set(GT3R_FETCH_SDL ON)
   set(GT3R_SDL_SHARED ON)
 endif()
+# Nintendo Switch homebrew (docs/dev/SWITCH.md): SDL 3 has no backend for the open toolchain
+# (its own Switch port is for licensed developers), so the patch adds one: video through EGL on
+# the console's default window, audio out, the pads, threads on libnx.
+if(NINTENDO_SWITCH)
+  set(GT3R_SDL_PATCH_FILES ${CMAKE_CURRENT_LIST_DIR}/patches/sdl-switch.patch)
+  set(GT3R_FETCH_SDL ON)
+  set(GT3R_SDL_SHARED OFF)
+  set(SDL_TESTS OFF CACHE BOOL "" FORCE)
+  set(SDL_EXAMPLES OFF CACHE BOOL "" FORCE)
+  set(SDL_INSTALL OFF CACHE BOOL "" FORCE)
+endif()
 if(NOT GT3R_FETCH_SDL)
   find_package(SDL3 CONFIG QUIET)
 endif()

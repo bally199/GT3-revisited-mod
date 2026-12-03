@@ -122,6 +122,9 @@ std::string this_release_asset() {
 #if GT3R_UWP
     p = RvPlatform::Other; // no Xbox package: it is sideloaded (docs/dev/XBOX.md)
 #endif
+#if GT3R_SWITCH
+    p = RvPlatform::Other; // no Switch package in the releases (docs/dev/SWITCH.md)
+#endif
 #if GT3R_XR
     return release_asset(p, this_arch(), true);
 #else

@@ -1,3 +1,4 @@
+#include "base/threads.h"
 #include "menu/menu_scene.h"
 
 #include "base/log.h"
@@ -38,10 +39,14 @@ MenuScene MenuScene::load(ByteSpan data, std::string path) {
             }
         }
     };
-    const unsigned helpers = count < 8 ? 0 : std::min<unsigned>(std::clamp(std::thread::hardware_concurrency(), 1u, 8u) - 1, unsigned(count / 4));
+    const unsigned helpers = count < 8 ? 0 : std::min<unsigned>(std::clamp(cpu_threads(), 1u, 8u) - 1, unsigned(count / 4));
     std::vector<std::thread> threads;
     try {
-        for (unsigned k = 0; k < helpers; ++k) threads.emplace_back(work);
+        for (unsigned k = 0; k < helpers; ++k)
+            threads.emplace_back([&work, k] {
+                worker_thread_started(int(k));
+                work();
+            });
     } catch (const std::exception&) { // (no more threads: this one does the rest)
     }
     work();

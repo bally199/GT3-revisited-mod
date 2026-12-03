@@ -3,7 +3,7 @@ name: build
 on:
   push:
     # The Xbox port's working branch is built on the PC it is tested from (docs/dev/XBOX.md).
-    branches-ignore: [xbox-uwp]
+    branches-ignore: [xbox-uwp, switch-nx] # (switch-nx: .github/workflows/switch-nx.yml)
   pull_request:
   workflow_dispatch: # also builds the release packages
 

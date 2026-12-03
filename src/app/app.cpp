@@ -19,6 +19,7 @@
 #include "platform/ios_files.h"
 #include "platform/music_folder.h"
 #include "platform/recent_discs.h"
+#include "platform/switch_nx.h"
 #include "platform/render_scale.h"
 #include "platform/mac_layer.h"
 #include "video/movie_player.h"
@@ -46,8 +47,8 @@
 #include <SDL3/SDL_loadso.h>
 SDL_WindowFlags gt3r_gl_window_flags(); // render/gpu_gles.cpp
 #endif
-// Xbox: gt3r.log names each startup step (no debugger to see where a start stops).
-#if GT3R_UWP
+// Xbox, Switch: gt3r.log names each startup step (no debugger to see where a start stops).
+#if GT3R_UWP || GT3R_SWITCH
 #define UWP_STEP(name) LOG_INFO("Startup: %s", name)
 #else
 #define UWP_STEP(name) ((void)0)
@@ -93,9 +94,9 @@ bool App::init(int argc, char** argv) {
     // own (app/text_keyboard.h), so SDL doesn't ask for it.
     SDL_SetHint(SDL_HINT_ENABLE_SCREEN_KEYBOARD, "0");
 #endif
-#if GT3R_UWP
-    // Xbox: text (online session codes) is typed on the game's own pad keyboard, as in VR,
-    // rather than the system's, which covers the screen.
+#if GT3R_UWP || GT3R_SWITCH
+    // Xbox, Switch: text (online session codes) is typed on the game's own pad keyboard, as in
+    // VR, rather than the system's.
     SDL_SetHint(SDL_HINT_ENABLE_SCREEN_KEYBOARD, "0");
 #endif
     // iOS: the audio session games have (the system's default for apps): silent with the Ring /
@@ -128,6 +129,13 @@ bool App::init(int argc, char** argv) {
     // data beside it (handy for USB sticks); otherwise use the OS location
     // (GT3R_DATA_DIR overrides both; game::user_data_dir, shared with the saves).
     data_dir_ = game::user_data_dir();
+#if GT3R_SWITCH
+    platform::switch_start();
+    LOG_INFO("Switch: %s", platform::switch_describe().c_str());
+    if (platform::switch_applet_mode())
+        LOG_WARN("Switch: launched from the album, which leaves the game too little memory: hold R while "
+                 "starting any installed game to open the homebrew menu with all of it");
+#endif
     SDL_CreateDirectory(data_dir_.c_str());
     SDL_CreateDirectory(mods_dir().c_str());
     config_path_ = data_dir_ + "config.ini";
@@ -152,10 +160,10 @@ bool App::init(int argc, char** argv) {
     // [video] fullscreen = on at start), leaving no way out but F11.
     SDL_SetHint(SDL_HINT_VIDEO_MAC_FULLSCREEN_MENU_VISIBILITY, "1");
     SDL_WindowFlags win_flags = SDL_WINDOW_RESIZABLE | SDL_WINDOW_HIGH_PIXEL_DENSITY;
-#if defined(SDL_PLATFORM_ANDROID) || defined(SDL_PLATFORM_IOS) || GT3R_UWP
-    win_flags |= SDL_WINDOW_FULLSCREEN; // immersive: hide system bars (Xbox: the whole TV)
+#if defined(SDL_PLATFORM_ANDROID) || defined(SDL_PLATFORM_IOS) || GT3R_UWP || GT3R_SWITCH
+    win_flags |= SDL_WINDOW_FULLSCREEN; // immersive: hide system bars (Xbox, Switch: the whole screen)
 #endif
-#if !defined(SDL_PLATFORM_ANDROID) && !defined(SDL_PLATFORM_IOS) && !GT3R_UWP
+#if !defined(SDL_PLATFORM_ANDROID) && !defined(SDL_PLATFORM_IOS) && !GT3R_UWP && !GT3R_SWITCH
     // [video] fullscreen = on | off (desktop; F11 and the Settings screen change it)
     if (to_lower(config_.get("video", "fullscreen").value_or("off")) == "on") win_flags |= SDL_WINDOW_FULLSCREEN;
 #endif
@@ -215,6 +223,11 @@ bool App::init(int argc, char** argv) {
     gpu_opts.gles = true;
     gpu_opts.angle = true;
 #endif
+#if GT3R_SWITCH
+    // Switch: OpenGL ES 3 from the console's own driver (switch-mesa) is the only 3D renderer.
+    gpu_opts.gles = true;
+    gpu_opts.angle = false;
+#endif
     gpu_opts.msaa = platform::default_msaa(platform::is_mobile());
     if (auto v = config_.get("video", "msaa")) gpu_opts.msaa = std::atoi(v->c_str());
     if (auto v = config_.get("video", "anisotropy")) gpu_opts.anisotropy = std::atoi(v->c_str());
@@ -257,7 +270,7 @@ bool App::init(int argc, char** argv) {
     // [video] program_cache: on / off (default: on for the Xbox, where linking the 3D programs
     // held the first race's loading up by 1.7 s; off elsewhere).
     {
-#if GT3R_UWP
+#if GT3R_UWP || GT3R_SWITCH
         const char* fallback = "on";
 #else
         const char* fallback = "off";
@@ -388,6 +401,14 @@ bool App::init(int argc, char** argv) {
     UWP_STEP("disc");
     if (!disc_path.empty()) last_error_ = open_disc(disc_path);
     else open_saved_disc(config_.get("game", "disc").value_or(""));
+#if GT3R_SWITCH
+    // Switch: with no disc remembered (or it is gone), the first image found on the card.
+    if (!disc_ && disc_path.empty())
+        for (const std::string& found : platform::switch_find_discs()) {
+            last_error_ = open_disc(found);
+            if (disc_) break;
+        }
+#endif
     // --dump-all: every texture, menu image and font atlas into the data folder's dumps (the
     // texture tour), then exit (status 1 when that cannot run): for making HD packs on a PC
     // (packaging/xbox-setup), with GT3R_DATA_DIR naming the folder.
@@ -566,6 +587,12 @@ std::vector<std::string> App::recent_discs() const {
     // Configs from before the recent list: the remembered disc is the first entry.
     if (list.empty())
         if (auto d = config_.get("game", "disc"); d && !d->empty()) list.push_back(*d);
+#if GT3R_SWITCH
+    // Switch: no file dialog, so the disc images found in the game's folder and the SD card's
+    // root are offered with the recent ones.
+    for (const std::string& found : platform::switch_find_discs())
+        if (std::find(list.begin(), list.end(), found) == list.end()) list.push_back(found);
+#endif
     return list;
 }
 
@@ -895,7 +922,7 @@ std::string App::movie_dump_status() const {
 }
 
 bool App::replay_30fps() const {
-#if GT3R_UWP
+#if GT3R_UWP || GT3R_SWITCH
     const char* fallback = "on";
 #else
     const char* fallback = "off";
@@ -1842,6 +1869,9 @@ bool App::save_folder_reachable() const {
 bool App::show_song() const { return to_lower(config_.get("music", "show_song").value_or("on")) != "off"; }
 
 void App::shutdown() {
+#if GT3R_SWITCH
+    platform::switch_stop();
+#endif
     music_.cancel(); // a folder scan's thread reads files through SDL
     menu::MenuRenderer::set_image_pack({}); // (they refer to this App)
     menu::MenuRenderer::stop_loader();

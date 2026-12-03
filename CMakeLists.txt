@@ -25,6 +25,14 @@ if(CMAKE_SYSTEM_NAME STREQUAL "WindowsStore")
 else()
   set(GT3R_UWP OFF)
 endif()
+# Nintendo Switch homebrew: devkitPro's toolchain file (docs/dev/SWITCH.md). Only the game.
+if(NINTENDO_SWITCH)
+  set(GT3R_SWITCH ON)
+  set(GT3R_BUILD_TOOLS OFF CACHE BOOL "" FORCE)
+  set(GT3R_BUILD_TESTS OFF CACHE BOOL "" FORCE)
+else()
+  set(GT3R_SWITCH OFF)
+endif()
 
 if(IOS)
   # The warnings are the flags below, as on every platform, not Xcode's iOS defaults on top
@@ -76,10 +84,13 @@ endif()
 if(GT3R_UWP)
   target_compile_definitions(gt3r_engine PUBLIC GT3R_UWP=1)
 endif()
+if(GT3R_SWITCH)
+  target_compile_definitions(gt3r_engine PUBLIC GT3R_SWITCH=1)
+endif()
 # The OpenGL ES 3.0 renderer (src/render/gpu_gles.*, docs/dev/RENDERING.md "OpenGL ES"): the
 # fallback for PCs whose GPU SDL_GPU has no backend for (no Vulkan). It compiles to nothing
 # without GT3R_GLES.
-if(WIN32 OR (UNIX AND NOT APPLE AND NOT ANDROID))
+if(WIN32 OR GT3R_SWITCH OR (UNIX AND NOT APPLE AND NOT ANDROID))
   set(_gt3r_gles_default ON)
 else()
   set(_gt3r_gles_default OFF)
@@ -242,6 +253,11 @@ if(GT3R_FUZZ AND NOT ANDROID AND NOT IOS)
     target_compile_options(gt3r_fuzz PRIVATE -fsanitize=fuzzer)
     target_link_options(gt3r_fuzz PRIVATE -fsanitize=fuzzer)
   endif()
+endif()
+
+# Nintendo Switch: the libraries and gt3r.nro.
+if(GT3R_SWITCH)
+  include(cmake/Switch.cmake)
 endif()
 
 # Icons, Info.plist and install rules for release packages.

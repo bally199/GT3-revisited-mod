@@ -1,3 +1,4 @@
+#include "base/threads.h"
 #include "video/movie_player.h"
 
 #include "base/log.h"
@@ -94,7 +95,10 @@ void MoviePlayer::begin(std::unique_ptr<Movie> movie, float volume, double start
         movie_->set_audio_enabled(false);
     }
     stats_.audio = audio_ != nullptr;
-    worker_ = std::thread([this] { run(); });
+    worker_ = std::thread([this] {
+        worker_thread_started(0); // (Switch: beside the main thread, not sharing its core)
+        run();
+    });
 }
 
 void MoviePlayer::stop() {

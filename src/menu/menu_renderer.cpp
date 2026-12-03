@@ -1,3 +1,4 @@
+#include "base/threads.h"
 #include "menu/menu_renderer.h"
 
 #include "menu/menu_canvas.h"
@@ -162,8 +163,12 @@ struct MenuRenderer::HdLoader {
     }
     void start() { // (mutex held)
         if (!threads.empty() || stop) return;
-        const unsigned n = std::clamp(std::thread::hardware_concurrency(), 2u, 8u) - 1;
-        for (unsigned k = 0; k < n; ++k) threads.emplace_back([this] { run(); });
+        const unsigned n = std::clamp(cpu_threads(), 2u, 8u) - 1;
+        for (unsigned k = 0; k < n; ++k)
+            threads.emplace_back([this, k] {
+                worker_thread_started(int(k));
+                run();
+            });
     }
     void run() {
         std::unique_lock lock(mutex);
