@@ -11,8 +11,9 @@
 
 # switch-mesa, all static with references both ways (EGL holds the driver), then libnx, which
 # the toolchain adds last.
-# (Plain flags: CMake has no RESCAN link group for this toolchain.)
-target_link_libraries(gt3r PRIVATE -Wl,--start-group EGL GLESv2 glapi drm_nouveau -Wl,--end-group)
+# (Plain flags: CMake has no RESCAN link group for this toolchain. SDL is in the group: its video
+# driver is what calls EGL, and CMake puts the game's own libraries after anything named here.)
+target_link_libraries(gt3r PRIVATE -Wl,--start-group gt3r_engine SDL3::SDL3 EGL GLESv2 glapi drm_nouveau -Wl,--end-group)
 
 nx_generate_nacp(
   OUTPUT ${CMAKE_BINARY_DIR}/gt3r.nacp
