@@ -28,6 +28,9 @@ endif()
 # Nintendo Switch homebrew: devkitPro's toolchain file (docs/dev/SWITCH.md). Only the game.
 if(NINTENDO_SWITCH)
   set(GT3R_SWITCH ON)
+  # gnu++20: newlib declares the POSIX functions the code uses (strnlen, ...) only with the
+  # GNU extensions on.
+  set(CMAKE_CXX_EXTENSIONS ON)
   set(GT3R_BUILD_TOOLS OFF CACHE BOOL "" FORCE)
   set(GT3R_BUILD_TESTS OFF CACHE BOOL "" FORCE)
 else()

@@ -37,7 +37,7 @@ jobs:
           -DCMAKE_TOOLCHAIN_FILE=$DEVKITPRO/cmake/Switch.cmake
           -DCMAKE_BUILD_TYPE=Release
       - name: Build
-        run: cmake --build build-switch --target gt3r_nro
+        run: cmake --build build-switch --target gt3r_nro -- -k 0 # (every error in one run)
       - uses: actions/upload-artifact@v4
         with:
           name: gt3r-switch
