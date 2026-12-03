@@ -12,6 +12,7 @@
 #include <ws2tcpip.h>
 #else
 #include <arpa/inet.h>
+#include <sys/socket.h> // AF_INET (libnx's arpa/inet.h does not bring it in)
 #endif
 
 namespace gt3r::net {

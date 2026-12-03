@@ -45,6 +45,14 @@ s64 get_time(ByteSpan b, size_t o) {
     if (tm.tm_year < 70 || tm.tm_mon < 0 || tm.tm_mday < 1) return 0;
 #ifdef _WIN32
     s64 t = s64(_mkgmtime(&tm));
+#elif GT3R_SWITCH
+    // newlib has no timegm: the days from the civil date (the proleptic Gregorian calendar).
+    s64 y = s64(tm.tm_year) + 1900, m = tm.tm_mon + 1;
+    y -= m <= 2;
+    const s64 era = (y >= 0 ? y : y - 399) / 400, yoe = y - era * 400;
+    const s64 doy = (153 * (m + (m > 2 ? -3 : 9)) + 2) / 5 + tm.tm_mday - 1;
+    const s64 days = era * 146097 + yoe * 365 + yoe / 4 - yoe / 100 + doy - 719468;
+    s64 t = days * 86400 + tm.tm_hour * 3600 + tm.tm_min * 60 + tm.tm_sec;
 #else
     s64 t = s64(timegm(&tm));
 #endif
