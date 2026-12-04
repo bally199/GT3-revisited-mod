@@ -31,6 +31,7 @@
 #include "formats/course/course_file.h"
 
 #include <algorithm>
+#include <exception>
 #include <atomic>
 #include <thread>
 #include <cmath>
@@ -68,6 +69,11 @@ const SDL_DialogFileFilter kDiscFilters[] = {
 // Android's content:// are kept as they are.
 std::string absolute_disc_path(const std::string& path) {
     if (path.empty() || path.find("://") != std::string::npos) return path;
+#if GT3R_SWITCH
+    // Switch: "sdmc:/..." is absolute (a device name, which std::filesystem does not know: it
+    // put the working folder in front, and the disc image was not found).
+    if (path.find(":/") != std::string::npos) return path;
+#endif
     std::error_code ec;
     std::filesystem::path p(std::u8string(path.begin(), path.end())); // UTF-8 on every platform
     if (p.is_absolute()) return path;
@@ -130,6 +136,18 @@ bool App::init(int argc, char** argv) {
     // (GT3R_DATA_DIR overrides both; game::user_data_dir, shared with the saves).
     data_dir_ = game::user_data_dir();
 #if GT3R_SWITCH
+    // (No debugger on the console: an exception nobody catches says what it was in gt3r.log.)
+    std::set_terminate([] {
+        try {
+            if (std::exception_ptr e = std::current_exception()) std::rethrow_exception(e);
+            LOG_ERROR("Terminated (no exception)");
+        } catch (const std::exception& e) {
+            LOG_ERROR("Terminated by an exception: %s", e.what());
+        } catch (...) {
+            LOG_ERROR("Terminated by an unknown exception");
+        }
+        std::abort();
+    });
     platform::switch_start();
     LOG_INFO("Switch: %s", platform::switch_describe().c_str());
     if (platform::switch_applet_mode())

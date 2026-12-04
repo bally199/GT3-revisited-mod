@@ -1,3 +1,4 @@
+#include "base/threads.h"
 #include "net/update_check.h"
 
 #include "net/socket.h"
@@ -181,12 +182,12 @@ void VersionCheck::start(const std::string& server, const GameVersion& ours, RvP
     state_ = st;
     // Detached: a slow name lookup never holds up the game (or its exit). The thread only
     // touches its own shared state.
-    std::thread([st, server, ours, platform, timeout_ms] {
+    detach_thread(std::thread([st, server, ours, platform, timeout_ms] {
         Result r = run(server, ours, platform, timeout_ms, st->cancel);
         std::lock_guard<std::mutex> lock(st->mu);
         st->result = std::move(r);
         st->done = true;
-    }).detach();
+    }));
 }
 
 bool VersionCheck::running() const {

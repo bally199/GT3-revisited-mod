@@ -68,10 +68,11 @@ std::string switch_describe() {
     svcGetInfo(&total, InfoType_TotalMemorySize, CUR_PROCESS_HANDLE, 0);
     svcGetInfo(&used, InfoType_UsedMemorySize, CUR_PROCESS_HANDLE, 0);
     char text[160];
-    std::snprintf(text, sizeof text, "%s, %llu MB of memory (%llu MB used), %s, cores 0x%x",
+    std::snprintf(text, sizeof text, "%s, %llu MB of memory (%llu MB used), %s, cores 0x%x, network %s",
                   switch_applet_mode() ? "applet mode (launched from the album)" : "application mode",
                   static_cast<unsigned long long>(total >> 20), static_cast<unsigned long long>(used >> 20),
-                  appletGetOperationMode() == AppletOperationMode_Console ? "docked" : "handheld", unsigned(core_mask()));
+                  appletGetOperationMode() == AppletOperationMode_Console ? "docked" : "handheld", unsigned(core_mask()),
+                  g_sockets ? "ready" : "unavailable");
     return text;
 }
 
