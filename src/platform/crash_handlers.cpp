@@ -18,6 +18,8 @@
 #define WIN32_LEAN_AND_MEAN
 #endif
 #include <windows.h>
+#elif GT3R_SWITCH
+// Switch (libnx): no signals; a crash is Atmosphère's report. Uncaught C++ errors are still noted.
 #else
 #include <dlfcn.h>
 #include <unistd.h>
@@ -115,6 +117,7 @@ LONG WINAPI on_exception(EXCEPTION_POINTERS* info) {
 
 void on_abort(int) { log_file::crash_note("Closed by abort()"); }
 
+#elif GT3R_SWITCH
 #else
 
 // --- POSIX signals -------------------------------------------------------------------
@@ -215,6 +218,7 @@ void install_crash_handlers() {
 #ifdef SDL_PLATFORM_WINDOWS
     g_old_filter = SetUnhandledExceptionFilter(on_exception);
     std::signal(SIGABRT, on_abort);
+#elif GT3R_SWITCH
 #else
     stack_t ss{};
     ss.ss_sp = g_alt_stack;
