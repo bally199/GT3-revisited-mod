@@ -3,8 +3,8 @@
 #include "base/log.h"
 #include "formats/gs_memory.h"
 #include "formats/tex1.h"
+#include "formats/texture_pack.h"
 #include "render/gpu_model.h"
-#include "vfs/vfs.h"
 
 #include <algorithm>
 #include <cmath>
@@ -13,7 +13,7 @@ namespace gt3r::race {
 
 namespace {
 
-// The colour keys at P +0x38 .. +0x84: r, g, b, a and the life remaining (s) where the
+// The colour keys at P +0x38 .. +0x84 (0x19F898 from 0x34FE74 .. 0x34FEBC): r, g, b, a and the life remaining (s) where the
 // key starts.
 struct Key {
     float r, g, b, a, t;
@@ -54,10 +54,9 @@ u32 spark_colour(float life) {
 SparkDraw::SparkDraw() = default;
 SparkDraw::~SparkDraw() = default;
 
-bool SparkDraw::load(render::GpuContext& ctx, const Vfs& vfs) {
+bool SparkDraw::load(render::GpuContext& ctx, const std::optional<Bytes>& img) {
     gpu_.reset();
     clear();
-    std::optional<Bytes> img = vfs.read("race/particle.img");
     if (!img) return false;
     scene::Model m;
     m.name = "sparks";
@@ -66,6 +65,7 @@ bool SparkDraw::load(render::GpuContext& ctx, const Vfs& vfs) {
         GsMemory gs;
         t.upload(*img, gs);
         Tex1::Image im = t.decode(gs, 0);
+        texture_pack::replace_decoded(*img, 0, im);
         scene::Texture st;
         st.name = "particle";
         st.width = im.width, st.height = im.height;
@@ -152,7 +152,7 @@ void SparkDraw::add_items(std::vector<render::DrawItem>& items, const sim::exact
         if (!have) continue;
         const u32 col = spark_colour(p.life.host());
         if (col == 0) continue;
-        // The streak from e0 to e1, w its half-width (a square of 2w when it has no length on screen).
+        // 0x19EB30: the streak from e0 to e1, w its half-width (a square of 2w when it has no length on screen).
         const float hw = p.size.host();
         const float dx = e1.x - e0.x, dy = e1.y - e0.y, l2 = dx * dx + dy * dy;
         render::Vec3 c[4];
@@ -164,7 +164,7 @@ void SparkDraw::add_items(std::vector<render::DrawItem>& items, const sim::exact
             c[0] = {e0.x - ex - ey, e0.y - ey + ex, e0.z}, c[1] = {e0.x - ex + ey, e0.y - ey - ex, e0.z};
             c[2] = {e1.x + ex - ey, e1.y + ey + ex, e1.z}, c[3] = {e1.x + ex + ey, e1.y + ey - ex, e1.z};
         }
-        const float uv[4][2] = {{0, 0}, {1, 0}, {0, 1}, {1, 1}};
+        const float uv[4][2] = {{0, 0}, {1, 0}, {0, 1}, {1, 1}}; // 0x32FE10
         const u32 vc = vertex_colour(col);
         for (int j = 0; j < 4; ++j) {
             scene::Vertex& v = verts_[n * 4 + size_t(j)];

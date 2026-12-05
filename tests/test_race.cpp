@@ -14,6 +14,7 @@
 #include "formats/db/gt_db.h"
 #include "game/gt_save.h"
 #include "race/backend.h"
+#include "race/billboards.h"
 #include "race/camera_rig.h"
 #include "race/controls.h"
 #include "race/demo_replay.h"
@@ -35,6 +36,7 @@
 #include "sim/exact/race.h"
 #include "race/interp.h"
 #include "race/lamp_glows.h"
+#include "race/occluder.h"
 #include "race/race_audio.h"
 #include "race/replay.h"
 #include "sim/exact/race_record.h"
@@ -92,6 +94,26 @@ PadState pad_with(PadButton b, u8 pressure) {
 }
 
 } // namespace
+
+TEST(race_billboard_corners_stand_upright) {
+    // Issue 278. BLBd sprite types list their corners' UVs in either order; the corners stand where
+    // their UVs put them in the picture. Corner 0 is on the left, the smaller t on top.
+    auto check = [](const float (&s)[4], const float (&t)[4], const float (&wx)[4], const float (&wy)[4]) {
+        float cx[4], cy[4];
+        race::sprite_corners(s, t, cx, cy);
+        for (int c = 0; c < 4; ++c) CHECK(cx[c] == wx[c] && cy[c] == wy[c]);
+    };
+    // Super Speedway's poplars (types 4..9): by column, top-left, bottom-left, top-right, bottom-right.
+    check({0.010f, 0.010f, 0.736f, 0.736f}, {0.008f, 0.992f, 0.008f, 0.992f}, {-1, -1, 1, 1}, {1, 0, 1, 0});
+    // Tahiti Maze type 0: by row, bottom-left, bottom-right, top-left, top-right.
+    check({0.012f, 0.988f, 0.012f, 0.988f}, {0.988f, 0.988f, 0.012f, 0.012f}, {-1, 1, -1, 1}, {0, 0, 1, 1});
+    // Tahiti Maze type 1: by column from the foot, bottom-left, top-left, bottom-right, top-right.
+    check({0.012f, 0.012f, 0.988f, 0.988f}, {0.988f, 0.012f, 0.988f, 0.012f}, {-1, -1, 1, 1}, {0, 1, 0, 1});
+    // Tahiti Maze type 379: by row from the right: mirrored.
+    check({0.988f, 0.012f, 0.988f, 0.012f}, {0.988f, 0.988f, 0.012f, 0.012f}, {-1, 1, -1, 1}, {0, 0, 1, 1});
+    // Smokey Mountain South: slightly turned UVs, by column from the right (mirrored).
+    check({1.002f, 0.998f, 0.002f, -0.002f}, {0.002f, 1.002f, -0.002f, 0.998f}, {-1, -1, 1, 1}, {1, 0, 1, 0});
+}
 
 TEST(race_stick_mapping) {
     ControlConfig cfg;
@@ -178,6 +200,91 @@ TEST(race_camera_views) {
     g.set_view(CameraMode::ChaseFar, true); // a far chase remembered from "all" views
     g.next_mode();
     CHECK(g.mode() == CameraMode::Bumper);
+}
+
+// The driver's camera sits at the points of the car it is on (issue 249): GT3's OnBoardCamera
+// reads the GTCI table of its own car, so a replay's or the Preview's driver's view on an
+// opponent takes that car's in-car eye (mount 0) and chase point (mount 1), not the player's.
+// A car without two mounts gets GT3's fallbacks.
+TEST(race_camera_car_mounts) {
+    sim::VehicleSetup setup;
+    sim::VehicleState s; // at the origin facing -z
+    const float q = setup.wheels[0].ride_height > 0 ? setup.wheels[0].ride_height : 0.13f;
+    auto eye = [&](CameraRig& c, CameraMode m) {
+        c.set_mode(m);
+        c.update(s, setup, PadState{}, 1.0 / 60.0);
+        return c.eye();
+    };
+    auto mount = [](float y, float z) {
+        CarMount m;
+        m.pos = {0, y, z};
+        return m;
+    };
+    CameraRig c;
+    c.set_car_mounts({mount(-0.97f, 0.11f), mount(-1.5f, -6.0f)}); // the player's car
+    render::Vec3 e = eye(c, CameraMode::Bumper);
+    CHECK(near(e.y, q + 0.97f) && near(e.z, -0.11f));
+    CHECK(near(c.driver_eye().y, 0.97f));
+    c.set_car_mounts({mount(-1.24f, 0.32f), mount(-1.8f, -6.5f), mount(0.4f, 1.0f)}); // an opponent's
+    e = eye(c, CameraMode::Bumper);
+    CHECK(near(e.y, q + 1.24f) && near(e.z, -0.32f));
+    CHECK(near(c.driver_eye().y, 1.24f) && near(c.driver_eye().z, -0.32f)); // (custom cameras measure from it)
+    e = eye(c, CameraMode::Chase);
+    CHECK(near(e.y, q + 1.8f) && near(e.z, 6.5f));
+    c.set_car_mounts({mount(-1.0f, 0.0f)}); // one mount: GT3's fallbacks
+    e = eye(c, CameraMode::Bumper);
+    CHECK(near(e.y, q + 0.8f) && near(e.z, 0.0f));
+    e = eye(c, CameraMode::Chase);
+    CHECK(near(e.y, q + 1.5f) && near(e.z, 6.0f));
+}
+
+// The race sounds' view of the camera (issue 222): the in-car views are car-mounted, the chase views
+// chase, every other camera (and the pre-race shot) other; each car's view by whether it is the
+// camera's target. The eye's velocity is the listener's motion, restarted at a cut.
+TEST(race_camera_sound_kind) {
+    CameraRig c;
+    CHECK(c.sound_kind() == CameraSound::Cockpit);
+    c.set_intro(true, 0.5f);
+    CHECK(c.sound_kind() == CameraSound::Other);
+    c.set_intro(false, 1.0f);
+    for (CameraMode m : {CameraMode::Chase, CameraMode::ChaseFar}) {
+        c.set_mode(m);
+        CHECK(c.sound_kind() == CameraSound::Chase);
+    }
+    for (CameraMode m : {CameraMode::Tv, CameraMode::Orbit}) { // (a TV camera without a car mount)
+        c.set_mode(m);
+        CHECK(c.sound_kind() == CameraSound::Other);
+    }
+    CHECK(sound_view(CameraSound::Cockpit, true) == SoundView::InCarTarget &&
+          sound_view(CameraSound::Cockpit, false) == SoundView::InCarOther &&
+          sound_view(CameraSound::Chase, true) == SoundView::ChaseTarget &&
+          sound_view(CameraSound::Chase, false) == SoundView::ChaseOther &&
+          sound_view(CameraSound::Other, true) == SoundView::Other && sound_view(CameraSound::Other, false) == SoundView::Other);
+    CHECK(engine_view(SoundView::InCarTarget) == EngineSound::View::OnboardOwn &&
+          engine_view(SoundView::Other) == EngineSound::View::Replay);
+    // Every car's units fade by 32/d from the camera, the followed car's too (at the camera: full).
+    CHECK(distance_gain(0, 0) == 1.0f && distance_gain(30, 0) == 1.0f && near(distance_gain(0, 64), 0.5f) &&
+          near(distance_gain(-96, 128), 0.2f));
+
+    // A car driving straight at 30 m/s: the chase camera moves with it; a cut restarts.
+    sim::VehicleSetup setup;
+    sim::VehicleState s;
+    s.velocity = {0, 0, -30};
+    CameraRig chase;
+    chase.set_mode(CameraMode::Chase);
+    const double dt = 1.0 / 60.0;
+    for (int i = 0; i < 4; ++i) {
+        chase.update(s, setup, PadState{}, dt);
+        if (i == 0) CHECK(chase.eye_velocity().z == 0); // the first update: nothing to compare
+        s.position = s.position + s.velocity * float(dt);
+    }
+    CHECK(near(chase.eye_velocity().z, -30.0f, 0.05f) && near(chase.eye_velocity().x, 0.0f, 0.05f));
+    chase.set_mode(CameraMode::Bumper);
+    chase.update(s, setup, PadState{}, dt);
+    CHECK(chase.eye_velocity().z == 0); // the cut to the in-car view
+    s.position = s.position + s.velocity * float(dt);
+    chase.update(s, setup, PadState{}, dt);
+    CHECK(near(chase.eye_velocity().z, -30.0f, 0.05f));
 }
 
 // Look back (issue 170) turns every player view round: the car faces -z, so the view looks
@@ -276,17 +383,50 @@ TEST(race_camera_look) {
     CHECK(near(std::fabs(back.look_yaw()), kPi, 0.02f) && forward(back).z > 0.99f);
     CHECK(up.look_yaw() == 0 && nudge.look_yaw() == 0);
     CHECK(near(diagonal.look_yaw(), kPi / 4, 0.01f));
-    // Straight back with the stick wobbling either side: the view keeps to one side (never swings
+    // Straight back with the stick wobbling either side: the view stays behind (never swings
     // round through ahead).
+    auto turned = [&](float from, float to) { return std::fabs(std::remainder(to - from, 2 * kPi)); };
     CameraRig wobble;
-    float last = 0;
-    int flips = 0;
+    float last = 0, most_step = 0;
     for (int i = 0; i < 120; ++i) {
         run(wobble, i % 2 ? 0.02f : -0.02f, 1, 1);
-        if (wobble.look_yaw() * last < 0) ++flips;
+        if (i >= 30) most_step = std::max(most_step, turned(last, wobble.look_yaw())); // once it is behind
         last = wobble.look_yaw();
     }
-    CHECK(flips == 0 && near(std::fabs(last), kPi, 0.05f));
+    CHECK(most_step < 0.05f && near(std::fabs(last), kPi, 0.05f) && forward(wobble).z > 0.99f);
+    // Rolling the stick round (issue 200): the view turns round with it, twice either way, never
+    // more than a small step a frame, and ends where the stick points. Past 225 degrees it once
+    // swung a whole turn back the other way.
+    for (float dir : {1.0f, -1.0f}) {
+        CameraRig circle;
+        float prev = 0, biggest = 0;
+        constexpr int kFrames = 480; // two turns in 8 s
+        float a = 0;
+        for (int i = 1; i <= kFrames; ++i) {
+            a = dir * 4 * kPi * float(i) / kFrames;
+            run(circle, std::sin(a), -std::cos(a), 1);
+            biggest = std::max(biggest, turned(prev, circle.look_yaw()));
+            prev = circle.look_yaw();
+        }
+        run(circle, std::sin(a), -std::cos(a), 30);
+        CHECK(biggest < 0.2f && turned(a, circle.look_yaw()) < 0.02f);
+    }
+    // Let go turned 225 degrees round: back to the front the short way (135 degrees), never through behind.
+    CameraRig past;
+    for (int i = 1; i <= 75; ++i) {
+        const float a = 1.25f * kPi * float(i) / 75;
+        run(past, std::sin(a), -std::cos(a), 1);
+    }
+    run(past, std::sin(1.25f * kPi), -std::cos(1.25f * kPi), 30);
+    CHECK(near(past.look_yaw(), -0.75f * kPi, 0.02f));
+    float was = past.look_yaw();
+    bool short_way = true;
+    for (int i = 0; i < 90; ++i) {
+        run(past, 0, 0, 1);
+        short_way &= past.look_yaw() >= was && past.look_yaw() <= 0;
+        was = past.look_yaw();
+    }
+    CHECK(short_way && past.look_yaw() == 0);
     // The chase views go round the car: looking right, the eye is on its left.
     CameraRig chase, far;
     chase.set_mode(CameraMode::Chase);
@@ -317,6 +457,18 @@ TEST(race_camera_look) {
     r3.buttons = u16(1u << unsigned(PadButton::R3));
     CHECK(look_back_held(l1, false) && look_back_held(l1, true));
     CHECK(look_back_held(r3, true) && !look_back_held(r3, false) && !look_back_held(PadState{}, true));
+}
+
+// Another window in front on a computer (issue 200): the race pauses unless the controllers are read in
+// the background; online it can't, so only the motors go still. Phones and tablets: their own pause.
+TEST(race_focus_loss) {
+    using race::FocusLoss;
+    CHECK(race::focus_loss(true, false, false) == FocusLoss::Pause);
+    CHECK(race::focus_loss(true, true, false) == FocusLoss::None);  // driving from another window
+    CHECK(race::focus_loss(true, false, true) == FocusLoss::Quiet); // online: never paused
+    CHECK(race::focus_loss(true, true, true) == FocusLoss::None);
+    CHECK(race::focus_loss(false, false, false) == FocusLoss::None); // phones: the background pause
+    CHECK(race::focus_loss(false, false, true) == FocusLoss::None);
 }
 
 // The car LOD by camera distance (< 30 m, < 80 m, beyond; at most the model's levels), and
@@ -459,7 +611,7 @@ TEST(race_interpolation) {
 }
 
 // Frames at 120 Hz over 60 Hz ticks: the drawn car moves the same distance every frame, and a wheel turns by its speed every
-// frame although its spin angle wraps (the exact core's wheel spin, keeps it within a turn).
+// frame although its spin angle wraps (the exact core's wheel spin, 0x1EAFC0, keeps it within a turn).
 TEST(race_interpolation_120hz) {
     namespace ex = gt3r::sim::exact;
     ex::Car c{};
@@ -501,6 +653,111 @@ TEST(race_interpolation_120hz) {
     CHECK(near(spin_change(a, b), 4.0f, 1e-4f));
     b.spin_angle = 1.2f; // not 4 rad on: a blend of two poses
     CHECK(near(spin_change(a, b), 0.2f, 1e-4f));
+}
+
+// Frames shown on a steady refresh while the clock read at each frame's start wanders by a
+// millisecond or two (sometimes half a frame late): the paced steps move the world by the
+// refresh period every shown frame (raw clock steps were uneven by the wander: a vibration in
+// turns), step two periods over a missed refresh, follow a new rate within a few frames, and
+// keep to the clock in total. Where frames keep to no refresh (variable refresh at a changing
+// frame rate) or the readings wander too far to tell, the clock steps as before.
+TEST(race_frame_pacer) {
+    struct Run {
+        double worst = 0, raw_worst = 0, lead = 0; // largest step error, paced and raw (of the step); paced minus clock (s)
+        int bad = 0;                               // paced steps off by more than 10%
+    };
+    // Frame i is shown at shown(i) s (from frame 120 on, steps are compared with the time
+    // between showings); its clock reading is late(i) s after that.
+    auto run = [](int frames, auto shown, auto late) {
+        Run r;
+        FramePacer pacer;
+        double last = 0, clock = 0, paced = 0;
+        for (int i = 1; i <= frames; ++i) {
+            const double t = shown(i) + late(i);
+            const double raw = t - last, out = pacer.step(raw);
+            last = t, clock += raw, paced += out;
+            if (i > 120) {
+                const double want = shown(i) - shown(i - 1);
+                r.worst = std::max(r.worst, std::fabs(out - want) / want);
+                r.raw_worst = std::max(r.raw_worst, std::fabs(raw - want) / want);
+                r.bad += std::fabs(out - want) > want * 0.1;
+            }
+            r.lead = paced - clock;
+        }
+        return r;
+    };
+    u32 rng = 12345;
+    auto rnd = [&] { return double((rng = rng * 1664525u + 1013904223u) >> 8) / double(1 << 24); }; // [0, 1)
+    auto wander = [&] { return (rnd() + rnd() + rnd() - 1.5) * 0.14; }; // about 7% of a period
+    for (double hz : {60.0, 40.0, 59.94, 144.0, 300.0}) {
+        // As measured on Windows (Vulkan, 120 Hz), with every 37th reading half a period late.
+        const Run r = run(3000, [&](int i) { return i / hz; }, [&](int i) { return (wander() + (i % 37 == 0 ? 0.5 : 0.0)) / hz; });
+        CHECK(r.raw_worst > 0.5);
+        CHECK(r.worst < 0.2);
+        CHECK(r.bad <= 10); // (of 2880; the clock: about 1000)
+        CHECK(std::fabs(r.lead) < 0.5 / hz);
+        // Now and then (3%) a reading up to 40% of a period early or late.
+        const Run t = run(3000, [&](int i) { return i / hz; },
+                          [&](int) { return (wander() + (rnd() < 0.03 ? (rnd() * 2 - 1) * 0.4 : 0.0)) / hz; });
+        CHECK(t.worst < 0.1);
+        CHECK(std::fabs(t.lead) < 0.5 / hz);
+        // Readings anywhere within 30% of a period: no worse than the clock.
+        const Run h = run(3000, [&](int i) { return i / hz; }, [&](int) { return (rnd() * 2 - 1) * 0.3 / hz; });
+        CHECK(h.worst <= h.raw_worst * 1.05);
+        CHECK(std::fabs(h.lead) < 0.5 / hz);
+    }
+    // Every 50th frame misses a refresh: that frame steps two periods.
+    {
+        const Run r = run(3000, [](int i) { return (i + i / 50) / 60.0; }, [&](int) { return wander() / 60.0; });
+        CHECK(r.worst < 0.05);
+        CHECK(std::fabs(r.lead) < 0.01);
+    }
+    // Variable refresh: each frame shown when it is done, 9 to 14 ms apart and changing (the
+    // readings right on time): the clock's own steps, past a frame or two.
+    for (double change : {0.002, 0.0004}) {
+        std::vector<double> at{0};
+        double gap = 0.011;
+        for (int i = 0; i < 3000; ++i) {
+            gap = std::clamp(gap + (rnd() - 0.5) * change, 0.009, 0.014);
+            at.push_back(at.back() + gap * (change > 0.001 ? 0.9 + 0.2 * rnd() : 1.0));
+        }
+        const Run r = run(3000, [&](int i) { return at[size_t(i)]; }, [](int) { return 0.0; });
+        CHECK(r.bad <= 5);
+        CHECK(std::fabs(r.lead) < 0.01);
+    }
+    // Another refresh rate (another display, the frame cap turned on or off): the first faster
+    // frame steps the old period (it could be an early reading), then the clock with the
+    // overstep paid back, then the new period.
+    for (const auto& [a, b] : {std::pair{60.0, 144.0}, std::pair{144.0, 60.0}, std::pair{60.0, 120.0}, std::pair{120.0, 60.0}}) {
+        const Run r = run(1600, [&](int i) { return i <= 800 ? i / a : 800 / a + (i - 800) / b; },
+                          [&](int i) { return wander() / (i <= 800 ? a : b); });
+        CHECK(r.bad <= 30); // (of 1480; the clock: about 480)
+        CHECK(r.worst < (b > a ? b / a - 1 : r.raw_worst)); // (b > a: within the old period)
+        CHECK(std::fabs(r.lead) < 0.5 / b);
+    }
+    // Never a step back: frames that now and then come back almost at once, then wait two
+    // refreshes (as through XWayland with vsync), once gave negative steps; a negative dt made
+    // the input's ramped keys (W / Up: Cross) read as pressed, a stray Cross in the menus.
+    for (double hz : {60.0, 144.0}) {
+        FramePacer pacer;
+        double clock = 0, paced = 0, least = 1;
+        for (int i = 0; i < 20000; ++i) {
+            double dt = (1.0 + wander()) / hz;
+            if (const double r = rnd(); r < 0.02) dt = rnd() * 0.0005;
+            else if (r < 0.04) dt = 2.0 / hz;
+            const double out = pacer.step(dt);
+            least = std::min(least, out), clock += dt, paced += out;
+        }
+        CHECK(least >= 0.0);
+        CHECK(std::fabs(paced - clock) < 1.0 / hz); // the time held back is still stepped
+    }
+    // A long stall (a load, the window hidden) passes as it is; the next frames start over.
+    {
+        FramePacer pacer;
+        for (int i = 0; i < 100; ++i) pacer.step(1.0 / 60.0);
+        CHECK(pacer.step(2.0) == 2.0);
+        CHECK(std::fabs(pacer.step(1.0 / 60.0) - 1.0 / 60.0) < 1e-6);
+    }
 }
 
 TEST(race_rumble) {
@@ -845,6 +1102,36 @@ TEST(race_replay_demo_openings_disc) {
     }
 }
 
+// A race replay's first shot at Grand Valley (issue 306): the grid, 50 m before the line, is in
+// the start record 0 (from 397 m back), a telephoto of the grid from 125 m (its zoom fixed at
+// 22.904 by min = max), not a wide view.
+// Issue 306: a replay's opening shot on courses whose first record fixes the zoom (min = max):
+// Grand Valley's telephoto of the grid (zoom(0) = 0 there), Deep Forest's in both directions
+// (zoom(0) = 1 at ~105 m, which had zoomed far past the record's limit).
+TEST(race_replay_start_shot_disc) {
+    Disc* disc = test_disc();
+    if (!disc) SKIP("needs GT3R_DISC");
+    struct Case {
+        const char* course;
+        float zoom;
+    };
+    for (const Case& c : {Case{"grandvalley", 22.904f}, Case{"deepforest", 9.514f}, Case{"r_deepforest", 7.596f}}) {
+        Bytes data = disc->volume().read(*disc->volume().find(std::string("courses/US/") + c.course));
+        course::CourseFile f = course::CourseFile::parse(data);
+        GtrcScript g = GtrcScript::parse(f.section(data, course::kSlotReplayCameras));
+        std::unique_ptr<track::Track> t = track::Track::from_course_file(data, c.course);
+        const float s = g.lap_length - 50;
+        const sim::Vec3 p = t->point_at(s);
+        ReplayDirector d(&g);
+        ReplayDirector::Shot shot = d.update(s, 0, {p.x, p.y, p.z}, 1.0 / 60, 16.0f / 9.0f);
+        std::printf("%s start: record %d, %.0f m, fovy %.3f\n", c.course, shot.record,
+                    render::length(shot.eye - render::Vec3{p.x, p.y, p.z}), shot.fovy);
+        CHECK(shot.valid && !d.on_board() && shot.record == 0);
+        CHECK(near(g.records[0].zoom_min, c.zoom, 0.01f) && g.records[0].zoom_max == g.records[0].zoom_min);
+        CHECK(near(shot.fovy, ReplayDirector::zoom_fovy(g.records[0].zoom_min)));
+    }
+}
+
 TEST(race_audio_models) {
     CHECK(OpponentEngines::attenuation(1) == 1.0f && OpponentEngines::attenuation(32) == 1.0f);
     CHECK(near(OpponentEngines::attenuation(64), 0.5f) && near(OpponentEngines::attenuation(128), 0.25f));
@@ -965,6 +1252,107 @@ TEST(race_results_text) {
     CHECK(result_time_text(false, true, 400, 344, 1) == "+1 lap");
     CHECK(result_time_text(false, true, 400, 344, 3) == "+3 laps");
     CHECK(result_time_text(false, false, 0, 344, 0) == "Running...");
+}
+
+// presentation §B2 (ResultArcade::vf9, ResultChampionship::vf4): when the results panel turns its
+// pages and when the race ends. Driven in 60 Hz steps like the race screen.
+TEST(race_result_panel_pages) {
+    constexpr double kStep = 1.0 / 60.0;
+    const size_t rows = 6;
+    const double shown = race::ResultsOverlay::fully_shown_time(rows); // 7.72 s after the finish
+    CHECK(std::abs(shown - 7.72) < 1e-9);
+    CHECK(std::abs(race::ResultsOverlay::fully_shown_time(rows, 0.0) - 2.72) < 1e-9);
+    // Frames (60 Hz) from `from` until update() reports the end (its time), else -1 at `limit`. Every car has
+    // finished from frame `all_done_at`; confirm is pressed on frame `confirm_at` (-1 none).
+    auto run = [&](race::ResultPanelFlow& f, int from, int all_done_at, int confirm_at, int limit) {
+        for (int i = from; i < limit; ++i)
+            if (f.update(i * kStep, rows, i >= all_done_at, i == confirm_at)) return i * kStep;
+        return -1.0;
+    };
+    auto near_time = [&](double t, double want) { return std::abs(t - want) < 4 * kStep; }; // (frame rounding of each wait)
+    constexpr int kNever = 1 << 30;
+    // Arcade / GT race: confirm counts only once the panel is fully shown.
+    race::ResultPanelFlow f;
+    f.reset(false);
+    CHECK(run(f, 0, kNever, 420, 1800) < 0); // 7 s: too early, ignored; and no timer while cars run
+    f.reset(false);
+    CHECK(near_time(run(f, 0, kNever, 480, 1800), 8.0));
+    // Every car finished before the panel was shown: 15 s from the panel being shown, not from the last finish.
+    f.reset(false);
+    CHECK(near_time(run(f, 0, 180, -1, 2400), shown + 15.0));
+    // The last car finishes after it: 15 s from then.
+    f.reset(false);
+    CHECK(near_time(run(f, 0, 720, -1, 2400), 27.0));
+    CHECK(f.page() == race::ResultPage::Results);
+
+    // Championship round: RACE RESULTS (10 s) -> 0.5 s fade -> POINTS (10 s) -> fade -> TOTAL POINT (15 s) -> end.
+    f.reset(true);
+    int i = 0;
+    for (; i < 6000 && f.page() == race::ResultPage::Results; ++i) CHECK(!f.update(i * kStep, rows, true, false));
+    const double points_open = (i - 1) * kStep;
+    CHECK(near_time(points_open, shown + 10.5));
+    race::ResultPanelView v = f.view(points_open);
+    CHECK(v.page == race::ResultPage::Points && v.t == 0 && v.delay == 0 && v.alpha == 1);
+    for (; i < 6000 && f.page() == race::ResultPage::Points; ++i) CHECK(!f.update(i * kStep, rows, true, false));
+    const double total_open = (i - 1) * kStep;
+    CHECK(near_time(total_open - points_open, 2.72 + 10.5));
+    CHECK(near_time(run(f, i, 0, -1, 6000) - total_open, 2.72 + 15.0));
+
+    // Confirm turns each page as soon as it is shown, with the fade-out between; POINTS runs no timer while cars are
+    // racing, TOTAL POINT always does.
+    f.reset(true);
+    CHECK(run(f, 0, kNever, 480, 481) < 0);
+    CHECK(f.page() == race::ResultPage::Results);
+    CHECK(std::abs(f.view(8.25).alpha - 0.5f) < 1e-3);
+    CHECK(run(f, 481, kNever, -1, 1800) < 0);
+    CHECK(f.page() == race::ResultPage::Points);
+    CHECK(run(f, 1800, kNever, 1980, 1981) < 0); // confirm on POINTS at 33 s
+    CHECK(near_time(run(f, 1981, kNever, -1, 6000), 33.0 + 0.5 + 2.72 + 15.0));
+    CHECK(f.page() == race::ResultPage::TotalPoints);
+}
+
+// presentation §B2: the championship's points pages (points by place 0x352D78, texts 0x1B1830, totals 0x175790).
+TEST(race_championship_points_pages) {
+    const int expect[8] = {10, 6, 4, 3, 2, 1, 0, 0};
+    for (int p = 0; p < 8; ++p) CHECK(race::championship_points(p) == expect[p]);
+    CHECK(race::championship_points(-1) == 0);
+    CHECK(race::result_points_text('+', 10) == "+10pts");
+    CHECK(race::result_points_text('+', 1) == "+1pt");
+    CHECK(race::result_points_text('+', 0) == "+0pt");
+    CHECK(race::result_points_text(' ', 26) == " 26pts");
+    CHECK(race::result_points_text('+', 10, "BR") == "+10pts");
+    CHECK(race::result_points_text('+', 10, "JP") == "+10 pt");
+    CHECK(race::result_points_text(' ', 1, "JP") == " 1 pt");
+    // Round 1: the totals are the round's points, in finishing order.
+    std::vector<int> totals;
+    std::vector<size_t> order = race::total_points_order(std::vector<int>(6, 0), totals);
+    CHECK((order == std::vector<size_t>{0, 1, 2, 3, 4, 5}));
+    CHECK((totals == std::vector<int>{10, 6, 4, 3, 2, 1}));
+    // A later round: each row's points before it (finishing order). The 4th (10 + 3 = 13) leads; the winner (1 + 10)
+    // and the 6th (10 + 1) tie on 11 and stay in finishing order.
+    order = race::total_points_order(std::vector<int>{1, 2, 3, 10, 0, 10}, totals);
+    CHECK((totals == std::vector<int>{11, 8, 7, 13, 2, 11}));
+    CHECK((order == std::vector<size_t>{3, 0, 5, 1, 2, 4}));
+}
+
+// result1.pmb's page has the three title bars a championship round's results switch between (fn_001B12F0).
+TEST(race_result_panel_titles_disc) {
+    Disc* disc = test::test_disc();
+    if (!disc) SKIP("needs GT3R_DISC");
+    Vfs vfs(&disc->volume());
+    std::optional<Bytes> b = vfs.read("menu/US/result1.pmb");
+    CHECK(b.has_value());
+    if (!b) return;
+    menu::PmbFile f = menu::PmbFile::parse(*b);
+    CHECK(!f.pages.empty());
+    if (f.pages.empty()) return;
+    std::set<std::string> names;
+    for (const menu::Layer& l : f.pages[0].layers) {
+        for (const menu::Element& e : l.elements) names.insert(e.name);
+        for (const menu::Element& e : l.widgets) names.insert(e.name);
+    }
+    for (const menu::Element& e : f.pages[0].items) names.insert(e.name);
+    for (const char* t : {"b_title_result", "b_title_point", "b_title_total_point"}) CHECK(names.count(t) == 1);
 }
 
 // The race screens' car names keep the database's game text (escapes and JIS pairs) for the game
@@ -1329,6 +1717,23 @@ TEST(race_hud_speed_lines) {
     CHECK(Hud::speed_text(1200.0f, false) == "999.9");
 }
 
+TEST(race_hud_layout_logger) {
+    // The Analyzer's REPLAY display (racemode 15, LOGGER): GT3's four rows at the frame's left (the second track's car is
+    // drawn 560 to the right), the pedals' brake gauge at x, the accel gauge its width on, the gear's sub 1 pens.
+    clear_hud_tables();
+    CHECK(hud_layout(HudMode::Logger).size() == 4);
+    const HudRow* st = hud_row(HudMode::Logger, HudPart::Steering, -1, 1);
+    CHECK(st && st->x == 42 && st->y == 70 && st->valign == 1);
+    const HudRow* tach = hud_row(HudMode::Logger, HudPart::BarTach, -1, 0);
+    CHECK(tach && tach->x == 24 && tach->y == 200 && tach->w == 48 && tach->h == 25);
+    const HudRow* ab = hud_row(HudMode::Logger, HudPart::AccelBrake, 0, 1);
+    CHECK(ab && ab->x == 24 && ab->y == 150 && ab->w == 20);
+    CHECK(!hud_row(HudMode::Logger, HudPart::AccelBrake, 1, 1)); // (Concept's store monitor row)
+    const HudRow* g = hud_row(HudMode::Logger, HudPart::Gear, -1, 1);
+    CHECK(g && g->sub == 1 && g->x == 44 && g->y == 180);
+    CHECK(!hud_row(HudMode::Logger, HudPart::DigitalSpeed, -1, 1));
+}
+
 TEST(race_hud_layout_disc) {
     // presentation §D4: our HUD layout table is the disc's (database/racemode.db: a mode
     // number and 32 racedetail ids; racedetail.db: id, part, sub, then valign at +0x0C,
@@ -1344,7 +1749,8 @@ TEST(race_hud_layout_disc) {
     const u64 none = db::id_hash("(Null)");
     const HudMode ours[] = {HudMode::Race,         HudMode::Endurance, HudMode::License, HudMode::MachineTime,
                             HudMode::FreeRun,      HudMode::Battle,    HudMode::BattleWide, HudMode::MachineSpeed,
-                            HudMode::Replay,       HudMode::Demo,      HudMode::FreePractice, HudMode::TimeTrial};
+                            HudMode::Replay,       HudMode::Demo,      HudMode::FreePractice, HudMode::TimeTrial,
+                            HudMode::Logger};
     int matched = 0;
     for (size_t m = 0; m < modes.size(); ++m) {
         ByteSpan rec = modes.records[m];
@@ -1376,7 +1782,7 @@ TEST(race_hud_layout_disc) {
         }
         ++matched;
     }
-    CHECK(matched == 12);
+    CHECK(matched == 13);
 
     // The endurance layout is a races' matter: no licence, time trial, free run or machine
     // test event has 10 laps or more or a time limit.
@@ -1771,6 +2177,7 @@ TEST(race_record_v4_entries) {
         return std::search(b.begin(), b.end(), p, p + 8) - b.begin();
     };
     const auto first = start(ids[0]), second = start(ids[1]);
+    b.erase(b.end() - 9); // (version 7's made grid byte, before the final hash)
     b.erase(b.begin() + second + (second - first) - 1); // (each entry's last byte: whether it has overrides)
     b.erase(b.begin() + second - 1);
     const u32 v4 = 4;
@@ -1797,7 +2204,7 @@ TEST(race_replay_opponent_paints) {
     auto at = std::search(b.begin(), b.end(), record, record + 4);
     CHECK(at != b.end());
     if (at == b.end()) return;
-    b.erase(at - 5); // (the paint count, before the race record's size)
+    b.erase(at - 6, at - 4); // (the paint and custom colour counts, before the race record's size)
     const u32 v12 = 12;
     std::memcpy(b.data() + 8, &v12, 4);
     const Replay old = Replay::parse(b);
@@ -2043,7 +2450,7 @@ TEST(race_result_menu_list) {
     CHECK(names(result_menu_list(K::GtRace, true, finish, grid)) == "B 1'02.000;A* --'--.---;");
 }
 
-// The free practice's re-grid: the player's lap decides whether, every car's best lap where;
+// The free practice's re-grid (fn_0012E920 / fn_0018DFA8): the player's lap decides whether, every car's best lap where;
 // the slower of two different times counts a place, equal times (no time too) go in entry order.
 TEST(race_practice_grid) {
     constexpr u32 N = kPracticeNoTime;
@@ -2063,7 +2470,7 @@ TEST(race_practice_grid) {
     CHECK((grid({0xFFFFFFFFu, 1}) == std::vector<int>{1, 0}));
 }
 
-// The solo modes' start type (the race's start-up from the conductor's start type): free practice has none (-1) whatever
+// The solo modes' start type (RaceBase::vf9 from the conductor's virtual 9, 0x17BCB4): free practice has none (-1) whatever
 // the event's (GT3's practice holds no countdown: car 0 waits out its pit-box start), the time trial and free run a moving
 // start, the others the event's with the configuration's +0 clear.
 TEST(race_solo_start_type) {
@@ -2255,6 +2662,169 @@ TEST(race_flare_disc_mesh) {
     const race::Flare::Vertex& c = m.verts[1];
     CHECK((race::Flare::gs_color(c, {2, 1, 0.017f}, 1) == std::array<u8, 4>{255, 255, 4, 255}));
     CHECK((race::Flare::gs_color(c, {0.5f, 0.5f, 0.5f}, 0) == std::array<u8, 4>{127, 127, 127, 0}));
+    // A halo at a depth: every vertex there, for the view's depth test; without one, in front.
+    render::ScreenBatch b;
+    const render::Frustum fr = render::Frustum::symmetric(1.0f, 1.0f);
+    race::Flare::add_mesh(m, b, fr, {0, 0, 100, 100}, 0, 0, 10, 1, 1, {1, 1, 1}, 1, 0.25f);
+    race::Flare::add_mesh(m, b, fr, {0, 0, 100, 100}, 0, 0, 10, 1, 1, {1, 1, 1}, 1);
+    CHECK(b.verts.size() == 56);
+    for (size_t i = 0; i < b.verts.size(); ++i) CHECK(b.verts[i].depth == (i < 28 ? 0.25f : 1.0f));
+    // Through a 2 x 2 matrix: a diagonal one as the scales; a turned one puts rim 0 along its first column.
+    render::ScreenBatch s1, s2, s3;
+    race::Flare::add_mesh(m, s1, fr, {0, 0, 100, 100}, 0.5f, -0.25f, 10, 2, 0.5f, {1, 1, 1}, 1);
+    race::Flare::add_mesh(m, s2, fr, {0, 0, 100, 100}, 0.5f, -0.25f, 10, std::array<float, 4>{2, 0, 0, 0.5f}, {1, 1, 1}, 1);
+    CHECK(s1.verts.size() == s2.verts.size());
+    for (size_t i = 0; i < std::min(s1.verts.size(), s2.verts.size()); ++i)
+        CHECK(s1.verts[i].x == s2.verts[i].x && s1.verts[i].y == s2.verts[i].y);
+    race::Flare::add_mesh(m, s3, fr, {0, 0, 100, 100}, 0, 0, 10, std::array<float, 4>{1, 1, -0.5f, 0.5f}, {1, 1, 1}, 1);
+    if (!s3.verts.empty()) // rim 0 at view (1, 1): right of and above the centre by as much
+        CHECK(std::fabs((s3.verts[0].x - 50) + (s3.verts[0].y - 50)) < 1e-3f && s3.verts[0].x > 50);
+}
+
+// A bar lamp's halo (fn_0019B6B0 / fn_002481F0): v = e ((a - b) + b / |e|), columns H v and H b / |v| (-v.y, v.x).
+TEST(race_bar_lamp_halo_turn) {
+    // The axis across the view: the halo a wide along it, b across.
+    std::array<float, 4> m = race::CarLampGlows::bar_halo(1, 0, 0.3f, 0.1f, 2);
+    CHECK(std::fabs(m[0] - 0.6f) < 1e-6f && m[1] == 0 && m[2] == 0 && std::fabs(m[3] - 0.2f) < 1e-6f);
+    // Tilted 30 degrees and half foreshortened: along e, H ((a - b)|e| + b) long; H b across.
+    const float c = 0.5f * std::cos(0.5236f), s = 0.5f * std::sin(0.5236f);
+    m = race::CarLampGlows::bar_halo(c, s, 0.3f, 0.1f, 2);
+    const float len = std::sqrt(m[0] * m[0] + m[1] * m[1]), across = std::sqrt(m[2] * m[2] + m[3] * m[3]);
+    CHECK(std::fabs(len - 2 * (0.2f * 0.5f + 0.1f)) < 1e-5f && std::fabs(across - 0.2f) < 1e-6f);
+    CHECK(std::fabs(m[0] * m[2] + m[1] * m[3]) < 1e-6f && std::fabs(m[1] / m[0] - s / c) < 1e-5f);
+    // Seen end on (no x or y): a wide across the view.
+    m = race::CarLampGlows::bar_halo(0, 0, 0.3f, 0.1f, 2);
+    CHECK(std::fabs(m[0] - 0.6f) < 1e-6f && m[1] == 0 && m[2] == 0 && std::fabs(m[3] - 0.2f) < 1e-6f);
+}
+
+// The glows' ray test against a car body (in its own frame): rays from far outside it still
+// meet it; glass (no depth writes) and rays past, over or short of it do not.
+TEST(race_occluder_car_body) {
+    scene::Model car;
+    scene::Mesh& mesh = car.meshes.emplace_back();
+    auto quad = [&](float z, u32 flags) { // x -1..1, y 0..1.5 at z
+        const u32 first = u32(mesh.indices.size()), base = u32(mesh.vertices.size());
+        const float c[4][2] = {{-1, 0}, {1, 0}, {1, 1.5f}, {-1, 1.5f}};
+        for (const auto& p : c) {
+            scene::Vertex v{};
+            v.pos[0] = p[0], v.pos[1] = p[1], v.pos[2] = z;
+            mesh.vertices.push_back(v);
+        }
+        for (u32 i : {0u, 1u, 2u, 0u, 2u, 3u}) mesh.indices.push_back(base + i);
+        scene::Primitive pr;
+        pr.first_index = first, pr.index_count = 6, pr.flags = flags;
+        mesh.primitives.push_back(pr);
+    };
+    quad(0, 0);
+    quad(2, scene::kAlphaBlend | scene::kNoDepthWrite);
+    race::Occluder o;
+    o.add(car);
+    o.build();
+    CHECK(o.triangles() == 2);
+    CHECK(o.segment_blocked({0, 0.5f, -100}, {0, 0.5f, 100}));
+    CHECK(o.segment_blocked({0.5f, 1, 80}, {-0.5f, 0.2f, -60}));
+    CHECK(!o.segment_blocked({0, 0.5f, -100}, {0, 0.5f, -1}));  // short of it
+    CHECK(!o.segment_blocked({5, 0.5f, -100}, {5, 0.5f, 100}));  // past its side
+    CHECK(!o.segment_blocked({0, 2, -100}, {0, 2, 100}));        // over it
+    CHECK(!o.segment_blocked({0, 0.5f, 1}, {0, 0.5f, 10}));      // through the glass only
+}
+
+// The course occluder's tree answers as a test of every triangle: random rays and segments
+// through a dense heap of triangles, segments ending just past one included.
+TEST(race_occluder_matches_every_triangle) {
+    scene::Model m;
+    scene::Mesh& mesh = m.meshes.emplace_back();
+    u32 seed = 12345;
+    auto rnd = [&] { return float((seed = seed * 1664525u + 1013904223u) >> 8) / float(1u << 24); };
+    std::vector<render::Vec3> tri;
+    for (int i = 0; i < 3000; ++i) {
+        const render::Vec3 c{rnd() * 400 - 200, rnd() * 60, rnd() * 400 - 200};
+        const float s = i % 50 == 0 ? 80.0f : 3.0f; // a few large ones over many small ones
+        for (int k = 0; k < 3; ++k) {
+            scene::Vertex v{};
+            v.pos[0] = c.x + (rnd() - 0.5f) * s, v.pos[1] = c.y + (rnd() - 0.5f) * s, v.pos[2] = c.z + (rnd() - 0.5f) * s;
+            if (i % 7 == 0) v.pos[1] = c.y; // flat ones: boxes with no height
+            mesh.vertices.push_back(v);
+            mesh.indices.push_back(u32(mesh.indices.size()));
+            tri.push_back({v.pos[0], v.pos[1], v.pos[2]});
+        }
+    }
+    scene::Primitive pr;
+    pr.first_index = 0, pr.index_count = u32(mesh.indices.size());
+    mesh.primitives.push_back(pr);
+    race::Occluder o;
+    o.add(m);
+    o.build();
+    CHECK(o.triangles() == 3000);
+    auto brute = [&](const render::Vec3& a, const render::Vec3& b) {
+        render::Vec3 d = b - a;
+        const float len = std::sqrt(dot(d, d));
+        d = d * (1.0f / len);
+        for (size_t i = 0; i < tri.size(); i += 3) {
+            const render::Vec3 e1 = tri[i + 1] - tri[i], e2 = tri[i + 2] - tri[i];
+            const render::Vec3 pv = cross(d, e2);
+            const float det = dot(e1, pv);
+            if (std::fabs(det) < 1e-8f) continue;
+            const float inv = 1.0f / det;
+            const render::Vec3 tv = a - tri[i];
+            const float u = dot(tv, pv) * inv;
+            if (u < 0 || u > 1) continue;
+            const render::Vec3 qv = cross(tv, e1);
+            const float v = dot(d, qv) * inv;
+            if (v < 0 || u + v > 1) continue;
+            const float dist = dot(e2, qv) * inv;
+            if (dist > 0.05f && dist < len) return true;
+        }
+        return false;
+    };
+    int mismatches = 0, hits = 0;
+    for (int i = 0; i < 4000; ++i) {
+        const render::Vec3 a{rnd() * 500 - 250, rnd() * 80 - 10, rnd() * 500 - 250};
+        render::Vec3 b{rnd() * 500 - 250, rnd() * 80 - 10, rnd() * 500 - 250};
+        if (i % 2) { // to just past a triangle's centre: hits in the segment's last metre
+            const size_t t = size_t(rnd() * 2999) * 3;
+            const render::Vec3 c = (tri[t] + tri[t + 1] + tri[t + 2]) * (1.0f / 3.0f), d = c - a;
+            b = c + d * (0.5f / std::sqrt(dot(d, d)));
+        }
+        const bool want = brute(a, b);
+        hits += want;
+        mismatches += o.segment_blocked(a, b) != want;
+    }
+    CHECK(mismatches == 0);
+    CHECK(hits > 1000);
+    CHECK(!o.blocked({0, 500, 0}, {0, 1, 0}, 6000)); // straight up from over the heap
+    // nearest (photo mode's crosshair): the first hit along the ray, as every triangle's test finds it.
+    auto brute_nearest = [&](const render::Vec3& a, const render::Vec3& d, float max_dist) {
+        float best = max_dist;
+        for (size_t i = 0; i < tri.size(); i += 3) {
+            const render::Vec3 e1 = tri[i + 1] - tri[i], e2 = tri[i + 2] - tri[i];
+            const render::Vec3 pv = cross(d, e2);
+            const float det = dot(e1, pv);
+            if (std::fabs(det) < 1e-8f) continue;
+            const float inv = 1.0f / det;
+            const render::Vec3 tv = a - tri[i];
+            const float u = dot(tv, pv) * inv;
+            if (u < 0 || u > 1) continue;
+            const render::Vec3 qv = cross(tv, e1);
+            const float v = dot(d, qv) * inv;
+            if (v < 0 || u + v > 1) continue;
+            const float dist = dot(e2, qv) * inv;
+            if (dist > 0.05f && dist < best) best = dist;
+        }
+        return best;
+    };
+    int near_off = 0, near_hits = 0;
+    for (int i = 0; i < 2000; ++i) {
+        const render::Vec3 a{rnd() * 500 - 250, rnd() * 80 - 10, rnd() * 500 - 250};
+        render::Vec3 d{rnd() - 0.5f, rnd() - 0.5f, rnd() - 0.5f};
+        d = d * (1.0f / std::sqrt(dot(d, d)));
+        const float want = brute_nearest(a, d, 600), got = o.nearest(a, d, 600);
+        near_hits += want < 600;
+        near_off += std::fabs(want - got) > 1e-3f;
+    }
+    CHECK(near_off == 0);
+    CHECK(near_hits > 200);
+    CHECK(o.nearest({0, 500, 0}, {0, 1, 0}, 6000) == 6000); // (none)
 }
 
 // The sun disc (presentation §I6): its colours from Env0, 10 m out along the sun in the
@@ -2391,3 +2961,4 @@ TEST(race_course_scene_lights) {
     CHECK(std::fabs(il.specular[0][0] - 0.83f) < 1e-6f && std::fabs(il.diffuse[1][0] - 0.5f) < 1e-6f);
     CHECK(std::fabs(il.ambient[0] - 0.55f) < 1e-5f); // the enabled lights' ambients, global ambient 0
 }
+

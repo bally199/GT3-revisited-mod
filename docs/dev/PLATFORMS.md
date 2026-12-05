@@ -67,7 +67,9 @@ From macOS, the same build runs in Docker (`colima start`, then
 Visual Studio 2022: `cmake -S . -B build` then build `gt3r` (or open the
 folder in VS). SDL3 and zlib are fetched; the fetched SDL gets the fixes in
 `cmake/patches` (on AMD GPUs the Vulkan swapchain keeps fullscreen out of the
-driver's own exclusive mode, in which the window froze). The renderer uses Vulkan on
+driver's own exclusive mode, in which the window froze; a wheel's force effects
+last until they are stopped, not the ~30 s SDL's overflowing length came out as on some
+wheels, issues 276 and 444). The renderer uses Vulkan on
 Windows (we ship SPIR-V and MSL only, no DXIL yet; see RENDERING.md), and on
 GPUs without Vulkan OpenGL ES 3.0: ANGLE's (Direct3D 11) when
 `-DGT3R_ANGLE_DIR=<folder>` puts its DLLs next to the game, as release
@@ -264,7 +266,9 @@ gamepad keeps the touch controls hidden until the screen is touched.
 
 `GT3R_POINTER_SCRIPT` feeds a screen scripted pointer events, in UI units (640 × 360),
 routed as the VR controller's pointer is (`App::pointer_script`). It tests mouse and
-touch handling without a person at the machine, and `--shot` shows the pointer's arrow.
+touch handling without a person at the machine, and `--shot` shows the pointer's arrow. Such a run
+has no window and takes none of the player's own input ([TESTING.md](TESTING.md#scripted-runs));
+the script's `blur` and `focus` still reach the app.
 Steps are separated by `;`:
 
 | Step | Event |
@@ -277,6 +281,7 @@ Steps are separated by `;`:
 | `wheel:<steps> <x> <y>` | the wheel (+ = up / away) at the point |
 | `tap:<x> <y>` | a finger's tap (no hover) |
 | `pinch:<x> <y> <from> <to>` | two fingers centred on the point, moving from `from` to `to` units apart in 8 steps |
+| `blur`, `focus` | the window loses / gets back the focus (queued as SDL's window events, so the whole app sees them: a race pauses, rumble is sent again) |
 
 The log names each step with its frame. Example (the online lobby's car page, then the
 classes, then Class B):
@@ -294,7 +299,7 @@ GT3R_SHOT_FRAME=120 GT3R_ONLINE="host" ./build/gt3r.app/Contents/MacOS/gt3r disc
   `gt3r gt3tool gt3r_tests`, run ctest (tests that need a disc skip).
 - **android**: JDK 21, installs NDK 27.0.12077973 + CMake 3.22.1 with
   sdkmanager, fetches SDL, `assembleDebug`, uploads the APK.
-- **ios** (macos-15): configures with the Xcode generator and builds the app for devices,
+- **ios** (macos-15, or the self-hosted Xcode image on trusted runs): configures with the Xcode generator and builds the app for devices,
   unsigned (no artifact: an unsigned app installs nowhere).
 
 Validated locally with `actionlint`. GitHub Actions runs it on every push and
@@ -309,9 +314,10 @@ system or Homebrew SDL.
 
 | Package | Contents | Build |
 |---|---|---|
-| macOS (arm64, macOS 12+) | `gt3r.app` (icon, Info.plist, `.iso` document type, ad-hoc signature), `gt3tool`, README, LICENSE, `Barlow-OFL.txt` | `cmake -S . -B build-rel -DCMAKE_BUILD_TYPE=Release -DGT3R_FETCH_SDL=ON -DCMAKE_OSX_DEPLOYMENT_TARGET=12.0`, build `gt3r gt3tool`, `cmake --install build-rel --prefix dist`, `ditto -c -k --keepParent` |
-| Windows x64 | `gt3r.exe` (icon resource), `gt3tool.exe`, `SDL3.dll`, ANGLE's `libEGL.dll` and `libGLESv2.dll` with `LICENSE-ANGLE.txt`, README, LICENSE, `Barlow-OFL.txt` | same with `-DGT3R_SDL_SHARED=ON -DGT3R_ANGLE_DIR=<ANGLE>` (`packaging/angle.ps1`: vcpkg's `angle` port with `packaging/vcpkg-triplets`, [RENDERING](RENDERING.md#opengl-es)); zip |
-| Linux x86_64 | `bin/gt3r`, `bin/gt3tool`, `share/applications/gt3r.desktop`, icon, README, LICENSE, `Barlow-OFL.txt` (`share/doc/gt3r`) | same; `tar czf` (built on Ubuntu 22.04 for an older glibc) |
+| macOS (arm64, macOS 12+) | `gt3r.app` (icon, Info.plist, `.iso` document type, ad-hoc signature), `gt3tool`, README, LICENSE, `Barlow-OFL.txt`, `PromptFont-OFL.txt` | `cmake -S . -B build-rel -DCMAKE_BUILD_TYPE=Release -DGT3R_FETCH_SDL=ON -DCMAKE_OSX_DEPLOYMENT_TARGET=12.0`, build `gt3r gt3tool`, `cmake --install build-rel --prefix dist`, `ditto -c -k --keepParent` |
+| Windows x64 | `gt3r.exe` (icon resource), `gt3tool.exe`, `SDL3.dll`, ANGLE's `libEGL.dll` and `libGLESv2.dll` with `LICENSE-ANGLE.txt`, README, LICENSE, `Barlow-OFL.txt`, `PromptFont-OFL.txt` | same with `-DGT3R_SDL_SHARED=ON -DGT3R_ANGLE_DIR=<ANGLE>` (`packaging/angle.ps1`: vcpkg's `angle` port with `packaging/vcpkg-triplets`, [RENDERING](RENDERING.md#opengl-es)); zip |
+| Windows x64, PC VR | the above plus `openxr_loader.dll` with `LICENSE-OpenXR.txt` | same plus `-DGT3R_XR=ON` ([VR](VR.md)); zip |
+| Linux x86_64 | `bin/gt3r`, `bin/gt3tool`, `share/applications/gt3r.desktop`, icon, README, LICENSE, `Barlow-OFL.txt`, `PromptFont-OFL.txt` (`share/doc/gt3r`) | same; `tar czf` (built on Ubuntu 22.04 for an older glibc) |
 | Android | `gt3r-<tag>-android.apk`, signed with the project's release key (CI secrets; [android/README.md](../../android/README.md#release-signing)) | `./gradlew assembleRelease` |
 | Meta Quest | `gt3r-<tag>-quest.apk`, the VR build, same key | `android/fetch-sdl.sh --xr`, `./gradlew assembleRelease -Pquest` ([VR](VR.md)) |
 

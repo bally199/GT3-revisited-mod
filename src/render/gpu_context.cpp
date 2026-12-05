@@ -1,5 +1,6 @@
 #include "base/threads.h"
 #include "render/gpu_context.h"
+#include "base/texel_hash.h"
 
 #include "base/file.h"
 #include "base/log.h"
@@ -12,6 +13,7 @@
 #include "render/shaders/generated/model_frag_copy.h"
 #include "render/shaders/generated/model_frag_filter.h"
 #include "render/shaders/generated/model_frag_fx.h"
+#include "render/shaders/generated/model_frag_half.h"
 #include "render/shaders/generated/model_frag_plain.h"
 #include "render/shaders/generated/model_frag_resample.h"
 #include "render/shaders/generated/model_vert.h"
@@ -56,9 +58,11 @@ bool GpuContext::open_sdl_gpu(SDL_Window* window, const GpuOptions& options) {
     // depth normally, draw directly and write no clip distances. Anisotropic filtering is the one
     // we use: a GPU without it gets a second try with it off (anisotropy_ = false).
 #if GT3R_XR
-    // A headset: one attempt through its OpenXR runtime (the Quest runtime cannot be set up a
-    // second time in a process), with the same features as below.
-    if (options.xr) {
+    // A headset: through its OpenXR runtime, with the same features as below. One attempt on the
+    // Quest (its runtime cannot be set up a second time in a process); desktops try again for a
+    // while when the runtime's compositor is still starting (Session::retry_device).
+    xr_request_.runtime = options.xr_runtime;
+    for (int attempt = 0; options.xr && !device_; ++attempt) {
         SDL_PropertiesID props = SDL_CreateProperties();
         SDL_SetBooleanProperty(props, SDL_PROP_GPU_DEVICE_CREATE_SHADERS_SPIRV_BOOLEAN, true);
         SDL_SetBooleanProperty(props, SDL_PROP_GPU_DEVICE_CREATE_DEBUGMODE_BOOLEAN, options.debug);
@@ -66,12 +70,20 @@ bool GpuContext::open_sdl_gpu(SDL_Window* window, const GpuOptions& options) {
         SDL_SetBooleanProperty(props, SDL_PROP_GPU_DEVICE_CREATE_FEATURE_DEPTH_CLAMPING_BOOLEAN, false);
         SDL_SetBooleanProperty(props, SDL_PROP_GPU_DEVICE_CREATE_FEATURE_INDIRECT_DRAW_FIRST_INSTANCE_BOOLEAN, false);
         SDL_SetBooleanProperty(props, SDL_PROP_GPU_DEVICE_CREATE_FEATURE_ANISOTROPY_BOOLEAN, true);
-        if (xr::Session::prepare_device(props, xr_request_)) {
-            device_ = SDL_CreateGPUDeviceWithProperties(props);
-            if (device_) xr_ = true;
-            else LOG_INFO("VR: no headset (%s); using the window", SDL_GetError());
-        }
+        const bool prepared = xr::Session::prepare_device(props, xr_request_);
+        if (prepared) device_ = SDL_CreateGPUDeviceWithProperties(props);
         SDL_DestroyProperties(props);
+        if (device_) {
+            xr_ = true;
+        } else if (!prepared) {
+            LOG_INFO("VR: no headset; using the window");
+            break;
+        } else if (!xr::Session::retry_device(attempt)) {
+            LOG_INFO("VR: no headset (%s); using the window", SDL_GetError());
+            break;
+        } else {
+            SDL_Delay(1000);
+        }
     }
     for (bool aniso : {true, false}) {
         if (device_) break;
@@ -86,6 +98,8 @@ bool GpuContext::open_sdl_gpu(SDL_Window* window, const GpuOptions& options) {
         SDL_SetBooleanProperty(props, SDL_PROP_GPU_DEVICE_CREATE_FEATURE_DEPTH_CLAMPING_BOOLEAN, false);
         SDL_SetBooleanProperty(props, SDL_PROP_GPU_DEVICE_CREATE_FEATURE_INDIRECT_DRAW_FIRST_INSTANCE_BOOLEAN, false);
         SDL_SetBooleanProperty(props, SDL_PROP_GPU_DEVICE_CREATE_FEATURE_ANISOTROPY_BOOLEAN, aniso);
+        if (!options.pipeline_cache.empty())
+            SDL_SetStringProperty(props, "SDL.gpu.device.create.vulkan.pipeline_cache_file", options.pipeline_cache.c_str());
         device_ = SDL_CreateGPUDeviceWithProperties(props);
         SDL_DestroyProperties(props);
         if (device_) {
@@ -139,6 +153,10 @@ bool GpuContext::open_gles(SDL_Window* window, const GpuOptions& options) {
     if (!options.base_vertex) gles::disable_base_vertex();
     if (options.gles_probe) gles::set_probe(options.gles_probe);
     gles::set_program_cache(options.program_cache);
+    // The samplers get anisotropy only with GL_EXT_texture_filter_anisotropic, at most its limit.
+    aniso_max_ = int(gles::max_anisotropy());
+    anisotropy_ = aniso_max_ > 1;
+    if (!anisotropy_) LOG_INFO("3D renderer: anisotropic filtering unavailable on this GPU");
     return true;
 #else
     (void)window;
@@ -176,6 +194,7 @@ bool GpuContext::init(SDL_Window* window, const GpuOptions& options) {
         vs_copy_ = make_shader(Stage::CopyVertex);
         fs_copy_ = make_shader(Stage::CopyFragment);
     }
+    if (!gles_) fs_half_ = make_shader(Stage::HalfFragment);
 
     for (SDL_GPUTextureFormat f :
          {SDL_GPU_TEXTUREFORMAT_D32_FLOAT, SDL_GPU_TEXTUREFORMAT_D24_UNORM, SDL_GPU_TEXTUREFORMAT_D16_UNORM})
@@ -183,6 +202,9 @@ bool GpuContext::init(SDL_Window* window, const GpuOptions& options) {
             depth_format_ = f;
             break;
         }
+    if (SDL_GPUTextureSupportsFormat(device_, SDL_GPU_TEXTUREFORMAT_R16G16B16A16_FLOAT, SDL_GPU_TEXTURETYPE_2D,
+                                     SDL_GPU_TEXTUREUSAGE_COLOR_TARGET | SDL_GPU_TEXTUREUSAGE_SAMPLER))
+        accum_format_ = SDL_GPU_TEXTUREFORMAT_R16G16B16A16_FLOAT;
     set_msaa(options.msaa);
     set_render_scale(options.render_scale);
     aniso_level_ = std::clamp(options.anisotropy, 1, 16);
@@ -215,6 +237,7 @@ GpuContext::~GpuContext() {
         if (vs_clipped_) SDL_ReleaseGPUShader(device_, vs_clipped_);
         if (vs_copy_) SDL_ReleaseGPUShader(device_, vs_copy_);
         if (fs_copy_) SDL_ReleaseGPUShader(device_, fs_copy_);
+        if (fs_half_) SDL_ReleaseGPUShader(device_, fs_half_);
         if (fs_) SDL_ReleaseGPUShader(device_, fs_);
         if (fs_plain_) SDL_ReleaseGPUShader(device_, fs_plain_);
         if (fs_filter_) SDL_ReleaseGPUShader(device_, fs_filter_);
@@ -232,7 +255,8 @@ SDL_GPUShader* GpuContext::make_shader(Stage stage) {
                                        GT3R_SHADER_CODE(model_frag),       GT3R_SHADER_CODE(model_frag_plain),
                                        GT3R_SHADER_CODE(model_frag_filter), GT3R_SHADER_CODE(model_frag_resample),
                                        GT3R_SHADER_CODE(model_frag_fx),    GT3R_SHADER_CODE(model_vert_copy),
-                                       GT3R_SHADER_CODE(model_frag_copy),  GT3R_SHADER_CODE(no_color_frag)};
+                                       GT3R_SHADER_CODE(model_frag_copy),  GT3R_SHADER_CODE(no_color_frag),
+                                       GT3R_SHADER_CODE(model_frag_half)};
     if (stage == Stage::NoColorFragment) return create_shader(kCode[size_t(stage)], false, 0, 0);
     const bool vertex = stage == Stage::Vertex || stage == Stage::ClippedVertex || stage == Stage::CopyVertex;
     // Vertex: transforms, GT3 per-vertex lighting. Fragment: the texture, the environment cube,
@@ -409,6 +433,14 @@ std::vector<PipelineKey> warm_keys() {
                 grid.push_back(k);
             }
     }
+    // The GT Mode screens' models (DrawOptions::transmission): the transparent pictures' blends.
+    const size_t pictures = grid.size();
+    for (size_t i = 0; i < pictures; ++i) {
+        PipelineKey k = grid[i];
+        if (!k.coverage || k.blend == BlendMode::DestAlphaAdd || k.blend == BlendMode::DestAlphaLerp) continue;
+        k.transmission = true;
+        grid.push_back(k);
+    }
     // Most draws are model.frag's PLAIN variant (PipelineKey::plain). The general one draws the
     // cars' reflection and alpha-only passes, the post passes and the sphere-mapped prize scenes.
     std::vector<PipelineKey> keys;
@@ -432,6 +464,24 @@ std::vector<PipelineKey> warm_keys() {
             k.clipped = true;
             add(k);
         }
+    // The coplanar overlays (PipelineKey::depth_bias), drawn plain: the main views' blends, culls
+    // and depth and frame-alpha writes, as they are and clipped at the guard band; the frame-alpha
+    // weighted ones also in the general variant. Courses drew 7-17 of these on first use in a
+    // race's first seconds.
+    for (PipelineKey k : grid) {
+        if (k.coverage || k.blend == BlendMode::MultiplyDest || k.blend == BlendMode::DestAlphaLerp ||
+            (k.alpha == AlphaWrite::Only && k.blend != BlendMode::Opaque))
+            continue;
+        k.depth_bias = k.plain = true;
+        keys.push_back(k);
+        if (k.blend == BlendMode::DestAlphaAdd) {
+            PipelineKey general = k;
+            general.plain = false;
+            keys.push_back(general);
+        }
+        k.clipped = true;
+        keys.push_back(k);
+    }
     // The rare sampling (PipelineKey::fx): the wheels' spin blurs in the main views' blends and
     // frame-alpha modes.
     for (PipelineKey k : grid) {
@@ -451,12 +501,20 @@ std::vector<PipelineKey> warm_keys() {
         keys.push_back(wet);
     }
     // The showroom rims' turned copies (DrawItem::spin_turn): their opaque and blended passes.
-    for (BlendMode b : {BlendMode::Opaque, BlendMode::Alpha, BlendMode::Additive})
-        for (CullMode c : {CullMode::Back, CullMode::None}) {
-            PipelineKey k;
-            k.blend = b, k.depth_write = b != BlendMode::Additive, k.cull = c, k.spin_copy = true;
-            keys.push_back(k);
-        }
+    for (bool picture : {false, true})
+        for (BlendMode b : {BlendMode::Opaque, BlendMode::Alpha, BlendMode::Additive})
+            for (CullMode c : {CullMode::Back, CullMode::None}) {
+                PipelineKey k;
+                k.blend = b, k.depth_write = b != BlendMode::Additive, k.cull = c, k.spin_copy = true;
+                k.coverage = k.transmission = picture;
+                keys.push_back(k);
+            }
+    // Their mask (View3D::spin_resolve).
+    for (CullMode c : {CullMode::Back, CullMode::None}) {
+        PipelineKey k;
+        k.depth_write = false, k.cull = c, k.spin_copy = k.spin_mask = true;
+        keys.push_back(k);
+    }
     // The cars' depth-only passes (scene::kDepthOnly), in the main views and the pictures.
     for (bool coverage : {false, true})
         for (CullMode c : {CullMode::Back, CullMode::None, CullMode::Front}) {
@@ -468,6 +526,12 @@ std::vector<PipelineKey> warm_keys() {
     PipelineKey reset;
     reset.cull = CullMode::None, reset.depth_write = false, reset.depth_reset = true;
     keys.push_back(reset);
+    // The post passes' full-screen quads drawn straight into the one-sample picture (View3D::draw, no vignette).
+    for (BlendMode b : {BlendMode::Opaque, BlendMode::Alpha}) {
+        PipelineKey k;
+        k.blend = b, k.cull = CullMode::None, k.depth_write = false, k.single = true;
+        keys.push_back(k);
+    }
     // The replay depth of field's downsampled pictures and layers (View3D::encode_dof), and the
     // spin copies' filter (View3D::spin_resolve).
     for (bool one_sample : {true, false})
@@ -487,7 +551,27 @@ void GpuContext::warm_pipelines() {
     stop_warming();
     warm_ = true;
     warm_stop_ = false;
-    warm_thread_ = std::thread([this, keys = warm_keys()] {
+    std::vector<PipelineKey> keys = warm_keys();
+    // The ghost car's passes in half of each pixel's samples (DrawItem::half_samples; without MSAA it draws by the
+    // dither, in the keys above): the opaque body, its blended passes with and without depth writes (glass, lamps,
+    // reflections), the additive glows; culled, double-sided and mirrored (the rear-view mirror). Built on the
+    // ghost's first frame otherwise (40-85 ms each on Metal).
+    const size_t before = keys.size();
+    if (half_samples()) {
+        struct Pass {
+            BlendMode blend;
+            bool depth_write;
+        };
+        for (CullMode c : {CullMode::Back, CullMode::None, CullMode::Front})
+            for (Pass p : {Pass{BlendMode::Opaque, true}, Pass{BlendMode::Alpha, true}, Pass{BlendMode::Alpha, false},
+                           Pass{BlendMode::Additive, false}}) {
+                PipelineKey k;
+                k.blend = p.blend, k.depth_write = p.depth_write, k.cull = c, k.half_samples = true;
+                keys.push_back(k);
+            }
+    }
+    LOG_INFO("3D pipelines to warm: %zu (%zu for the ghost's half samples)", keys.size(), keys.size() - before);
+    warm_thread_ = std::thread([this, keys = std::move(keys)] {
         const u64 t0 = SDL_GetTicksNS();
         int made = 0;
         for (const PipelineKey& k : keys) {
@@ -540,11 +624,12 @@ SDL_GPUGraphicsPipeline* GpuContext::pipeline(const PipelineKey& key) {
     const u64 t0 = SDL_GetTicksNS();
     SDL_GPUGraphicsPipeline* p = create_pipeline(key);
     LOG_INFO("3D pipeline built on first use in %.0f ms: blend %d, cull %d, depth write %d, lines %d, coverage %d, "
-             "alpha %d, spin copy %d, depth only %d, depth reset %d, fx %d, plain %d, gs filter %d, resample %d, "
-             "single %d, clipped %d",
+             "alpha %d, spin copy %d, spin mask %d, depth only %d, depth reset %d, fx %d, plain %d, gs filter %d, resample %d, "
+             "single %d, clipped %d, depth bias %d, half samples %d",
              double(SDL_GetTicksNS() - t0) / 1e6, int(key.blend), int(key.cull), int(key.depth_write), int(key.lines),
-             int(key.coverage), int(key.alpha), int(key.spin_copy), int(key.depth_only), int(key.depth_reset),
-             int(key.fx), int(key.plain), int(key.gs_filter), int(key.resample), int(key.single), int(key.clipped));
+             int(key.coverage), int(key.alpha), int(key.spin_copy), int(key.spin_mask), int(key.depth_only), int(key.depth_reset),
+             int(key.fx), int(key.plain), int(key.gs_filter), int(key.resample), int(key.single), int(key.clipped),
+             int(key.depth_bias), int(key.half_samples));
     std::lock_guard lock(pipelines_mutex_);
     auto [it, added] = pipelines_.emplace(key, p); // failures too, so we don't retry every frame
     if (!added && p) SDL_ReleaseGPUGraphicsPipeline(device_, p); // the warm-up made it meanwhile
@@ -570,7 +655,7 @@ SDL_GPUGraphicsPipeline* GpuContext::create_pipeline(const PipelineKey& key) {
     if (key.clipped) attrs[12] = {12, 0, SDL_GPU_VERTEXELEMENTFORMAT_FLOAT3, u32(offsetof(ClipVertex, b))};
 
     SDL_GPUColorTargetDescription color{};
-    color.format = kColorFormat;
+    color.format = key.accum ? accum_format_ : kColorFormat;
     SDL_GPUColorTargetBlendState& b = color.blend_state;
     // Never write alpha: the target is cleared to opaque and must stay opaque, otherwise
     // translucent texels (e.g. car paint layers, alpha-tested foliage) leak into the
@@ -627,6 +712,27 @@ SDL_GPUGraphicsPipeline* GpuContext::create_pipeline(const PipelineKey& key) {
         b.alpha_blend_op = SDL_GPU_BLENDOP_ADD;
         break;
     }
+    // Transmission (DrawOptions::transmission): the alpha is multiplied by the blend's own factor
+    // on the destination colour, so it ends as what the pixel lets through of what is behind.
+    if (key.transmission) {
+        if (!b.enable_blend) { // opaque: the colour as is, nothing let through
+            b.enable_blend = true;
+            b.src_color_blendfactor = SDL_GPU_BLENDFACTOR_ONE;
+            b.dst_color_blendfactor = SDL_GPU_BLENDFACTOR_ZERO;
+            b.color_blend_op = SDL_GPU_BLENDOP_ADD;
+        }
+        b.src_alpha_blendfactor = SDL_GPU_BLENDFACTOR_ZERO;
+        b.alpha_blend_op = SDL_GPU_BLENDOP_ADD;
+        switch (key.blend) {
+        case BlendMode::Opaque: b.dst_alpha_blendfactor = SDL_GPU_BLENDFACTOR_ZERO; break;
+        case BlendMode::Alpha: b.dst_alpha_blendfactor = SDL_GPU_BLENDFACTOR_ONE_MINUS_SRC_ALPHA; break;
+        case BlendMode::MultiplyDest: b.dst_alpha_blendfactor = SDL_GPU_BLENDFACTOR_SRC_ALPHA; break;
+        // The additive blends (frame alpha is off in these pictures, so the destination-alpha
+        // blends never come here).
+        default: b.dst_alpha_blendfactor = SDL_GPU_BLENDFACTOR_ONE; break;
+        }
+        b.color_write_mask |= SDL_GPU_COLORCOMPONENT_A;
+    }
     // GS-style frame alpha: the source alpha replaces the destination's (the GS never blends
     // the alpha channel), with the colour channels written or masked off.
     if (key.alpha != AlphaWrite::Keep) {
@@ -645,6 +751,13 @@ SDL_GPUGraphicsPipeline* GpuContext::create_pipeline(const PipelineKey& key) {
                                        SDL_GPU_COLORCOMPONENT_A;
     }
     if (key.depth_only) b.color_write_mask = 0;
+    if (key.spin_mask) { // black where the copies cover, whatever their colour
+        b.enable_blend = true;
+        b.src_color_blendfactor = b.dst_color_blendfactor = SDL_GPU_BLENDFACTOR_ZERO;
+        b.src_alpha_blendfactor = b.dst_alpha_blendfactor = SDL_GPU_BLENDFACTOR_ZERO;
+        b.color_blend_op = b.alpha_blend_op = SDL_GPU_BLENDOP_ADD;
+        b.color_write_mask = SDL_GPU_COLORCOMPONENT_R | SDL_GPU_COLORCOMPONENT_G | SDL_GPU_COLORCOMPONENT_B;
+    }
     if (key.depth_reset) { // the depth alone, whatever is there (GT3's Z resets)
         b.enable_blend = false;
         b.enable_color_write_mask = true;
@@ -656,6 +769,7 @@ SDL_GPUGraphicsPipeline* GpuContext::create_pipeline(const PipelineKey& key) {
     info.fragment_shader = key.depth_reset ? fs_no_color_
                            : key.spin_copy ? fs_copy_
                            : key.resample  ? fs_resample_
+                           : key.half_samples ? fs_half_
                            : key.fx        ? fs_fx_
                            : key.gs_filter ? fs_filter_
                            : key.plain     ? fs_plain_
@@ -671,9 +785,23 @@ SDL_GPUGraphicsPipeline* GpuContext::create_pipeline(const PipelineKey& key) {
                                                                             : SDL_GPU_CULLMODE_FRONT;
     info.rasterizer_state.front_face = SDL_GPU_FRONTFACE_COUNTER_CLOCKWISE;
     info.rasterizer_state.enable_depth_clip = true;
+    if (key.depth_bias) {
+        // Towards the eye on the reversed depth. A float buffer's unit is 2^-23 of the face's
+        // depth: 64 of them are about 0.5 mm at 60 m, more than the faces' differences and well
+        // under GT3's Z step there (~3 mm). The fixed-point fallbacks' unit is absolute and larger.
+        info.rasterizer_state.enable_depth_bias = true;
+        info.rasterizer_state.depth_bias_constant_factor =
+            depth_format_ == SDL_GPU_TEXTUREFORMAT_D32_FLOAT ? 64.0f
+            : depth_format_ == SDL_GPU_TEXTUREFORMAT_D24_UNORM ? 2.0f : 1.0f;
+        // At a grazing angle, a sixteenth of a pixel's depth change: covers the rounding of two
+        // triangulations of one plane. Not more: a whole pixel's worth in a small or low-resolution
+        // view is centimetres of road, and the face lifted that far hid the start line painted
+        // 1 cm above it (A-4's preview box, issue 429) and faces other models draw over it later.
+        info.rasterizer_state.depth_bias_slope_factor = 1.0f / 16.0f;
+    }
     info.multisample_state.sample_count = key.single ? SDL_GPU_SAMPLECOUNT_1 : samples_;
     info.depth_stencil_state.enable_depth_test = !key.single;
-    info.depth_stencil_state.enable_depth_write = key.depth_write || key.depth_reset;
+    info.depth_stencil_state.enable_depth_write = (key.depth_write || key.depth_reset) && !key.spin_mask;
     // GT3's depth test, for every pass with or without depth writes: GEQUAL on a reversed depth
     // (render::perspective: 1 near, 0 far), so second passes over the same vertices (decals,
     // reflections) pass on equal depth.
@@ -702,15 +830,11 @@ SDL_GPUGraphicsPipeline* GpuContext::create_pipeline(const PipelineKey& key) {
     return p;
 }
 
-SDL_GPUTexture* GpuContext::acquire_texture(Uploader& up, u32 w, u32 h, const u32* rgba) {
+SDL_GPUTexture* GpuContext::acquire_texture(Uploader& up, u32 w, u32 h, const u32* rgba, const std::array<u64, 2>* known) {
     if (w == 0 || h == 0) return nullptr;
-    // FNV-1a and a multiply-rotate mix over the texels: a 128-bit content key.
-    TextureKey key{w, h, {14695981039346656037ull, 0x9E3779B97F4A7C15ull}};
-    for (size_t i = 0, n = size_t(w) * h; i < n; ++i) {
-        key.hash[0] = (key.hash[0] ^ rgba[i]) * 1099511628211ull;
-        u64 x = key.hash[1] + rgba[i] * 0xBF58476D1CE4E5B9ull;
-        key.hash[1] = ((x << 31) | (x >> 33)) * 0x94D049BB133111EBull;
-    }
+    // A 128-bit content key over the texels.
+    const std::array<u64, 2> hash = known ? *known : texel_hash(rgba, size_t(w) * h);
+    TextureKey key{w, h, {hash[0], hash[1]}};
     if (auto it = textures_by_key_.find(key); it != textures_by_key_.end()) {
         ++shared_textures_[it->second].holders;
         return it->second;

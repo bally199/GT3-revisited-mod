@@ -67,17 +67,49 @@ layout(set = 3, binding = 0) uniform FragmentUniforms {
     vec4 grade2;         // the post pass: x black, y white (levels), z 1 = grade on;
                          // w 1 = write alpha 1 (coverage) for this opaque primitive
     vec4 env_c0;         // GT3 reflection weight rows: c0 + c1 min(V.N, 0) per channel;
-    vec4 env_c1;         // env_c0.w = 1: valid (else the scalar env_sky.w term)
+    vec4 env_c1;         // env_c0.w = 1: valid (else the scalar env_sky.w term); w: a car reflection's
+                         // weight where the pass under it failed its alpha test (params.x: its ref)
     vec4 output_mode;    // x = 1: store 5 bits per channel (GT3's PSMCT16 reflection map);
                          // y = 1: the vertex colour is linear in screen space (GT3's guard band);
                          // z = 1: the texture filtered as the GS does (gs_bilinear below);
                          // w = 1: a car reflection pass with GS TEST.DATE (drawn where Ad < 0x80)
     // GT3's wheel spin blurs (DrawItem::wheel_blur; wheel_texture below): x 1 = the tyre's tread,
-    // 2 = the rim; y the rim's mip level. wheel_steps: the tread's three S shifts / the rim's
+    // 2 = the rim; y the rim's mip level; z > 0: DrawItem::fade, the share of pixels drawn. wheel_steps: the tread's three S shifts / the rim's
     // four angles. The SPIN_COPIES variant: w the copies' cells (DrawItem::spin_turn).
     vec4 wheel_blur;
     vec4 wheel_steps; // DrawItem::gs_bilinear: xy the texture's size
+    // scene::Primitive::uv_region: the part of the texture the primitive shows (min u, min v,
+    // max u, max v); an axis with max <= min: none (region_uv).
+    vec4 uv_region;
+    // DrawOptions::picture_scale: the colour c leaves as c + c x picture.x - picture.y (0, 0: as it is).
+    // z: the sampler's anisotropic taps at most (1: none; 0: the base level only), for region_uv.
+    vec4 picture;
 } u;
+
+// The texture coordinates kept inside the primitive's region of its texture (u.uv_region), in from
+// its edges by as far as the filter reaches along each axis: filtering never takes in a picture
+// packed beside it. A region narrower than that: its middle. The filter: half a texel of the mip
+// level it reads, which anisotropic filtering (u.picture.z taps at most) picks by the footprint's
+// minor axis, its taps spread along the major one (that axis's extent only: the rails' long
+// footprint along u at a grazing view took their whole height in v to its middle row, a dark band).
+// The level: from major / taps with taps the unrounded ratio (capped at u.picture.z), i.e. from
+// max(minor, major / u.picture.z) as the Vulkan spec picks it. The rounded-up count that
+// EXT_texture_filter_anisotropic describes gives a finer level, so this is the coarser of the two.
+vec2 region_uv(vec2 uv) {
+    vec4 r = u.uv_region;
+    bvec2 on = greaterThan(r.zw, r.xy);
+    if (!any(on)) return uv;
+    vec2 size = vec2(textureSize(u_tex, 0));
+    vec2 dx = dFdx(uv) * size, dy = dFdy(uv) * size;
+    float lx = length(dx), ly = length(dy);
+    float major = max(lx, ly), minor = min(lx, ly);
+    float taps = clamp(major / max(minor, 1e-6), 1.0, max(u.picture.z, 1.0));
+    float level = u.picture.z < 0.5 ? 1.0 : exp2(ceil(log2(max(major / taps, 1.0))));
+    vec2 along = taps > 1.0 ? abs(lx >= ly ? dx : dy) : vec2(0.0);
+    vec2 inset = (0.5 * level + 0.5 * along) / size, mid = 0.5 * (r.xy + r.zw);
+    vec2 c = clamp(uv, min(r.xy + inset, mid), max(r.zw - inset, mid));
+    return vec2(on.x ? c.x : uv.x, on.y ? c.y : uv.y);
+}
 
 // GT3's per-vertex reflection weight (VU kernel): C0 + C1 min(V.N, 0), V the unit vector
 // from the eye. Without decoded rows: 1 + C1 min(V.N, 0) with the scalar C1 in env_sky.w.
@@ -165,8 +197,11 @@ vec3 env_color(vec3 dir) {
 // 256-entry table per output channel c: t = clamp((i / 255 - black) / (white - black), 0, 1)
 // (entry 0 unclamped), L_c[i] = trunc(255 (t^2 + 2 g_c t (1 - t))) clamped; a saturation
 // matrix M[c][k] = trunc(s' + m w_k) for c = k, trunc(m w_k) otherwise (s' = min(128 s, 255),
-// m = max(128 - s', 0), w = 0.30 0.59 0.11); out_c = min(255, sum_k (L_c[in_k] M[c][k]) >> 7).
+// m = max(128 - s', 0), w = 0.30 0.59 0.11); out_c = min(255, sum_k (L_c[in_k] M[c][k]) >> 7). With
+// grade2.z 2 the tables are the app's own (DrawOptions::PostGrade::table, texture u_sphere).
 vec3 grade_table(float i, float inv) {
+    // An app's own table (grade2.z 2): the three levels for input i, texel i of u_sphere.
+    if (u.grade2.z > 1.5) return floor(texelFetch(u_sphere, ivec2(int(i), 0), 0).rgb * 255.0 + 0.5);
     float t = (i / 255.0 - u.grade2.x) * inv;
     if (i > 0.5) t = clamp(t, 0.0, 1.0);
     vec3 g = clamp(u.grade.rgb, 0.0, 1.0);
@@ -194,25 +229,36 @@ vec3 gt3_grade(vec3 c) {
 // blurred picture laid over the frame. The mean of grade.x x grade.y bilinear taps spaced
 // grade.zw apart around v_uv x view_row0.xy + view_row0.zw (one tap: the plain bilinear sample),
 // every tap clamped to view_row1 (the used part of the texture, half a texel in from its edges: a
-// clamp to its edge), at the weight tint.a.
+// clamp to its edge), at the weight tint.a. flat_color.z = 1 (View3D::spin_resolve): u_sphere is a
+// mask, black where the taps count; each tap weighs by its coverage (1 - the mask), and the result
+// by the pixel's own (none: left as it is). flat_color.w > 0 (the glow): each tap less it, held to 0;
+// the mean times tint.rgb.
 vec4 dof_sample() {
     vec2 uv = v_uv * u.view_row0.xy + u.view_row0.zw;
     vec2 n = max(u.grade.xy, vec2(1.0));
-    // flat_color.xy > 0: the taps weighted by a Gaussian of that spread (in taps) per axis, else
-    // equally (a box mean).
+    // flat_color.xy > 0: the taps weighted by a Gaussian of that spread (in taps) per axis; < 0: by
+    // a tent reaching nothing at -flat_color.xy taps out; else equally (a box mean).
     vec2 s = u.flat_color.xy;
+    bool masked = u.flat_color.z > 0.5;
     vec3 sum = vec3(0.0);
     float total = 0.0;
     for (float j = 0.0; j < n.y; j += 1.0)
         for (float i = 0.0; i < n.x; i += 1.0) {
             vec2 k = vec2(i, j) - 0.5 * (n - 1.0);
-            vec2 g = vec2(s.x > 0.0 ? exp(-0.5 * k.x * k.x / (s.x * s.x)) : 1.0,
-                          s.y > 0.0 ? exp(-0.5 * k.y * k.y / (s.y * s.y)) : 1.0);
+            vec2 g = vec2(s.x > 0.0 ? exp(-0.5 * k.x * k.x / (s.x * s.x)) : s.x < 0.0 ? max(1.0 + abs(k.x) / s.x, 0.0) : 1.0,
+                          s.y > 0.0 ? exp(-0.5 * k.y * k.y / (s.y * s.y)) : s.y < 0.0 ? max(1.0 + abs(k.y) / s.y, 0.0) : 1.0);
             float w = g.x * g.y;
-            sum += w * texture(u_tex, clamp(uv + k * u.grade.zw, u.view_row1.xy, u.view_row1.zw)).rgb;
+            vec2 t = clamp(uv + k * u.grade.zw, u.view_row1.xy, u.view_row1.zw);
+            if (masked) w *= 1.0 - texture(u_sphere, t).r;
+            vec3 c = texture(u_tex, t).rgb;
+            if (u.flat_color.w > 0.0) c = max(c - u.flat_color.w, vec3(0.0)); // (the glow's threshold)
+            sum += w * c;
             total += w;
         }
-    return vec4(sum / total, u.tint.a);
+    if (!masked) return vec4(sum / total * u.tint.rgb, u.tint.a);
+    float own = 1.0 - texture(u_sphere, clamp(uv, u.view_row1.xy, u.view_row1.zw)).r;
+    if (own <= 0.0 || total <= 0.0) return vec4(0.0);
+    return vec4(sum / total * u.tint.rgb, u.tint.a * own);
 }
 #endif
 
@@ -290,7 +336,15 @@ void shade() {
         // Car reflection pass (PS2 ALPHA Cs*Ad + Cd): environment colour times the
         // pass colour, weighted through SRC_ALPHA blending by the reflectivity Ad = the
         // base pass's texel alpha (bound texture; white when none) x vertex alpha.
-        float ad = v_color.a * wheel_texture(v_uv).a;
+        // Texels at or below params.x (scene::Primitive::under_ref) failed that pass's alpha test
+        // and wrote nothing: the alpha under it (env_c1.w) stays there.
+        // params.x >= 2: only those failing texels (ref = params.x - 2), the pass's hole, which
+        // View3D draws before the items after the car body (its wheels).
+        float ta = wheel_texture(v_uv).a;
+        float under_ref = u.params.x >= 2.0 ? u.params.x - 2.0 : u.params.x;
+        if (under_ref >= 0.0 && ta <= under_ref) ta = u.env_c1.w;
+        else if (u.params.x >= 2.0) discard;
+        float ad = v_color.a * ta;
         // GS TEST.DATE with DATM 0: only where Ad < 0x80 (0x80 = 1.0 here), not on texels at full
         // reflectivity. (The 0x80 an earlier reflection pass leaves: the decoder drops the
         // triangles such a pass repeats.)
@@ -327,7 +381,7 @@ void shade() {
         return;
     }
 #endif // PLAIN
-    vec4 t = wheel_texture(v_uv);
+    vec4 t = wheel_texture(region_uv(v_uv));
     vec4 c = vec4(gs_texel(t.rgb), t.a) * v_color;
     if (u.params.w > 1.5) {
         // Road sheen: the texel modulated by its VU program's lit colour (model.vert), fogged
@@ -380,12 +434,19 @@ void shade() {
 // mean of the copies it holds, and each copy's own depth keeps whatever lies behind its spokes (the
 // brake parts) sharp. A pixel's samples hold one copy each; the cells of a 4 x 4 ordered pattern
 // share out the rest, so a pixel's copies spread over the whole turn. Without sample masks (OpenGL
-// ES 3.0) the copies come one to a pixel (as many as cells).
+// ES 3.0) the copies come one to a pixel (as many as cells). No cells (View3D's mask of the copies,
+// PipelineKey::spin_mask): every copy on every sample, the area the turn sweeps.
 const int kSpinCells[16] = int[16](0, 8, 2, 10, 12, 4, 14, 6, 3, 11, 1, 9, 15, 7, 13, 5);
 
 void spin_copy_samples() {
     int copy = v_copy;
     int cells = int(u.wheel_blur.w + 0.5);
+    if (cells <= 0) {
+#ifndef NO_SAMPLE_MASK
+        gl_SampleMask[0] = -1; // (an output: left unset it would be undefined)
+#endif
+        return;
+    }
     ivec2 p = ivec2(gl_FragCoord.xy) & 3;
     if (kSpinCells[p.y * 4 + p.x] * cells / 16 != copy % cells) discard;
 #ifndef NO_SAMPLE_MASK
@@ -394,6 +455,14 @@ void spin_copy_samples() {
 }
 #endif
 
+// DrawItem::fade: a pixel is drawn when its 4 x 4 ordered-dither threshold lies below the share.
+const float kDither[16] = float[16](0.0, 8.0, 2.0, 10.0, 12.0, 4.0, 14.0, 6.0, 3.0, 11.0, 1.0, 9.0, 15.0, 7.0, 13.0, 5.0);
+bool faded_out() {
+    if (u.wheel_blur.z <= 0.0) return false;
+    ivec2 p = ivec2(gl_FragCoord.xy) & 3;
+    return (kDither[p.y * 4 + p.x] + 0.5) / 16.0 >= u.wheel_blur.z;
+}
+
 void main() {
 #ifdef RESAMPLE
     o_color = dof_sample();
@@ -401,11 +470,16 @@ void main() {
 #ifdef SPIN_COPIES
     spin_copy_samples();
 #endif
-    if (v_fog_w.y > 0.0) discard;
+#if defined(HALF_SAMPLES) && !defined(NO_SAMPLE_MASK)
+    // DrawItem::half_samples: the samples View3D chose (wheel_blur.w), depth test and writes on those alone.
+    gl_SampleMask[0] = int(u.wheel_blur.w + 0.5);
+#endif
+    if (v_fog_w.y > 0.0 || faded_out()) discard;
     v_color = u.output_mode.y > 0.5 ? v_color_in * gl_FragCoord.w : v_color_in;
     v_lit = v_lit_w * gl_FragCoord.w;
     v_fog = v_fog_w.x * gl_FragCoord.w;
     shade();
+    o_color.rgb = o_color.rgb + o_color.rgb * u.picture.x - u.picture.y;
     // GT3's reflection map is a PSMCT16 frame buffer: each write keeps c8 >> 3 (read back as
     // c5 << 3).
     if (u.output_mode.x > 0.5) o_color.rgb = floor(clamp(o_color.rgb, 0.0, 1.0) * (255.0 / 8.0) + 1e-4) * (8.0 / 255.0);

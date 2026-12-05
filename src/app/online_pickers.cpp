@@ -4,7 +4,11 @@
 
 #include "app/app.h"
 #include "app/ui.h"
+#include "base/frame_clock.h"
 #include "base/log.h"
+#include "formats/course/ai_lines.h"
+#include "formats/course/course_file.h"
+#include "formats/course/road.h"
 #include "formats/model/car_model.h"
 #include "formats/model/wheel_spec.h"
 #include "game/data/car_database.h"
@@ -14,6 +18,7 @@
 #include "menu/flow/menu_sound.h"
 #include "menu/flow/options.h"
 #include "race/backend.h"
+#include "race/custom_paints.h"
 #include "race/paint.h"
 #include "render/gpu_model.h"
 #include "render/showroom.h"
@@ -89,6 +94,36 @@ constexpr Color kStripBack{0, 0, 0, 150};
 
 } // namespace
 
+int course_grid_size(const Vfs& vfs, const std::string& course) {
+    std::optional<Bytes> f = vfs.read(course_file_path(vfs, course));
+    if (!f) return 0;
+    try {
+        const course::CourseFile cf = course::CourseFile::parse(*f);
+        return int(course::Road::parse(cf.section(*f, course::kSlotRoad)).grid.size());
+    } catch (const std::exception& e) {
+        LOG_WARN("%s's start grid: %s", course.c_str(), e.what());
+        return 0;
+    }
+}
+
+int course_field_size(const Vfs& vfs, const std::string& course) {
+    std::optional<Bytes> f = vfs.read(course_file_path(vfs, course));
+    if (!f) return 0;
+    try {
+        const course::CourseFile cf = course::CourseFile::parse(*f);
+        const int grid = int(course::Road::parse(cf.section(*f, course::kSlotRoad)).grid.size());
+        if (grid <= 0) return 0;
+        const ByteSpan lines = cf.section(*f, course::kSlotAiLines);
+        bool line = false;
+        if (!lines.empty())
+            for (const course::AiLine& l : course::AiLines::parse(lines).lines) line = line || !l.points.empty();
+        return line ? kMaxFieldCars : std::min(grid, 8);
+    } catch (const std::exception& e) {
+        LOG_WARN("%s's start grid: %s", course.c_str(), e.what());
+        return 0;
+    }
+}
+
 void picker_sound(App& app, const char* name) {
     static menu::flow::MenuSounds* sounds = nullptr; // kept for the app's life (like the menus' own)
     static bool tried = false;
@@ -100,12 +135,6 @@ void picker_sound(App& app, const char* name) {
     if (!sounds || !sounds->loaded()) return;
     sounds->set_enabled(menu::flow::option_value(&app.config(), "menu_se") != "off");
     sounds->play(app.audio().voices(), name);
-}
-
-void draw_paint_chip(Ui& ui, float x, float y, float w, float h, u32 rgb, bool focused) {
-    if (focused) ui.fill_round(x - 2, y - 2, w + 4, h + 4, 3, colors::kAccent);
-    ui.fill_round(x - 1, y - 1, w + 2, h + 2, 2, Color{0, 0, 0});
-    ui.fill_round(x, y, w, h, 2, Color{u8(rgb), u8(rgb >> 8), u8(rgb >> 16)});
 }
 
 // --- disc art ---
@@ -448,9 +477,9 @@ CarTurntable::~CarTurntable() {
     if (s_ && s_->env && s_->gpu) SDL_ReleaseGPUTexture(s_->gpu->device(), s_->env);
 }
 
-void CarTurntable::draw(App& app, const SDL_FRect& dst, const data::CarDatabase& db, const PickerCar& car, int paint,
+bool CarTurntable::draw(App& app, const SDL_FRect& dst, const data::CarDatabase& db, const PickerCar& car, int paint,
                         PickerArt& art) {
-    if (!app.gpu() || !app.vfs() || dst.w < 8 || dst.h < 8) return;
+    if (!app.gpu() || !app.vfs() || dst.w < 8 || dst.h < 8) return false;
     if (!s_) s_ = std::make_unique<State>();
     State& s = *s_;
     s.gpu = app.gpu();
@@ -483,9 +512,11 @@ void CarTurntable::draw(App& app, const SDL_FRect& dst, const data::CarDatabase&
         s.shown_car = car.label;
         s.model.reset();
         std::optional<Bytes> file;
+        bool menu_model = false;
         if (!car.model.empty()) {
             // Menu cars load menu/cars/<model> (the showroom's own models), the race files as a fallback.
             file = app.vfs()->read("menu/cars/" + car.model);
+            menu_model = file.has_value();
             if (!file) file = app.vfs()->read("cars/day/" + car.model);
         }
         if (file) try {
@@ -494,11 +525,20 @@ void CarTurntable::draw(App& app, const SDL_FRect& dst, const data::CarDatabase&
                 opt.menu_tyres = true;
                 opt.paint = paint;
                 opt.wheel_spec = race::car_setup_from_database(db, car.label).wheels;
-                opt.body_mod = body_mod_for_car(db, car.label, paint);
+                opt.body_mod = body_mod_for_car(db, car.label, paint, data::CarScene::Menu);
                 std::optional<Bytes> wheel_file;
                 if (!car.wheel.empty()) wheel_file = app.vfs()->read("wheel/" + car.wheel);
                 else if (!opt.body_mod.wheel.empty()) wheel_file = app.vfs()->read("wheel/" + opt.body_mod.wheel);
                 if (wheel_file) opt.wheel_override = *wheel_file;
+                // A menu rim with nothing to draw: the race car's.
+                if (menu_model && !wheel_file)
+                    opt.stand_in_rim = [&app, model = car.model] {
+                        return race_rim([&app](const std::string& p) { return app.vfs()->read(p); }, model);
+                    };
+                if (menu_model) // (a texture pack's picture for the race's tyre)
+                    opt.other_tyre = [&app, model = car.model] {
+                        return race_tyre([&app](const std::string& p) { return app.vfs()->read(p); }, model);
+                    };
                 scene::Model m = load_car_model(*file, opt, car.model);
                 // Showroom pose: the body rides q (ride height) above the floor, the wheels on it.
                 if (auto spec = sim::build_car_spec(db, car.label); spec && spec->axle[0].ride_height > 0) {
@@ -518,12 +558,12 @@ void CarTurntable::draw(App& app, const SDL_FRect& dst, const data::CarDatabase&
             s.yaw_v = 0;
             s.dist = 0.4f, s.dist_v = 0;
             s.frames = 0;
-            s.ticks = SDL_GetTicksNS();
+            s.ticks = frame_clock::now_ns();
         }
     }
-    if (!s.model) return;
+    if (!s.model) return false;
     // 60 Hz steps of the showroom's integrator: v += a / 60, v -= v c / 60, x += v / 60.
-    u64 now = SDL_GetTicksNS();
+    u64 now = frame_clock::now_ns();
     int steps = std::clamp(int(double(now - s.ticks) / 1e9 * 60.0 + 0.5), 0, 30);
     if (steps > 0) s.ticks = now;
     const float yaw_a = s.cam.valid ? s.cam.key(0x42) : -10, damp = s.cam.valid ? s.cam.key(0x43) : 0.5f;
@@ -553,7 +593,7 @@ void CarTurntable::draw(App& app, const SDL_FRect& dst, const data::CarDatabase&
     const render::Mat4 view = render::look_at(eye, target, {0, 1, 0});
     const render::Mat4 proj = render::perspective(vfov, aspect, 0.1f, 1000.0f);
     const float fade = std::clamp(float(s.frames - 5) / 40.0f, 0.0f, 1.0f);
-    if (fade <= 0) return;
+    if (fade <= 0) return false;
     if (!s.view) s.view = std::make_unique<render::View3D>(*app.gpu());
     if (!s.mirror) s.mirror = std::make_unique<render::View3D>(*app.gpu());
     SDL_Renderer* r = app.renderer();
@@ -572,6 +612,7 @@ void CarTurntable::draw(App& app, const SDL_FRect& dst, const data::CarDatabase&
     o.composite_alpha = fade;
     s.view->draw(r, dst, view, proj, eye, {{s.model.get(), {}, 0}}, o);
     SDL_FlushRenderer(r);
+    return true;
 }
 
 std::string car_icon_name(const PickerCar& c) {
@@ -579,33 +620,6 @@ std::string car_icon_name(const PickerCar& c) {
     game::GtData::ArcadeCar a;
     a.label = c.arcade;
     return a.image();
-}
-
-// --- footers and hover ---
-
-bool hovering(const PointerInput& pointer, const UiRect& r) {
-    float x = 0, y = 0;
-    return pointer.hover_pos(x, y) && r.contains(x, y);
-}
-
-void footer_actions(Ui& ui, std::string_view hint, const std::vector<FooterAction>& actions, HitList& hits, int id,
-                    const PointerInput& pointer) {
-    const float y = ui.height() - 16;
-    ui.fill(0, y, ui.width(), 16, colors::kPanel);
-    float x = ui.safe().right() - 4;
-    for (auto it = actions.rbegin(); it != actions.rend(); ++it) {
-        const float w = Ui::text_width(it->label) + 12;
-        x -= w;
-        const UiRect r{x, y + 1.5f, w, 13};
-        const bool hot = hovering(pointer, r);
-        ui.fill_round(r.x, r.y, r.w, r.h, 3, hot ? colors::kHighlight : Color{40, 44, 58});
-        ui.frame_round(r.x, r.y, r.w, r.h, 3, 1, hot ? colors::kAccent : colors::kOutline);
-        ui.text(r.x + 6, y + 4, it->label, hot ? colors::kAccent : colors::kText);
-        hits.add(r, id, it->arg);
-        x -= 4;
-    }
-    const float room = x - (ui.safe().x + 8) - 6;
-    if (room > 16) ui.text(ui.safe().x + 8, y + 4, Ui::clip(hint, room), colors::kDim);
 }
 
 void add_arcade_cars(App& app, const data::CarDatabase& db, const game::GtData& gd, std::vector<PickerCar>& cars) {
@@ -635,23 +649,6 @@ void assign_car_classes(std::vector<PickerCar>& cars, bool dirt, const std::func
         e.arcade_class = as_arcade ? 0 : game::car_class(f, dirt);
         e.class_text = game::car_class_text(f, dirt);
     }
-}
-
-void value_arrows(Ui& ui, const UiRect& r, std::string_view value, Color c, HitList& hits, int left, int right, int arg,
-                  const PointerInput& pointer, float indent) {
-    constexpr float kArrowW = 24;
-    auto arrow = [&](float x, const char* glyph, int id) {
-        const UiRect a{x, r.y, kArrowW, r.h};
-        const bool hot = hovering(pointer, a);
-        ui.fill_round(a.x, a.y, a.w, a.h, 3, hot ? colors::kHighlight : Color{40, 44, 58});
-        ui.frame_round(a.x, a.y, a.w, a.h, 3, 1, hot ? colors::kAccent : colors::kOutline);
-        ui.text_center_in(a.x, a.w, r.y + (r.h - Ui::kChar) / 2, glyph, hot ? colors::kAccent : colors::kText);
-        hits.add(a, id, arg);
-    };
-    arrow(r.x, "<", left);
-    arrow(r.right() - kArrowW, ">", right);
-    const float x = r.x + kArrowW + 6 + indent;
-    ui.text(x, r.y + (r.h - Ui::kChar) / 2, Ui::clip(value, r.right() - kArrowW - 4 - x), c);
 }
 
 // --- car picker ---
@@ -695,6 +692,14 @@ std::vector<PaintInfo> CarPicker::paints(App& app, const PickerCar& c) const {
             int n = gd->color_count(c.label);
             for (int i = 0; i < n; ++i) out.push_back(info(gd->color_id(c.label, i)));
         }
+    } else if (const data::ModCar* m = db_ ? db_->mod_car(c.label) : nullptr; m && !m->paints.empty()) {
+        // A mod car's own paints ([paints]), as the race draws them (race::CarColors::add_mod_cars).
+        auto byte = [](float v) { return u32(std::lround(std::clamp(v, 0.0f, 1.0f) * 255.0f)); };
+        for (size_t i = 0; i < m->paints.size(); ++i)
+            if (c.garage < 0 || int(i) == c.paint) {
+                const std::array<float, 3>& v = m->paints[i].second;
+                out.push_back({byte(v[0]) | byte(v[1]) << 8 | byte(v[2]) << 16, ""});
+            }
     } else if (app.vfs()) {
         static race::CarColors colors; // the disc's paint table, when GT Mode data is not loaded
         static bool loaded = colors.load(*app.vfs());
@@ -708,6 +713,14 @@ std::vector<PaintInfo> CarPicker::paints(App& app, const PickerCar& c) const {
             }
     }
     if (out.empty()) out.push_back({0x808080, ""});
+    // The model's custom colours after the disc's (race/custom_paints.h): paint index disc count + k.
+    if (c.garage < 0) {
+        std::shared_ptr<const race::CustomPaints> custom = race::custom_paints();
+        const std::string key = db_ ? race::paint_key(*db_, c.label, c.model) : c.model; // (a mod car's own list)
+        if (custom->disc_count(key) == int(out.size()))
+            for (const race::CustomPaint& p : custom->of(key))
+                if (p.listed()) out.push_back({p.rgb, p.name});
+    }
     return out;
 }
 
@@ -1009,7 +1022,7 @@ void CarPicker::render(App& app, Ui& ui) {
         ui.clear();
         ui.header("CAR SELECT", "");
         ui.text_center(150, "No cars", colors::kBad);
-        footer_actions(ui, "", {{"Triangle: back", kBack}}, hits_, kFooter, pointer_);
+        footer_actions(ui, "", {{"{Triangle}: back", kBack}}, hits_, kFooter, pointer_);
         return;
     }
     if (in_group_ && !groups_.empty()) render_cars(app, ui);
@@ -1045,19 +1058,19 @@ void CarPicker::render_groups(App& app, Ui& ui) {
     ui.header("CAR SELECT", by_class_ ? "Choose a class" : "Choose a maker");
     render_tabs(app, ui, kTabsY);
     std::vector<FooterAction> foot;
-    if (!groups_.empty()) foot.push_back({"Cross: its cars", kChoose});
-    if (has_classes_) foot.push_back({by_class_ ? "L1/R1: makers" : "L1/R1: classes", kSwitchView});
-    if (allowed_) foot.push_back({allowed_only_ ? "Square: all cars" : "Square: allowed only", kToggleFilter});
-    foot.push_back({"Triangle: back", kBack});
+    if (!groups_.empty()) foot.push_back({"{Cross}: its cars", kChoose});
+    if (has_classes_) foot.push_back({by_class_ ? "{L1}/{R1}: makers" : "{L1}/{R1}: classes", kSwitchView});
+    if (allowed_) foot.push_back({allowed_only_ ? "{Square}: all cars" : "{Square}: allowed only", kToggleFilter});
+    foot.push_back({"{Triangle}: back", kBack});
     if (groups_.empty()) {
         if (!filtering()) {
             ui.text_center(130, "No cars here.", colors::kText);
         } else {
             ui.text_center(130, by_class_ ? "No class car meets this lobby's rules." : "No maker's car meets this lobby's rules.",
                            colors::kText);
-            ui.text_center(146, !has_classes_ ? "Show all cars (Square)."
-                                : by_class_   ? "Try the makers (L1/R1), or show all cars (Square)."
-                                              : "Try the classes (L1/R1), or show all cars (Square).",
+            ui.text_center(146, !has_classes_ ? "Show all cars ({Square})."
+                                : by_class_   ? "Try the makers ({L1}/{R1}), or show all cars ({Square})."
+                                              : "Try the classes ({L1}/{R1}), or show all cars ({Square}).",
                            colors::kDim);
         }
         footer_actions(ui, "", foot, hits_, kFooter, pointer_);
@@ -1101,7 +1114,7 @@ void CarPicker::render_groups(App& app, Ui& ui) {
         ui.scrollbar(view, float(rows) * (gr.h + gr.gap), float(group_scroll_) * (gr.h + gr.gap));
     }
     ui.text_center(gr.y0 + float(gr.rows) * (gr.h + gr.gap) + 2, groups_[size_t(group_)].title, colors::kAccent);
-    footer_actions(ui, "Arrows: choose", foot, hits_, kFooter, pointer_);
+    footer_actions(ui, "{Arrows}: choose", foot, hits_, kFooter, pointer_);
 }
 
 void CarPicker::render_cars(App& app, Ui& ui) {
@@ -1235,12 +1248,12 @@ void CarPicker::render_cars(App& app, Ui& ui) {
     std::string note = note_ ? note_(car_, paint) : "";
     if (!note.empty()) ui.text_center(kStripY + 38, Ui::clip(note, 600), colors::kBad);
     else ui.text_center(kStripY + 38, std::to_string(pos_ + 1) + " / " + std::to_string(n), colors::kDim);
-    std::vector<FooterAction> foot{{"Cross: choose", kChoose}};
-    if (allowed_) foot.push_back({allowed_only_ ? "Square: all cars" : "Square: allowed only", kToggleFilter});
+    std::vector<FooterAction> foot{{"{Cross}: choose", kChoose}};
+    if (allowed_) foot.push_back({allowed_only_ ? "{Square}: all cars" : "{Square}: allowed only", kToggleFilter});
     const char* groups = by_class_ ? "classes" : "makers";
-    if (!from_groups_) foot.push_back({std::string("Circle: ") + groups, kGroups});
-    foot.push_back({from_groups_ ? std::string("Triangle: ") + groups : std::string("Triangle: back"), kBack});
-    footer_actions(ui, "Left/Right: car (L1/R1: x10)   Up/Down: paint", foot, hits_, kFooter, pointer_);
+    if (!from_groups_) foot.push_back({std::string("{Circle}: ") + groups, kGroups});
+    foot.push_back({from_groups_ ? std::string("{Triangle}: ") + groups : std::string("{Triangle}: back"), kBack});
+    footer_actions(ui, "{Left/Right}: car ({L1}/{R1}: x10)   {Up/Down}: paint", foot, hits_, kFooter, pointer_);
 }
 
 // --- course picker ---
@@ -1334,7 +1347,7 @@ void CoursePicker::render(App& app, Ui& ui, PickerArt& art) {
     if (!n) {
         ui.header("COURSE SELECT", "");
         ui.text_center(150, "No courses", colors::kBad);
-        footer_actions(ui, "", {{"Triangle: back", 1}}, hits_, kFooter, pointer_);
+        footer_actions(ui, "", {{"{Triangle}: back", 1}}, hits_, kFooter, pointer_);
         return;
     }
     const PickerCourse& c = (*courses_)[size_t(sel_)];
@@ -1410,7 +1423,7 @@ void CoursePicker::render(App& app, Ui& ui, PickerArt& art) {
         ui.text_right(Ui::kWidth - 6, kY + 17, ">", colors::kAccent);
         hits_.add({Ui::kWidth - 20, kY - 4, 20, kIconH + 8}, kStripArrow, 1);
     }
-    footer_actions(ui, "Left/Right: course (L1/R1: x10)", {{"Cross: choose", 0}, {back_, 1}}, hits_,
+    footer_actions(ui, "{Left/Right}: course ({L1}/{R1}: x10)", {{"{Cross}: choose", 0}, {back_, 1}}, hits_,
                    kFooter, pointer_);
 }
 

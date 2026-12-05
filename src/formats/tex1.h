@@ -3,6 +3,7 @@
 #include "formats/gs_memory.h"
 
 #include <string>
+#include <array>
 #include <vector>
 
 namespace gt3r {
@@ -55,11 +56,19 @@ struct Tex1 {
     struct Image {
         u32 width = 0, height = 0;
         std::vector<u32> rgba; // RGBA8, row-major
+        u32 original_width = 0, original_height = 0;
+        u32 layout_width() const { return original_width ? original_width : width; }
+        u32 layout_height() const { return original_height ? original_height : height; }
     };
 
     std::vector<Texture> textures;
     std::vector<Buffer> buffers;
     std::vector<ClutAnimation> clut_animations;
+
+    // A part of a texture, in its texels.
+    struct Region {
+        u32 x = 0, y = 0, width = 0, height = 0;
+    };
 
     static bool is_tex1(ByteSpan data);
     // `data` must begin with the "Tex1" header.
@@ -67,9 +76,14 @@ struct Tex1 {
 
     // Uploads all buffers into a fresh GS memory model.
     void upload(ByteSpan data, GsMemory& gs) const;
-    // Decodes texture `i`; cropped to the CLAMP region when it uses
-    // REGION_CLAMP, otherwise the full power-of-two size.
+    // What decode() keeps of texture `i`: the CLAMP region on an axis that uses REGION_CLAMP,
+    // otherwise the full power-of-two size.
+    Region region(size_t i) const;
+    // Decodes texture `i`, cropped to region(i).
     Image decode(const GsMemory& gs, size_t i) const;
+    // A texture coordinate of texture `i` (s, t: fractions of its full power-of-two size, TEX0
+    // TW / TH, as the GS samples it) as a fraction of the decoded picture, region(i).
+    std::array<float, 2> region_uv(size_t i, float s, float t) const;
 };
 
 // Finds every embedded Tex1 set inside an arbitrary container (car models,

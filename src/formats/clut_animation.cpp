@@ -8,10 +8,14 @@ namespace gt3r {
 
 ClutPlayer::ClutPlayer(std::vector<Tex1::ClutAnimation> animations) : anims_(std::move(animations)) { reset(); }
 
-void ClutPlayer::reset() {
-    state_.assign(anims_.size(), State{});
+void ClutPlayer::reset() { reset(-1); }
+
+void ClutPlayer::reset(int group) {
+    state_.resize(anims_.size());
     for (size_t i = 0; i < anims_.size(); ++i) {
+        if (group >= 0 && anims_[i].group != group) continue;
         State& s = state_[i];
+        s = State{};
         s.next = anims_[i].frames.size() > 1 ? 1 : 0;
         s.hold = anims_[i].frames[0].seconds < 0 ? 1 : 0;
     }
@@ -164,10 +168,10 @@ ClutTextures::ClutTextures(ByteSpan tex1, bool region_crop) {
         if (region_crop && c.wms == 2 && c.maxu >= c.minu) x0 = c.minu, r.width = c.maxu - c.minu + 1;
         if (region_crop && c.wmt == 2 && c.maxv >= c.minv) y0 = c.minv, r.height = c.maxv - c.minv + 1;
         r.tcc = t0.tcc, r.cpsm = t0.cpsm;
-        r.texels.resize(size_t(r.width) * r.height);
-        for (u32 y = 0; y < r.height; ++y)
-            for (u32 x = 0; x < r.width; ++x)
-                r.texels[size_t(y) * r.width + x] = u8(gs.read_texel(t0.tbp, t0.tbw, t0.psm, x0 + x, y0 + y) & (n - 1));
+        std::vector<u32> raw(size_t(r.width) * r.height);
+        gs.read_texels(t0.tbp, t0.tbw, t0.psm, x0, y0, r.width, r.height, raw.data());
+        r.texels.resize(raw.size());
+        for (size_t i = 0; i < raw.size(); ++i) r.texels[i] = u8(raw[i] & (n - 1));
         records_.push_back(std::move(r));
     }
     colours_.assign(anims.size(), {});
@@ -184,6 +188,11 @@ const std::vector<u32>* ClutTextures::rgba(u32 index) const {
     for (const Record& r : records_)
         if (r.index == index) return &r.rgba;
     return nullptr;
+}
+
+void ClutTextures::erase(u32 index) {
+    records_.erase(std::remove_if(records_.begin(), records_.end(), [&](const Record& r) { return r.index == index; }),
+                   records_.end());
 }
 
 u32 ClutTextures::min_alpha(u32 index) const {

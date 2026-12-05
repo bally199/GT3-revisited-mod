@@ -34,7 +34,7 @@ bool show_startup_prompt(const GameVersion& ours, const GameVersion& latest, con
 enum class CpuArch : u8 { X64, Arm64, Other };
 CpuArch this_arch();
 // The stable package name for a platform ("": no package for it, e.g. Linux arm64, Intel macOS).
-// `vr`: the VR build (GT3R_XR), whose Android package is the Meta Quest APK.
+// `vr`: the VR build (GT3R_XR), whose packages are the Meta Quest APK and a Windows zip of its own.
 std::string release_asset(RvPlatform platform, CpuArch arch, bool vr = false);
 std::string this_release_asset(); // this build's
 struct UpdateLinks {
@@ -59,8 +59,11 @@ public:
     VersionCheck(const VersionCheck&) = delete;
     VersionCheck& operator=(const VersionCheck&) = delete;
 
-    // Starts a check (an earlier one still running is abandoned).
-    void start(const std::string& server, const GameVersion& ours, RvPlatform platform, int timeout_ms = 3000);
+    // Starts a check (an earlier one still running is abandoned). With a game tag (another app on the
+    // engine: docs/dev/ONLINE.md "Other games on one relay") it asks for that game's versions; a relay
+    // that answers without the tag's id (one without games) counts as no answer.
+    void start(const std::string& server, const GameVersion& ours, RvPlatform platform, int timeout_ms = 3000,
+               std::optional<GameTag> tag = std::nullopt);
     bool running() const;
     std::optional<Result> take(); // the answer, once (nullopt while running or when none started)
 

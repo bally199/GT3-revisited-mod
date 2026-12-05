@@ -15,6 +15,7 @@
 // as the sequencer's music volume (sequence_volume) and the Music volume setting
 // scales the mixer's music bus.
 
+#include "base/frame_clock.h"
 #include "formats/sound/mads.h"
 
 #include <random>
@@ -83,6 +84,10 @@ public:
     bool play_if_different(AudioEngine& audio, Vfs& vfs, int id, int index = -1, bool loop = true,
                            float volume = kJingleVolume);
     void stop(AudioEngine& audio);
+    // Ours: the disc or its mods changed, so bgm/ads.inf is read again at the next request (each
+    // release names its files its own way: the US disc's str10a.ads is PAL's str10e.ads). The
+    // current piece plays on.
+    void forget() { loaded_ = false; }
     // The files of stream group `id` in index order (empty if unknown); kRace lists the race songs.
     std::vector<std::string> files(Vfs& vfs, int id);
 
@@ -107,7 +112,7 @@ private:
     std::string what_;
     const sound::MadsTrack* track_ = nullptr;
     u32 generation_ = 0;
-    std::mt19937 rng_{std::random_device{}()};
+    std::mt19937 rng_{frame_clock::random_seed()}; // (--shot: the same songs on every run)
 };
 
 } // namespace bgm

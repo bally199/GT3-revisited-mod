@@ -7,8 +7,15 @@
 #include "input/force_feedback.h"
 #include "input/input_manager.h"
 
+#include <SDL3/SDL_events.h>
+#include <SDL3/SDL_init.h>
+#include <SDL3/SDL_joystick.h>
+#include <SDL3/SDL_timer.h>
+
 #include <algorithm>
 #include <cmath>
+#include <utility>
+#include <vector>
 
 using namespace gt3r;
 
@@ -37,16 +44,45 @@ TEST(ffb_dualsense_throttle_trigger) {
     ForceFeedbackConfig c;
     ForceFeedbackState s;
     CHECK(ffb::throttle_trigger_effect(s, c) == ffb::trigger_off()); // grip to spare: free
-    s.traction = 0.2f;
+    s.traction = ffb::kThrottleStep;
     ffb::TriggerEffect light = ffb::throttle_trigger_effect(s, c);
-    CHECK(light[0] == 0x06 && light[1] > 0 && light[2] == 13); // a buzz nearing the edge of grip, from zero
+    CHECK(light[0] == 0x06 && light[1] == ffb::kThrottleHz && light[2] == 4); // a buzz nearing the edge of grip
+    s.traction = 0.15f;
+    CHECK(ffb::throttle_trigger_effect(s, c) == light); // in steps: no new packet for a small change
     s.traction = 1;
-    CHECK(ffb::throttle_trigger_effect(s, c)[2] > light[2]); // stronger past it
+    CHECK(ffb::throttle_trigger_effect(s, c)[2] == 32); // stronger past it, to throttle_buzz
+    c.throttle_buzz = 1;
+    CHECK(ffb::throttle_trigger_effect(s, c)[2] == 63);
+    c.throttle_buzz = 0;
+    CHECK(ffb::throttle_trigger_effect(s, c) == ffb::trigger_off());
+    c.throttle_buzz = 0.5f;
     c.triggers = false;
     CHECK(ffb::throttle_trigger_effect(s, c) == ffb::trigger_off());
     c.triggers = true;
     c.enabled = false;
     CHECK(ffb::throttle_trigger_effect(s, c) == ffb::trigger_off());
+}
+
+// A traction level flickering between 0 and a little each tick (a driven tire at its best) starts the buzz once and
+// holds it, rather than starting it again at every tick.
+TEST(ffb_throttle_buzz_holds_through_flicker) {
+    const float dt = 1.0f / 60;
+    ffb::ThrottleFeel f;
+    int starts = 0;
+    bool on = false;
+    for (int i = 0; i < 120; ++i) {
+        f = ffb::felt_traction(f, i % 2 ? 0.05f : 0.0f, dt);
+        starts += f.level > 0 && !on;
+        on = f.level > 0;
+    }
+    CHECK(starts == 1 && on && f.level >= ffb::kThrottleStep);
+    // Off once the level has stayed 0 past the hold.
+    int ticks = 0;
+    while (f.level > 0 && ticks < 120) f = ffb::felt_traction(f, 0, dt), ++ticks;
+    CHECK(f.level == 0 && ticks >= int(ffb::kThrottleHoldSeconds / dt) && ticks < 40);
+    // A real slide rises to its level within a tenth of a second or so.
+    for (int i = 0; i < 12; ++i) f = ffb::felt_traction(f, 1, dt);
+    CHECK(f.level > 0.85f);
 }
 
 // The trigger packet keeps the motors SDL plays, as SDL's own packets do (bytes as SDL_hidapi_ps5.c's
@@ -190,9 +226,20 @@ TEST(ffb_indicators_eased) {
     CHECK(std::fabs(felt - 0.5f) < 0.01f);
 }
 
+TEST(ffb_wheel_rerun_before_driver_length_ends) {
+    // Issue 276: on Windows and macOS an "infinite" wheel effect ends after ~30 s on some wheels.
+#if defined(_WIN32) || defined(__APPLE__)
+    CHECK(!ffb::wheel_rerun_due(10.0, 10.0 + ffb::kWheelRerunSeconds - 0.01));
+    CHECK(ffb::wheel_rerun_due(10.0, 10.0 + ffb::kWheelRerunSeconds));
+    CHECK(ffb::kWheelRerunSeconds < 30.0);
+#else
+    CHECK(!ffb::wheel_rerun_due(0.0, 3600.0)); // infinite on Linux and SDL's Logitech driver
+#endif
+}
+
 TEST(ffb_config_roundtrip) {
     IniDocument ini = IniDocument::parse("[ffb]\nenabled = off\nwheel = off\nstrength = 5\nspring = 0.3\ninvert = on\n"
-                                         "wheel_mode = GT3\nsteering = 0.25\nundersteer = 7\n");
+                                         "wheel_mode = GT3\nsteering = 0.25\nundersteer = 7\nthrottle_buzz = 0.2\n");
     ForceFeedbackConfig c = ForceFeedbackConfig::load(ini);
     CHECK(!c.enabled && !c.wheel && c.triggers && c.invert);
     CHECK(c.strength == 2.0f && c.understeer == 1.0f); // clamped
@@ -201,6 +248,7 @@ TEST(ffb_config_roundtrip) {
     ForceFeedbackConfig d = ForceFeedbackConfig::load(out);
     CHECK(!d.enabled && !d.wheel && d.invert && std::fabs(d.spring - 0.3f) < 1e-3f);
     CHECK(d.gt3_wheel() && std::fabs(d.steering - 0.25f) < 1e-3f && d.understeer == 1.0f);
+    CHECK(std::fabs(d.throttle_buzz - 0.2f) < 1e-3f);
     CHECK(ForceFeedbackConfig::load(IniDocument::parse("[ffb]\nwheel_mode = sideways\n")).wheel_mode == "auto");
     CHECK(ForceFeedbackConfig::load(IniDocument::parse("[ffb]\nwheel_mode = modern\n")).wheel_mode == "modern");
 }
@@ -268,4 +316,82 @@ TEST(race_rumble_mode) {
     IniDocument out;
     input.save(out);
     CHECK(out.get("player1", "rumble") == "gt3" && out.get("player2", "rumble") == "auto");
+}
+
+namespace {
+// What a virtual device's motors were sent (SDL_VirtualJoystickDesc's callbacks).
+struct MotorLog {
+    std::vector<std::pair<Uint16, Uint16>> rumble, triggers;
+};
+bool log_rumble(void* log, Uint16 low, Uint16 high) {
+    static_cast<MotorLog*>(log)->rumble.emplace_back(low, high);
+    return true;
+}
+bool log_triggers(void* log, Uint16 left, Uint16 right) {
+    static_cast<MotorLog*>(log)->triggers.emplace_back(left, right);
+    return true;
+}
+} // namespace
+
+// Issue 200: back from another window, each pad's motors get their level written for real, however
+// SDL's record of them reads, twice (0.1 s apart); a wheel gets nothing (rumble resets its force feedback).
+TEST(rumble_resent_on_focus_gained) {
+    if (!SDL_InitSubSystem(SDL_INIT_GAMEPAD)) SKIP("no SDL gamepad subsystem");
+    MotorLog pad_log, wheel_log;
+    SDL_VirtualJoystickDesc pad_desc;
+    SDL_INIT_INTERFACE(&pad_desc);
+    pad_desc.type = SDL_JOYSTICK_TYPE_GAMEPAD;
+    pad_desc.name = "Test Rumble Pad";
+    pad_desc.naxes = 6;
+    pad_desc.nbuttons = 15;
+    pad_desc.userdata = &pad_log;
+    pad_desc.Rumble = log_rumble;
+    pad_desc.RumbleTriggers = log_triggers;
+    SDL_VirtualJoystickDesc wheel_desc = pad_desc;
+    wheel_desc.type = SDL_JOYSTICK_TYPE_WHEEL;
+    wheel_desc.name = "Test Rumble Wheel";
+    wheel_desc.naxes = 3;
+    wheel_desc.nbuttons = 10;
+    wheel_desc.userdata = &wheel_log;
+    const SDL_JoystickID pad = SDL_AttachVirtualJoystick(&pad_desc);
+    const SDL_JoystickID wheel = SDL_AttachVirtualJoystick(&wheel_desc);
+    CHECK(pad && wheel);
+    if (pad && wheel) {
+        InputManager in;
+        in.set_device_filter(0, pad_desc.name); // player 1 on the pad, whatever else is connected
+        in.set_background(true);                // no window has the focus here
+        SDL_UpdateJoysticks();
+        for (SDL_Event e; SDL_PollEvent(&e);) in.handle_event(e);
+        in.update(1.0 / 60);
+        in.set_rumble(0, PadRumble{100, 50});
+        CHECK(!pad_log.rumble.empty() && pad_log.rumble.back() == std::make_pair(Uint16(50 * 257), Uint16(100 * 257)));
+        in.set_rumble(0, PadRumble{}); // the stop the window's absence lost
+        CHECK(pad_log.rumble.back() == std::make_pair(Uint16(0), Uint16(0)));
+        pad_log = {};
+        in.set_rumble(0, PadRumble{}); // SDL's record says stopped: nothing written
+        CHECK(pad_log.rumble.empty());
+
+        in.window_focus_gained();
+        CHECK(pad_log.rumble.size() == 2 && pad_log.rumble.back() == std::make_pair(Uint16(0), Uint16(0)));
+        CHECK(pad_log.triggers.size() == 2 && pad_log.triggers.back() == std::make_pair(Uint16(0), Uint16(0)));
+        in.update(1.0 / 60); // the second round waits 0.1 s
+        CHECK(pad_log.rumble.size() == 2);
+        SDL_Delay(120);
+        in.update(1.0 / 60);
+        CHECK(pad_log.rumble.size() == 4 && pad_log.rumble.back() == std::make_pair(Uint16(0), Uint16(0)));
+        CHECK(pad_log.triggers.size() == 4);
+        in.update(1.0 / 60); // once
+        CHECK(pad_log.rumble.size() == 4);
+
+        in.set_rumble(0, PadRumble{100, 50}); // rumbling: the same level, written again
+        pad_log = {};
+        in.window_focus_gained();
+        CHECK(pad_log.rumble.size() == 2 && pad_log.rumble.back() == std::make_pair(Uint16(50 * 257), Uint16(100 * 257)));
+        in.set_rumble(0, PadRumble{});
+        CHECK(wheel_log.rumble.empty() && wheel_log.triggers.empty());
+        in.set_background(false);
+    }
+    if (wheel) SDL_DetachVirtualJoystick(wheel);
+    if (pad) SDL_DetachVirtualJoystick(pad);
+    SDL_QuitSubSystem(SDL_INIT_GAMEPAD);
 }

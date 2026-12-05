@@ -1,13 +1,20 @@
 #include "app/app.h"
 #include "base/hitch.h"
+#include "app/button_prompts.h"
 #include "app/screen_registry.h"
+#include "app/presence.h"
 #include "app/updates.h"
 
+#include "base/frame_clock.h"
 #include "base/log.h"
+#include "base/log_file.h"
+#include "platform/crash_handlers.h"
 #include "disc/region.h"
 #include "gt3r_version.h"
 #include "formats/png_reader.h"
 #include "formats/png_writer.h"
+#include "formats/texture_pack.h"
+#include "game/gt_mode.h"
 #include "game/gt_mode_menu.h"
 #include "menu/menu_renderer.h"
 #include "menu/menu_scene.h"
@@ -29,6 +36,11 @@
 #include "race/race_scene.h"
 #include "race/hud.h"
 #include "formats/course/course_file.h"
+#include "platform/windowless.h"
+#include "race/course_ahead.h"
+#include "race/custom_paints.h"
+#include "race/exact_setup.h"
+#include "race/replay_library.h"
 
 #include <algorithm>
 #include <exception>
@@ -37,6 +49,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <exception>
 #include <filesystem>
 #include <condition_variable>
 #include <list>
@@ -57,7 +70,32 @@ SDL_WindowFlags gt3r_gl_window_flags(); // render/gpu_gles.cpp
 
 namespace gt3r {
 
+#ifdef GT3R_WINDOW_ICON
+namespace icon_data {
+extern const unsigned char kWindowIcon[]; // packaging/icon_256.png (cmake/Packaging.cmake)
+extern const std::size_t kWindowIcon_size;
+} // namespace icon_data
+#endif
+
 namespace {
+
+// The window's icon where the system takes none from the package (Linux: an extracted archive registers no
+// .desktop file). Windows, macOS and the phones show the package's icon.
+void set_window_icon(SDL_Window* window) {
+#ifdef GT3R_WINDOW_ICON
+    try {
+        PngImage png = decode_png(ByteSpan(icon_data::kWindowIcon, icon_data::kWindowIcon_size), 1024);
+        SDL_Surface* s = SDL_CreateSurfaceFrom(int(png.width), int(png.height), SDL_PIXELFORMAT_RGBA32, png.rgba.data(),
+                                               int(png.width * 4));
+        if (!s || !SDL_SetWindowIcon(window, s)) LOG_WARN("Window icon: %s", SDL_GetError());
+        SDL_DestroySurface(s);
+    } catch (const std::exception& e) {
+        LOG_WARN("Window icon: %s", e.what());
+    }
+#else
+    (void)window;
+#endif
+}
 
 const SDL_DialogFileFilter kDiscFilters[] = {
     {"PS2 disc images", "iso;chd"},
@@ -92,9 +130,46 @@ void SDLCALL on_dialog(void* user, const char* const* files, int) {
 
 bool App::init(int argc, char** argv) {
     SDL_SetAppMetadata("GT3 Revisited", GT3R_VERSION, "org.gt3revisited.gt3r");
+    // The log file first, so it holds everything after it (gt3r.log; base/log_file.h).
+    {
+        const std::string dir = game::user_data_dir();
+        SDL_CreateDirectory(dir.c_str());
+        log_file::open(dir);
+    }
+    if (const char* c = SDL_getenv("GT3R_CRASH_TEST")) platform::crash_test(c); // platform/crash_handlers.h
+    // gt3r [disc.iso] [--browse <path in GT3.VOL>] [--screen <name>] [--shot <out.png>]
+    // Platforms without a command line (Android) can put one argument per line
+    // in <user data>/args.txt. --env NAME=value sets the testing variables where there are none.
+    std::vector<std::string> args(argv + 1, argv + argc);
+    if (auto extra = read_host_file(game::user_data_dir() + "args.txt")) {
+        std::string_view text(reinterpret_cast<const char*>(extra->data()), extra->size());
+        for (std::string_view line : split(text, '\n'))
+            if (!trim(line).empty()) args.emplace_back(trim(line));
+    }
+    for (size_t i = 0; i + 1 < args.size(); ++i) {
+        if (args[i] == "--shot") frame_clock::set_fixed(); // frame N: the same picture on every run
+        if (args[i] != "--env") continue;
+        const std::string& kv = args[++i];
+        size_t eq = kv.find('=');
+        if (eq != std::string::npos && eq > 0)
+            SDL_SetEnvironmentVariable(SDL_GetEnvironment(), kv.substr(0, eq).c_str(), kv.substr(eq + 1).c_str(), true);
+    }
+    // Scripted runs without a window (platform/windowless.h; desktop, not VR): decided before SDL starts.
+#if !GT3R_XR
+    windowless_ = !platform::is_mobile() && platform::windowless_run(args, [](const char* n) { return SDL_getenv(n); });
+#endif
+    platform::set_windowless(windowless_);
+    if (windowless_) {
+        SDL_SetHint(SDL_HINT_MAC_BACKGROUND_APP, "1");       // macOS: never made the active app
+        platform::run_without_dock_icon();                   // macOS: no Dock icon or menu bar
+        SDL_SetHint(SDL_HINT_VIDEO_ALLOW_SCREENSAVER, "1");  // no keep-the-display-awake assertion
+        SDL_SetHint(SDL_HINT_AUDIO_DRIVER, "dummy");         // silent (SDL_AUDIO_DRIVER in the environment wins)
+        LOG_INFO("Windowless run (--visible shows the window)");
+    }
 #if GT3R_XR
-    // In a headset the (invisible) window never has keyboard focus, and SDL drops joystick
-    // input without it: the controllers' virtual gamepad and Bluetooth pads alike.
+    // In a headset the window doesn't have keyboard focus (on the Quest it is invisible, on a PC
+    // the headset's software may take it), and SDL drops joystick input without it: the
+    // controllers' virtual gamepad, pads and wheels alike.
     SDL_SetHint(SDL_HINT_JOYSTICK_ALLOW_BACKGROUND_EVENTS, "1");
     // Nor does Android's screen keyboard open over an immersive app: text is typed on the game's
     // own (app/text_keyboard.h), so SDL doesn't ask for it.
@@ -118,6 +193,13 @@ bool App::init(int argc, char** argv) {
     // drops) instead of Windows taking the app back to Dev Home.
     SDL_SetHint(SDL_HINT_WINRT_HANDLE_BACK_BUTTON, "1");
 #endif
+#ifdef SDL_PLATFORM_ANDROID
+    // Logitech wheels' force feedback (G29 in PS3 mode, G27, G25, Driving Force GT): Android plays none
+    // for them, so SDL's Logitech driver talks to the wheel over USB itself. SDL leaves its USB drivers
+    // off on Android, where opening one asks the player for permission; this one alone is on. Refused,
+    // the wheel steers as before, without force feedback.
+    SDL_SetHint(SDL_HINT_JOYSTICK_HIDAPI_LG4FF, "1");
+#endif
 #ifdef SDL_PLATFORM_WINDOWS
     // Xbox pads through SDL's RAWINPUT driver, for their impulse triggers, unless [input] xbox_driver = xinput:
     // SDL takes it as it starts its joysticks, so it is read from the config here.
@@ -126,13 +208,16 @@ bool App::init(int argc, char** argv) {
         SDL_SetHint(SDL_HINT_JOYSTICK_RAWINPUT, InputManager::xbox_rawinput(cfg ? *cfg : IniDocument{}) ? "1" : "0");
     }
 #endif
-    if (!SDL_Init(SDL_INIT_VIDEO | SDL_INIT_AUDIO | SDL_INIT_GAMEPAD | SDL_INIT_JOYSTICK | SDL_INIT_SENSOR)) {
+    // Windowless: no gamepads, joysticks or sensors opened (the player's own stay theirs).
+    const SDL_InitFlags input_flags = windowless_ ? 0 : SDL_INIT_GAMEPAD | SDL_INIT_JOYSTICK | SDL_INIT_SENSOR;
+    if (!SDL_Init(SDL_INIT_VIDEO | SDL_INIT_AUDIO | input_flags)) {
         LOG_ERROR("SDL_Init failed: %s", SDL_GetError());
         return false;
     }
+    if (windowless_) SDL_SetEventFilter(on_event_filter, this); // keys, mouse, touch, pads, focus: not ours
 
-    // Portable mode: a portable.ini next to the executable keeps all user
-    // data beside it (handy for USB sticks); otherwise use the OS location
+    // Portable mode: a portable.ini next to the executable (on macOS, next to gt3r.app) keeps
+    // all user data beside it (handy for USB sticks); otherwise use the OS location
     // (GT3R_DATA_DIR overrides both; game::user_data_dir, shared with the saves).
     data_dir_ = game::user_data_dir();
 #if GT3R_SWITCH
@@ -171,6 +256,8 @@ bool App::init(int argc, char** argv) {
         if (!save_folder_reachable()) LOG_WARN("The save folder cannot be reached: %s", save_folder().c_str());
     }
     set_speed_unit(parse_speed_unit(config_.get("race", "units").value_or(""))); // menus and races
+    game::set_new_car_aids({game::parse_new_car_aid_off(config_.get("game", "new_car_asm").value_or("")),
+                            game::parse_new_car_aid_off(config_.get("game", "new_car_tcs").value_or(""))});
 
     SDL_SetHint(SDL_HINT_ORIENTATIONS, "LandscapeLeft LandscapeRight"); // mobile: racing is landscape
     // macOS: the menu bar (and the title bar's green button) appears at the top of the screen in
@@ -215,11 +302,14 @@ bool App::init(int argc, char** argv) {
     if (!window_) LOG_WARN("No OpenGL ES window (%s); 2D only", SDL_GetError());
     if (!window_)
 #endif
+    // Windowless: never shown, never focused, never fullscreen (the picture is the same size as a window's).
+    if (windowless_) win_flags = (win_flags & ~SDL_WINDOW_FULLSCREEN) | SDL_WINDOW_HIDDEN | SDL_WINDOW_NOT_FOCUSABLE;
     window_ = SDL_CreateWindow("GT3 Revisited", phone_sim_ ? 1170 : 1280, phone_sim_ ? 540 : 720, win_flags);
     if (!window_) {
         LOG_ERROR("Window creation failed: %s", SDL_GetError());
         return false;
     }
+    set_window_icon(window_);
     if (phone_sim_) { // half the phone's 2340x1080 pixels (fits on laptop screens), whatever the density
         float d = SDL_GetWindowPixelDensity(window_);
         if (d > 0.1f) SDL_SetWindowSize(window_, int(std::lround(1170 / d)), int(std::lround(540 / d)));
@@ -255,12 +345,13 @@ bool App::init(int argc, char** argv) {
     // turns an unsupported call into garbage on screen). [video] gpu_debug = 0 turns it off.
     gpu_opts.debug = true;
 #endif
+    if (windowless_) gpu_opts.vsync = false; // nothing presented: --pace paces the frames
     if (auto v = config_.get("video", "gpu_debug")) gpu_opts.debug = *v == "1";
     if (auto v = config_.get("video", "gles_base_vertex")) gpu_opts.base_vertex = to_lower(*v) != "off";
     if (auto v = config_.get("video", "spin_copies")) gpu_opts.spin_copies = to_lower(*v) != "off";
     if (auto v = config_.get("video", "gles_probe")) gpu_opts.gles_probe = std::atoi(v->c_str());
+    gpu_opts.pipeline_cache = data_dir_ + "vulkan_pipelines.cache";
     show_fps_ = to_lower(config_.get("video", "show_fps").value_or("off")) == "on";
-    video::MoviePlayer::set_deinterlace(to_lower(config_.get("video", "movie_deinterlace").value_or("on")) != "off");
     gamma_ = render::parse_gamma(config_.get("video", "gamma").value_or(""));
     // [video] render_scale = auto | 0.5..4.0 (auto: native on desktop, capped on mobile)
     std::optional<float> render_scale = platform::parse_render_scale(config_.get("video", "render_scale").value_or("auto"));
@@ -282,6 +373,7 @@ bool App::init(int argc, char** argv) {
 #if GT3R_XR
     // A headset when there is one ([vr] enabled = off or --no-vr: the window, as on a phone).
     gpu_opts.xr = to_lower(config_.get("vr", "enabled").value_or("on")) != "off";
+    gpu_opts.xr_runtime = to_lower(config_.get("vr", "runtime").value_or("auto"));
     for (int i = 1; i < argc; ++i)
         if (std::string(argv[i]) == "--no-vr") gpu_opts.xr = false;
 #endif
@@ -302,6 +394,7 @@ bool App::init(int argc, char** argv) {
         xr_ = xr::Session::create(gpu_->device(), gpu_->renderer2d(), gpu_->xr_request(), xr::Settings::load(config_));
         if (xr_) {
             gpu_->set_render_scale(1.0f); // eyes are sized by [vr] resolution; the canvas is small
+            if (!platform::is_mobile()) xr_->mirror_to(window_);
         } else { // a headset runtime but no working session: the window after all
             LOG_WARN("VR: session setup failed; using the window");
             gpu_.reset();
@@ -319,7 +412,7 @@ bool App::init(int argc, char** argv) {
         // macOS switches a fullscreen window between direct-to-display and composited now and
         // then, and each switch stalls presentation for up to half a second (measured: 0 frames
         // over 40 ms per minute composited vs up to 13 direct). GT3R_DIRECT=1 for comparisons.
-        if (!SDL_getenv("GT3R_DIRECT")) platform::keep_composited(window_);
+        if (!SDL_getenv("GT3R_DIRECT") && !windowless_) platform::keep_composited(window_);
     } else {
         if (use_gpu) LOG_WARN("3D rendering unavailable; continuing with the 2D renderer only");
         renderer_ = SDL_CreateRenderer(window_, nullptr); // nullptr: platform's native backend
@@ -333,6 +426,7 @@ bool App::init(int argc, char** argv) {
     LOG_INFO("Renderer: %s", SDL_GetRendererName(renderer_));
     if (limit_60fps()) apply_frame_limit();
     UWP_STEP("UI");
+    if (windowless_) apply_pace(args);
     ui_ = std::make_unique<Ui>(renderer_);
 
     UWP_STEP("input");
@@ -383,15 +477,6 @@ bool App::init(int argc, char** argv) {
     if (auto v = config_.get("audio", "surround_cue")) audio_->voices().set_surround_cue(*v == "on");
     dialog_mutex_ = SDL_CreateMutex();
 
-    // gt3r [disc.iso] [--browse <path in GT3.VOL>] [--screen <name>] [--shot <out.png>]
-    // Platforms without a command line (Android) can put one argument per line
-    // in <user data>/args.txt.
-    std::vector<std::string> args(argv + 1, argv + argc);
-    if (auto extra = read_host_file(data_dir_ + "args.txt")) {
-        std::string_view text(reinterpret_cast<const char*>(extra->data()), extra->size());
-        for (std::string_view line : split(text, '\n'))
-            if (!trim(line).empty()) args.emplace_back(trim(line));
-    }
     std::string disc_path, browse, screen;
     bool hub = to_lower(config_.get("app", "start").value_or("")) == "hub";
     for (size_t i = 0; i < args.size(); ++i) {
@@ -400,15 +485,9 @@ bool App::init(int argc, char** argv) {
         if (a == "--browse" && has_value) browse = args[++i];
         else if (a == "--shot" && has_value) auto_shot_path_ = args[++i];
         else if (a == "--screen" && has_value) screen = args[++i];
-        else if ((a == "--msaa" || a == "--render-scale") && has_value) ++i;
+        else if ((a == "--msaa" || a == "--render-scale" || a == "--env" || a == "--pace") && has_value) ++i;
         else if (a == "--hub") hub = true;
         else if (a == "--dump-all") dump_all_ = true;
-        else if (a == "--env" && has_value) { // NAME=value: the testing variables on platforms without them (Android)
-            const std::string& kv = args[++i];
-            size_t eq = kv.find('=');
-            if (eq != std::string::npos && eq > 0)
-                SDL_SetEnvironmentVariable(SDL_GetEnvironment(), kv.substr(0, eq).c_str(), kv.substr(eq + 1).c_str(), true);
-        }
         else if (!a.empty() && a[0] != '-') disc_path = a;
     }
 #if GT3R_GLES
@@ -453,21 +532,27 @@ bool App::init(int argc, char** argv) {
     if (!screen.empty())
         for (const ScreenEntry& entry : screen_registry())
             if (screen == entry.id && (disc_ || !entry.needs_disc)) push(entry.factory());
+    // The Discord status (app/presence.h; [discord] status): --shot and windowless runs leave Discord alone
+    // unless GT3R_DISCORD=1.
+    const bool scripted = !auto_shot_path_.empty() || windowless_;
+    const char* dc = SDL_getenv("GT3R_DISCORD");
+    discord_status().startup(*this, !scripted || (dc && *dc == '1'));
     // The update check (README "Online"; [online] update_check): in the background, never waited for.
-    // --shot runs use only the cached answer (no traffic to a live server) unless GT3R_UPDATE_CHECK=1.
+    // --shot and windowless runs use only the cached answer (no traffic to a live server) unless
+    // GT3R_UPDATE_CHECK=1.
     UWP_STEP("update check");
     const char* uc = SDL_getenv("GT3R_UPDATE_CHECK");
-    updates().startup(*this, auto_shot_path_.empty() || (uc && *uc == '1'));
+    updates().startup(*this, !scripted || (uc && *uc == '1'));
     reset_dynamic_scale();
     last_ticks_ = SDL_GetTicksNS();
     LOG_INFO("Started (%s)", disc_ ? "disc open" : "no disc yet");
     return true;
 }
 
-void App::push_game_start() {
+void App::push_game_start(bool movie) {
     const bool ask = vfs_ && vfs_->region().languages().size() > 1 && !language_chosen();
     for (const ScreenEntry& entry : screen_registry())
-        if (std::string_view(entry.id) == (ask ? "language" : "boot")) {
+        if (std::string_view(entry.id) == (ask ? "language" : movie ? "boot" : "gt3menu")) {
             push(entry.factory());
             return;
         }
@@ -490,7 +575,10 @@ void App::open_saved_disc(const std::string& saved) {
 }
 
 bool App::has_menus(Language l) const {
-    return vfs_ && vfs_->exists(std::string("menu/") + text::language_code(l) + "/gt_mode3.pmb");
+    // The title page's layout: GT3's (gt_mode.mbl), Concept's (concept.mbl; its Portuguese folder has no GT3 pages).
+    if (!vfs_) return false;
+    const char* title = vfs_->region().game == GameKind::Concept ? "/concept2.pmb" : "/gt_mode3.pmb";
+    return vfs_->exists(std::string("menu/") + text::language_code(l) + title);
 }
 
 std::vector<Language> App::playable() const {
@@ -548,16 +636,22 @@ void App::set_language(const std::string& code) {
 void App::rescan_mods() {
     if (!vfs_) return;
     vfs_->scan_mods(mods_dir(), &config_);
+    texture_pack::set_pack(vfs_->textures()); // for what loads from now on
+    race::set_custom_paints(race::load_custom_paints(*vfs_));
     game::reload_gt_mode_data(); // loaded at the first title menu, with the mods of then
+    if (audio_) audio_->forget_disc_music(); // mods may replace the music index and files
     measure_disc_music();
 }
 
 void App::set_mod_enabled(const std::string& id, bool enabled) {
-    config_.set("mods", id, enabled ? "on" : "off");
-    save_config();
     if (!vfs_) return;
+    config_.set(vfs_->mods_section(), id, enabled ? "on" : "off"); // this disc's choice
+    save_config();
     vfs_->set_mod_enabled(id, enabled);
+    texture_pack::set_pack(vfs_->textures());
+    race::set_custom_paints(race::load_custom_paints(*vfs_));
     game::reload_gt_mode_data();
+    if (audio_) audio_->forget_disc_music();
     measure_disc_music();
 }
 
@@ -583,12 +677,21 @@ std::string App::open_disc(const std::string& path) {
         auto disc = Disc::open(full);
         close_disc();
         disc_ = std::move(disc);
-        vfs_ = std::make_unique<Vfs>(&disc_->volume());
+        // (the Vfs keeps its disc: readers hold the Vfs, which reads the disc's volume)
+        vfs_ = std::shared_ptr<Vfs>(new Vfs(&disc_->volume()), [disc = disc_](Vfs* v) { delete v; });
         vfs_->scan_mods(mods_dir(), &config_);
+        race::prepare_program_data(*vfs_); // on a thread, while the menus open
+        texture_pack::set_pack(vfs_->textures());
+        race::set_custom_paints(race::load_custom_paints(*vfs_));
         apply_language();
         measure_disc_music();
+        const DiscInfo& info = disc_->info();
+        race::seed_replay_dir(save_folder(), info.key, info.region); // its saves: SaveLibrary, on GT Mode's first use
         config_.set("game", "disc", full);
         platform::save_recent_discs(config_, platform::push_recent_disc(recent_discs(), full));
+        platform::save_disc_record(config_, full,
+                                   {info.serial, info.version, region_key(info.region), info.digest, info.key,
+                                    info.description, info.verified || info.reported, info.modified});
         save_config();
         last_error_.clear();
         failed_disc_path_.clear();
@@ -614,16 +717,23 @@ std::vector<std::string> App::recent_discs() const {
     return list;
 }
 
+std::optional<platform::DiscRecord> App::disc_record(const std::string& path) const {
+    return platform::load_disc_record(config_, path);
+}
+
 void App::forget_recent_disc(const std::string& path) {
     platform::save_recent_discs(config_, platform::remove_recent_disc(platform::load_recent_discs(config_), path));
     save_config();
 }
 
-bool App::fullscreen() const { return window_ && (SDL_GetWindowFlags(window_) & SDL_WINDOW_FULLSCREEN); }
+bool App::fullscreen() const {
+    if (windowless_) return to_lower(config_.get("video", "fullscreen").value_or("off")) == "on"; // (the setting only)
+    return window_ && (SDL_GetWindowFlags(window_) & SDL_WINDOW_FULLSCREEN);
+}
 
 void App::set_fullscreen(bool on) {
     if (platform::is_mobile()) return; // always fullscreen
-    SDL_SetWindowFullscreen(window_, on);
+    if (!windowless_) SDL_SetWindowFullscreen(window_, on);
     config_.set("video", "fullscreen", on ? "on" : "off");
     save_config();
 }
@@ -631,18 +741,64 @@ void App::set_fullscreen(bool on) {
 // [video] limit_60fps: on high-refresh displays, draw every Nth refresh (120 Hz -> 60 fps,
 // 144 -> 72, 240 -> 60; 60 and 90 Hz -> every refresh) as SDL's main loop rate (SDL's renderers
 // only offer vsync on or off), which with vsync still presents on a refresh.
+void App::set_unpaced(bool on) {
+#if GT3R_XR
+    if (xr_) return;
+#endif
+    if (windowless_ || !renderer_ || on == unpaced_) return;
+    unpaced_ = on;
+    if (on) {
+        SDL_SetRenderVSync(renderer_, 0);
+        SDL_ResetHint(SDL_HINT_MAIN_CALLBACK_RATE);
+        frame_limit_rate_ = 0;
+        LOG_INFO("Recording: vsync and frame limit off");
+    } else {
+        SDL_SetRenderVSync(renderer_, config_.get("video", "vsync").value_or("1") != "0" ? 1 : 0);
+        frame_limit_rate_ = -1; // (apply_frame_limit sets the rate again)
+        if (limit_60fps() || frame_cap_ > 0) apply_frame_limit();
+        else SDL_ResetHint(SDL_HINT_MAIN_CALLBACK_RATE), frame_limit_rate_ = 0;
+        LOG_INFO("Recording done: vsync and frame limit restored");
+    }
+}
+
+void App::set_frame_cap(double hz) {
+    if (hz == frame_cap_) return;
+    frame_cap_ = hz;
+    frame_limit_rate_ = -1; // (set again)
+    if (hz <= 0 && !limit_60fps()) SDL_ResetHint(SDL_HINT_MAIN_CALLBACK_RATE), frame_limit_rate_ = 0;
+    apply_frame_limit();
+}
+
 void App::apply_frame_limit() {
+#if GT3R_XR
+    // A headset paces the frames (Session::begin_frame): a main loop rate under its refresh (60
+    // for a 72 Hz headset) made it miss frames, a judder.
+    if (xr_) return;
+#endif
+    if (windowless_) return; // --pace sets the rate
+    if (unpaced_) return;    // (set_unpaced: no limit while a video records)
     const SDL_DisplayMode* mode = SDL_GetCurrentDisplayMode(SDL_GetDisplayForWindow(window_));
     const double hz = mode ? mode->refresh_rate : 0;
-    if (hz <= 0) return;
-    const int interval = limit_60fps() ? std::max(1, int(std::floor(hz / 60.0 + 0.25))) : 1;
-    const double rate = interval > 1 ? hz / interval : 0; // 0: as fast as vsync allows
+    if (hz <= 0 && frame_cap_ <= 0) return; // (no refresh rate known: as fast as vsync allows)
+    const int interval = hz > 0 && limit_60fps() ? std::max(1, int(std::floor(hz / 60.0 + 0.25))) : 1;
+    double rate = interval > 1 ? hz / interval : 0; // 0: as fast as vsync allows
+    // set_frame_cap: every Nth refresh nearest the cap (144 Hz: every 5th, 28.8 a second), so
+    // each frame is shown as long as the next; no refresh rate known (the web, some phones): the
+    // cap itself.
+    const double cap = frame_cap_ <= 0 ? 0 : hz > 0 ? hz / std::max(1.0, std::round(hz / frame_cap_)) : frame_cap_;
+    if (cap > 0 && (rate <= 0 || rate > cap)) rate = cap;
     if (rate == frame_limit_rate_) return;
     frame_limit_rate_ = rate;
     if (rate > 0) SDL_SetHint(SDL_HINT_MAIN_CALLBACK_RATE, std::to_string(rate).c_str());
     else SDL_ResetHint(SDL_HINT_MAIN_CALLBACK_RATE);
-    LOG_INFO("Display %.0f Hz: drawing every %s", hz,
-             interval == 1 ? "refresh" : (std::to_string(interval) + " refreshes").c_str());
+    if (cap > 0) LOG_INFO("Display %.0f Hz: %.1f frames a second", hz, rate);
+    else LOG_INFO("Display %.0f Hz: drawing every %s", hz,
+                  interval == 1 ? "refresh" : (std::to_string(interval) + " refreshes").c_str());
+}
+
+double App::frame_rate_cap() const {
+    if (frame_cap_ <= 0) return 0;
+    return frame_limit_rate_ > 0 ? frame_limit_rate_ : frame_cap_;
 }
 
 int App::menu_shape() const {
@@ -1052,6 +1208,7 @@ platform::Aspect App::aspect() const {
 #if GT3R_XR
     if (xr_) return platform::Aspect::Wide;
 #endif
+    if (aspect_override_) return *aspect_override_;
     return platform::parse_aspect(to_lower(config_.get("video", "aspect").value_or("16:9")));
 }
 
@@ -1162,14 +1319,25 @@ void App::reset_dynamic_scale() {
 }
 
 void App::close_disc() {
-    if (audio_) audio_->stop_music();
+    if (audio_) {
+        audio_->stop_music();
+        audio_->forget_disc_music(); // the next disc names its music files its own way
+    }
     music_.set_disc_songs({}, {}); // its songs' measuring reads this disc
     game::close_gt_mode(); // its data, reader and save library belong to this disc
+    texture_pack::set_pack(nullptr);
+    race::set_custom_paints(nullptr);
+    race::forget_program_data();
+    race::forget_course_ahead(); // its thread reads this disc and uses the GPU context
     vfs_.reset();
     disc_.reset();
 }
 
 void App::show_open_dialog() {
+    if (windowless_) { // (no window of the system's either)
+        LOG_INFO("Windowless run: no file dialog");
+        return;
+    }
     // iOS: SDL has no file dialog there; the system's document picker opens the image in place.
     if (platform::show_document_picker(window_, kDiscFilters, SDL_arraysize(kDiscFilters), [this](std::string path) {
             if (!path.empty()) set_dialog_result(std::move(path));
@@ -1235,6 +1403,16 @@ SDL_AppResult App::iterate() {
     }
 #endif
     double dt = frame_s;
+    // With vsync every frame is shown a whole number of refreshes after the last: step by
+    // those (the clock at a frame's start wanders against them, an unevenness that shows as a
+    // vibration while the view turns). A headset's display times above are already even.
+    int vsync = 0;
+    if (renderer_ && SDL_GetRenderVSync(renderer_, &vsync) && vsync != 0) {
+#if GT3R_XR
+        if (!xr_)
+#endif
+            dt = pacer_.step(frame_s);
+    }
     last_ticks_ = now;
     idle_cursor(now);
     ++fps_frames_, fps_time_ += frame_s;
@@ -1243,6 +1421,7 @@ SDL_AppResult App::iterate() {
     // --shot: step exactly one 60 Hz frame per iteration, so a shot of frame N shows the same
     // simulation time on every run (comparison screenshots are repeatable).
     if (!auto_shot_path_.empty()) dt = 1.0 / 60.0;
+    frame_clock::step(16'666'667); // (with --shot: animations on the wall clock step 1/60 s too)
 
     // Pick up a file chosen in the (possibly asynchronous) dialog.
     std::string chosen;
@@ -1250,17 +1429,19 @@ SDL_AppResult App::iterate() {
     chosen.swap(dialog_result_);
     SDL_UnlockMutex(dialog_mutex_);
     if (!chosen.empty()) {
+        const bool switching = disc_ != nullptr; // from the library: straight to the title menu
         last_error_ = open_disc(chosen);
-        if (disc_) {
+        if (disc_ && last_error_.empty()) { // a disc that failed leaves the open one as it was
             screens_.clear();
             push(make_hub_screen());
-            push_game_start();
+            push_game_start(!switching);
         }
     }
 
     updates().poll(*this);
     music_.poll();
     apply_screen_changes();
+    discord_status().frame(*this);
     Screen* top = screens_.empty() ? nullptr : screens_.back().get();
     updates().frame(*this, top && top->update_prompts());
     const bool modal = updates().modal(); // the update dialog takes the input
@@ -1276,8 +1457,14 @@ SDL_AppResult App::iterate() {
     }
 #endif
     pointer_script();
-    touch_.update(dt, touch_layout, *input_);
+    touch_.controls().set_menu_top_row(!top || top->touch_top_row());
+    touch_.update(dt, touch_layout, !modal && top && top->touch_fades(), *input_);
     input_->update(dt);
+#if GT3R_XR
+    if (xr_)
+        for (int p = 0; p < InputManager::kMaxPlayers; ++p)
+            if (input_->action_pressed(p, PadAction::RecenterView)) xr_->recenter();
+#endif
     if (modal || (top && top->wants_menu_input()))
         menu_.update(!modal && top->menu_input_any_device() ? input_->any_device_pad() : input_->menu_pad(), dt);
     else menu_.update(PadState{}, dt);
@@ -1303,6 +1490,7 @@ SDL_AppResult App::iterate() {
 #endif
     const Screen* shown = screens_.empty() ? nullptr : screens_.back().get(); // (after this frame's changes)
     layout_ui(shown && shown->adaptive_ui(), shown && shown->follows_aspect());
+    Ui::set_prompts(button_prompts(*input_, touch_.controls().visible(), touch_ui_)); // "{Cross}" in our hints
     begin_gamma_frame();
     ui_->clear();
     Uint64 h_r0 = SDL_GetTicksNS();
@@ -1364,13 +1552,16 @@ SDL_AppResult App::iterate() {
     }
     if (screenshot_requested_) {
         screenshot_requested_ = false;
-        std::string dir = data_dir_ + "screenshots";
-        SDL_CreateDirectory(dir.c_str());
+        // F12: into screenshots/ in the save folder chosen in the settings (by default the user
+        // data folder; on Android it may be a picked document folder), as photo mode's are.
+        const std::string dir = save_folder() + "screenshots";
+        host_make_dir(dir); // (there already: fine)
         save_screenshot(dir + "/gt3r-" + std::to_string(SDL_GetTicks()) + ".png");
     }
     if (gamma_frame_) gamma_pass_->end(gamma_); // (after the screenshots: they keep GT3's colours)
     const Uint64 present_start = SDL_GetTicksNS();
-    SDL_RenderPresent(renderer_);
+    if (windowless_) wait_for_gpu(); // nothing shown: the frame's GPU work finished instead
+    else SDL_RenderPresent(renderer_);
 #if GT3R_UWP
     // gt3r.log: whether frames reach the TV at all (the splash screen stays until the first).
     static int presented = 0;
@@ -1383,12 +1574,13 @@ SDL_AppResult App::iterate() {
     // until the system kills us: close with a message instead.
     if (gpu_ && std::strstr(SDL_GetError(), "DEVICE_LOST")) {
         LOG_ERROR("GPU device lost: %s", SDL_GetError());
-        SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_ERROR, "GT3 Revisited",
-                                 "The graphics driver stopped responding (GPU device lost), so the game has to close.",
-                                 window_);
+        if (!windowless_)
+            SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_ERROR, "GT3 Revisited",
+                                     "The graphics driver stopped responding (GPU device lost), so the game has to close.",
+                                     window_);
         return SDL_APP_FAILURE;
     }
-    if (dyn_on_ && !half_rate_) { // (at 30 fps on purpose, frames are not late)
+    if (dyn_on_ && !hold_scale_ && !half_rate_) { // (at 30 fps on purpose, frames are not late)
         double gpu_wait_ms = present_ms;
 #if GT3R_UWP
         // Xbox (ANGLE): a GPU that is behind holds up the next frame's drawing, not the present,
@@ -1413,7 +1605,7 @@ SDL_AppResult App::iterate() {
 #endif
     {
         static const double thr = [] { const char* e = SDL_getenv("GT3R_HITCH"); return e ? std::atof(e) : 0.0; }();
-        static Uint64 h_prev_end = 0;
+        const Uint64 h_prev_end = hitch_prev_end_;
         Uint64 h_end = SDL_GetTicksNS();
         if (thr > 0 && h_prev_end) {
             double wall = double(h_end - h_prev_end) / 1e6;
@@ -1424,13 +1616,70 @@ SDL_AppResult App::iterate() {
                          hitch::draw_ms, double(h_end - h_r1) / 1e6, hitch::race_t, hitch::x, hitch::z, hitch::smoke, hitch::meshes,
                          gpu_ ? gpu_->gpu_frame_ms() : -1.0);
         }
-        h_prev_end = h_end;
     }
+    if (windowless_ && !quit_) pace_frame(); // (not counted in GT3R_HITCH's frame times)
+    hitch_prev_end_ = SDL_GetTicksNS();
     return quit_ ? SDL_APP_SUCCESS : SDL_APP_CONTINUE;
 }
 
+// A windowless frame: nothing presented, so one pixel read back (SDL_RenderReadPixels submits the
+// frame and waits for it) lets the GPU finish the frame and SDL recycle what finished frames held,
+// as a present would; frames don't pile up. Screenshots read the same picture before this.
+void App::wait_for_gpu() {
+    int w = 0, h = 0;
+    SDL_GetCurrentRenderOutputSize(renderer_, &w, &h);
+    const SDL_Rect middle{w / 2, h / 2, 1, 1};
+    SDL_Surface* px = SDL_RenderReadPixels(renderer_, &middle);
+    if (!px) px = SDL_RenderReadPixels(renderer_, nullptr); // (outside a letterboxed viewport: the whole picture)
+    if (px) SDL_DestroySurface(px);
+}
+
+// Windowless: --pace <n> | display | off paces the frames (default 60: a --shot frame's 1/60 s of
+// game time takes 1/60 s again, as movies, music and the network expect).
+void App::apply_pace(const std::vector<std::string>& args) {
+    const platform::Pace pace = platform::pace_from_args(args);
+    double fps = pace.fps;
+    if (pace.kind == platform::Pace::Kind::Off) fps = 0;
+    if (pace.kind == platform::Pace::Kind::Display) {
+        const SDL_DisplayMode* mode = SDL_GetCurrentDisplayMode(SDL_GetDisplayForWindow(window_));
+        fps = mode && mode->refresh_rate > 0 ? mode->refresh_rate : 60;
+    }
+    pace_ns_ = fps > 0 ? Uint64(1e9 / fps + 0.5) : 0;
+    if (fps > 0) LOG_INFO("Windowless: %.0f frames a second", fps);
+    else LOG_INFO("Windowless: as fast as frames draw");
+}
+
+// Windowless: sleeps to the next frame's time, after GT3R_HITCH has timed the frame (the wait is
+// not part of it); a frame that ran late starts the count again.
+void App::pace_frame() {
+    if (!pace_ns_) return;
+    const Uint64 now = SDL_GetTicksNS();
+    if (pace_next_ > now && pace_next_ - now <= pace_ns_) SDL_DelayNS(pace_next_ - now);
+    else pace_next_ = now;
+    pace_next_ += pace_ns_;
+}
+
+// Windowless: the player's keyboard, mouse, touch, pens, controllers, clipboard, dropped files
+// and window focus never reach the game; scripted events (pointer_script's) pass.
+bool SDLCALL App::on_event_filter(void* app, SDL_Event* e) {
+    return static_cast<App*>(app)->pushing_scripted_.load() || !platform::is_real_input(e->type);
+}
+
 void App::idle_cursor(Uint64 now) {
-    if (platform::is_mobile() || cursor_hidden_) return; // phones and tablets: no cursor
+    // Mouse steering, last frame driving: the cursor shows where the mouse steers and stays in the window.
+    const bool mouse_steering = driving_ && input_ && input_->any_mouse_steering();
+    driving_ = false;
+    if (platform::is_mobile() || windowless_) return; // phones and tablets: no cursor
+    if (mouse_steering != mouse_grabbed_) {
+        SDL_SetWindowMouseGrab(window_, mouse_steering);
+        mouse_grabbed_ = mouse_steering;
+    }
+    if (mouse_steering) {
+        if (cursor_hidden_) SDL_ShowCursor(), cursor_hidden_ = false;
+        mouse_used_ns_ = now;
+        return;
+    }
+    if (cursor_hidden_) return;
     if (mouse_used_ns_ == 0) mouse_used_ns_ = now;
     if (now - mouse_used_ns_ < 2'000'000'000) return; // 2 s
     SDL_HideCursor();
@@ -1448,6 +1697,8 @@ SDL_AppResult App::event(const SDL_Event& e) {
         return SDL_APP_CONTINUE;
 #endif
     input_->handle_event(e);
+    // Back in front on a computer: the controllers' motors as they should be now (a stop sent while away can be lost).
+    if (e.type == SDL_EVENT_WINDOW_FOCUS_GAINED && !platform::is_mobile()) input_->window_focus_gained();
     // The real mouse (not SDL's mouse made from a touch) brings the cursor back.
     const bool mouse_used = (e.type == SDL_EVENT_MOUSE_MOTION && e.motion.which != SDL_TOUCH_MOUSEID) ||
                             ((e.type == SDL_EVENT_MOUSE_BUTTON_DOWN || e.type == SDL_EVENT_MOUSE_BUTTON_UP) &&
@@ -1457,11 +1708,16 @@ SDL_AppResult App::event(const SDL_Event& e) {
         mouse_used_ns_ = SDL_GetTicksNS();
         if (cursor_hidden_) SDL_ShowCursor(), cursor_hidden_ = false;
     }
-    if (audio_ && (e.type == SDL_EVENT_AUDIO_DEVICE_ADDED || e.type == SDL_EVENT_AUDIO_DEVICE_REMOVED)) audio_->device_event(e);
+    if (audio_ && (e.type == SDL_EVENT_AUDIO_DEVICE_ADDED || e.type == SDL_EVENT_AUDIO_DEVICE_REMOVED ||
+                   e.type == SDL_EVENT_AUDIO_DEVICE_FORMAT_CHANGED))
+        audio_->device_event(e);
     if (e.type == SDL_EVENT_DROP_FILE && e.drop.data && (screens_.empty() || !screens_.back()->takes_dropped_file(e.drop.data)))
         set_dialog_result(e.drop.data);
     if (e.type == SDL_EVENT_KEY_DOWN && e.key.scancode == SDL_SCANCODE_F12 && !e.key.repeat) screenshot_requested_ = true;
     if (e.type == SDL_EVENT_KEY_DOWN && e.key.scancode == SDL_SCANCODE_F11 && !e.key.repeat) set_fullscreen(!fullscreen());
+#if GT3R_XR
+    if (xr_ && e.type == SDL_EVENT_KEY_DOWN && e.key.scancode == SDL_SCANCODE_F9 && !e.key.repeat) xr_->recenter();
+#endif
     // Fullscreen entered or left another way (macOS green button, window manager).
     if ((e.type == SDL_EVENT_WINDOW_ENTER_FULLSCREEN || e.type == SDL_EVENT_WINDOW_LEAVE_FULLSCREEN) && !platform::is_mobile()) {
         const char* v = e.type == SDL_EVENT_WINDOW_ENTER_FULLSCREEN ? "on" : "off";
@@ -1473,7 +1729,10 @@ SDL_AppResult App::event(const SDL_Event& e) {
     if (e.type == SDL_EVENT_WINDOW_DISPLAY_CHANGED && limit_60fps()) apply_frame_limit(); // another refresh rate
     // Songs copied in while the game was away (the Files app on phones), and music access
     // allowed or taken back in Android's settings meanwhile.
-    if (e.type == SDL_EVENT_DID_ENTER_FOREGROUND) follow_music_folder(true);
+    if (e.type == SDL_EVENT_DID_ENTER_FOREGROUND) {
+        follow_music_folder(true);
+        if (audio_) audio_->retry(); // pick up an output device whose open failed earlier
+    }
     // Phones and tablets: no songs measured while the game is in the background.
     if (platform::is_mobile() && (e.type == SDL_EVENT_WILL_ENTER_BACKGROUND || e.type == SDL_EVENT_DID_ENTER_FOREGROUND))
         music_.set_away(e.type == SDL_EVENT_WILL_ENTER_BACKGROUND);
@@ -1482,11 +1741,15 @@ SDL_AppResult App::event(const SDL_Event& e) {
         display_insets_.reset(), insets_retry_ = 0; // re-query (rotation, foldables)
     SDL_Event local = e; // pointer coordinates in UI space
     SDL_ConvertEventToRenderCoordinates(renderer_, &local);
+#if GT3R_XR
+    if (xr_) mirror_pointer(local);
+#endif
     if (updates().dialog_open()) { // modal: pointers go to the update dialog only
         updates().dialog_event(*this, local);
         return SDL_APP_CONTINUE;
     }
-    if (touch_.event(local)) return SDL_APP_CONTINUE; // a touch on the on-screen controls
+    static const std::vector<UiRect> kNone;
+    if (touch_.event(local, ui_ ? ui_->touch_first() : kNone)) return SDL_APP_CONTINUE; // a touch on the on-screen controls
     if (!screens_.empty()) screens_.back()->on_event(*this, local);
     return SDL_APP_CONTINUE;
 }
@@ -1546,7 +1809,7 @@ void App::layout_ui(bool adaptive, bool game) {
         const int w = game ? platform::game_width(aspect(), pw, ph) : Ui::kWidth, h = Ui::kHeight;
         if (cur_w != w || cur_h != h || cur_mode != SDL_LOGICAL_PRESENTATION_LETTERBOX)
             SDL_SetRenderLogicalPresentation(renderer_, w, h, SDL_LOGICAL_PRESENTATION_LETTERBOX);
-        if (ui_) ui_->set_layout(float(w), float(h), {0, 0, float(w), float(h)}, touch_ui_);
+        if (ui_) ui_->set_layout(float(w), float(h), {0, 0, float(w), float(h)}, finger_ui());
         if (ui_) ui_->set_menu_shape(game ? menu_shape() : Ui::kMenu43);
         touch_.controls().set_game_area(float(w), float(h)); // before the screen asks for its safe area
         return;
@@ -1575,7 +1838,7 @@ void App::layout_ui(bool adaptive, bool game) {
     float x1 = std::floor((sa.x + sa.w) * k), y1 = std::floor((sa.y + sa.h) * k);
     x0 = std::clamp(x0, 0.0f, float(lw) / 4), y0 = std::clamp(y0, 0.0f, float(lh) / 4);
     x1 = std::clamp(x1, float(lw) * 3 / 4, float(lw)), y1 = std::clamp(y1, float(lh) * 3 / 4, float(lh));
-    ui_->set_layout(float(lw), float(lh), {x0, y0, x1 - x0, y1 - y0}, touch_ui_);
+    ui_->set_layout(float(lw), float(lh), {x0, y0, x1 - x0, y1 - y0}, finger_ui());
     ui_->set_menu_shape(Ui::kMenu43);
 }
 
@@ -1738,6 +2001,13 @@ void App::pointer_script() {
             finger(SDL_EVENT_FINGER_UP, 1, a[3]);
             finger(SDL_EVENT_FINGER_UP, 2, a[3]);
             pointer_shown_ = false;
+        } else if (verb == "blur" || verb == "focus") { // the window losing / regaining the focus, through App::event
+            SDL_Event e{};
+            e.type = verb == "blur" ? SDL_EVENT_WINDOW_FOCUS_LOST : SDL_EVENT_WINDOW_FOCUS_GAINED;
+            e.window.windowID = SDL_GetWindowID(window_);
+            pushing_scripted_ = true; // (past a windowless run's filter of the player's input)
+            SDL_PushEvent(&e);
+            pushing_scripted_ = false;
         } else {
             LOG_WARN("GT3R_POINTER_SCRIPT: unknown step '%s'", step.c_str());
         }
@@ -1778,19 +2048,8 @@ void App::xr_pointer() {
         ui_->set_pointer(false, 0, 0);
         return;
     }
-    // Canvas pixels -> UI units through the canvas's logical presentation (layout_ui).
-    float x = u * float(xr_->canvas_width()), y = v * float(xr_->canvas_height());
-    SDL_Texture* prev = SDL_GetRenderTarget(renderer_);
-    SDL_SetRenderTarget(renderer_, xr_->canvas());
-    int lw = 0, lh = 0;
-    SDL_RendererLogicalPresentation mode = SDL_LOGICAL_PRESENTATION_DISABLED;
-    SDL_FRect lr{};
-    if (SDL_GetRenderLogicalPresentation(renderer_, &lw, &lh, &mode) && mode != SDL_LOGICAL_PRESENTATION_DISABLED &&
-        lw > 0 && lh > 0 && SDL_GetRenderLogicalPresentationRect(renderer_, &lr) && lr.w > 0 && lr.h > 0) {
-        x = (x - lr.x) * float(lw) / lr.w;
-        y = (y - lr.y) * float(lh) / lr.h;
-    }
-    SDL_SetRenderTarget(renderer_, prev);
+    float x = 0, y = 0;
+    canvas_to_ui(u, v, x, y);
     if (!xr_pointer_on_ || x != xr_pointer_x_ || y != xr_pointer_y_) {
         SDL_Event e{};
         e.type = SDL_EVENT_MOUSE_MOTION;
@@ -1820,6 +2079,38 @@ void App::xr_pointer() {
                                                    : !screens_.empty() && screens_.back()->clickable(x, y);
     xr_->set_a_clicks(clickable);
     ui_->set_pointer(true, x, y);
+}
+
+// Canvas pixels -> UI units through the canvas's logical presentation (layout_ui).
+void App::canvas_to_ui(float u, float v, float& x, float& y) {
+    x = u * float(xr_->canvas_width()), y = v * float(xr_->canvas_height());
+    SDL_Texture* prev = SDL_GetRenderTarget(renderer_);
+    SDL_SetRenderTarget(renderer_, xr_->canvas());
+    int lw = 0, lh = 0;
+    SDL_RendererLogicalPresentation mode = SDL_LOGICAL_PRESENTATION_DISABLED;
+    SDL_FRect lr{};
+    if (SDL_GetRenderLogicalPresentation(renderer_, &lw, &lh, &mode) && mode != SDL_LOGICAL_PRESENTATION_DISABLED &&
+        lw > 0 && lh > 0 && SDL_GetRenderLogicalPresentationRect(renderer_, &lr) && lr.w > 0 && lr.h > 0) {
+        x = (x - lr.x) * float(lw) / lr.w;
+        y = (y - lr.y) * float(lh) / lr.h;
+    }
+    SDL_SetRenderTarget(renderer_, prev);
+}
+
+// The mouse on the desktop's window, which shows the canvas whole (xr::Session::mirror_to): the
+// offscreen renderer leaves its events in window units.
+void App::mirror_pointer(SDL_Event& e) {
+    float* x = nullptr;
+    float* y = nullptr;
+    if (e.type == SDL_EVENT_MOUSE_MOTION) x = &e.motion.x, y = &e.motion.y;
+    else if (e.type == SDL_EVENT_MOUSE_BUTTON_DOWN || e.type == SDL_EVENT_MOUSE_BUTTON_UP) x = &e.button.x, y = &e.button.y;
+    else if (e.type == SDL_EVENT_MOUSE_WHEEL) x = &e.wheel.mouse_x, y = &e.wheel.mouse_y;
+    else return;
+    int ww = 0, wh = 0;
+    SDL_GetWindowSize(window_, &ww, &wh);
+    if (ww <= 0 || wh <= 0) return;
+    const SDL_FRect r = xr::fit_picture(xr_->canvas_width(), xr_->canvas_height(), float(ww), float(wh), false);
+    canvas_to_ui((*x - r.x) / r.w, (*y - r.y) / r.h, *x, *y);
 }
 #endif
 
@@ -1886,6 +2177,12 @@ bool App::save_folder_reachable() const {
 
 bool App::show_song() const { return to_lower(config_.get("music", "show_song").value_or("on")) != "off"; }
 
+bool App::screen_presence(PresenceText& t) {
+    for (auto it = screens_.rbegin(); it != screens_.rend(); ++it)
+        if ((*it)->presence(*this, t)) return true;
+    return false;
+}
+
 void App::shutdown() {
 #if GT3R_SWITCH
     platform::switch_stop();
@@ -1895,6 +2192,7 @@ void App::shutdown() {
     menu::MenuRenderer::stop_loader();
     text::GameFonts::set_atlas_pack({});
     if (movie_dump_.joinable()) movie_dump_.join();
+    discord_status().shutdown(); // clears the Discord status
     remember_race_scale();
     if (input_) save_config();
     screens_.clear();

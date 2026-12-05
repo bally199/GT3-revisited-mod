@@ -68,9 +68,10 @@ struct ExactHuman {
 // A race on the exact core (exact_field.h): GT3's own race step, cars and race flow.
 struct ExactFieldOptions {
     std::shared_ptr<const sim::exact::ProgramData> data;
-    // Whose rules the race follows (sim/program.h): unset, the disc's own release's (`data`'s behaviour, the races the player
-    // drives); online races and the game's demos (attract, quick-menu demonstration, licence demonstrations) NTSC-U's, on a copy
-    // of `data` with that behaviour. Every race steps 60 times a second (tick_hz).
+    // Whose rules the race follows (sim/program.h): unset, the disc's own release's (`data`'s behaviour and tables, the races
+    // the player drives); online races and the game's demos (attract, quick-menu demonstration, licence demonstrations)
+    // NTSC-U's, on a copy of `data` with that behaviour and GT3's own tables (ProgramData::gt3_tables: a disc's changed
+    // tables are its own races'). Every race steps 60 times a second (tick_hz).
     std::optional<sim::Program> rules;
     std::shared_ptr<const Bytes> course_file; // the course file (its road, AI lines, driver sets, Env0), shared
     ByteSpan course_bytes() const { return course_file ? ByteSpan(*course_file) : ByteSpan{}; }
@@ -86,14 +87,14 @@ struct ExactFieldOptions {
     // (the cars, grid, laps and words above are not used; the players' pads and inputs are ignored).
     std::shared_ptr<const sim::exact::RaceRecord> playback;
     // A whole-run ghost (time trial, licence test, machine test): car 0 of that run's record, as GT3 races it: a car of this
-    // race after the players (its entry the run's car 0's; the solo conductors' entry set-up flags it a ghost), its device
+    // race after the players (its entry the run's car 0's; the solo conductors' virtual 24 flags it a ghost), its device
     // playing the run's recording (RaceRecord::run_recording: every frame but the last, then empty ones). The screen draws it
     // from the race (exact_ghost).
     std::shared_ptr<const sim::exact::RaceRecord> ghost;
     // The solo modes (kind TimeTrial, License, MachineTest, FreeRun, FreePractice: the player alone, no opponents) and the race
     // information's words they read: the session's best sector times and lap (race info + 0x8AC .. + 0x8BC, ms; 0x157529FF
     // none: the visit's, the screen carries them from run to run), the licence test's judging times (gold, silver, bronze;
-    // ms), a licence test that is not judged (+0x80), the speed display's unit (0 km/h, 1 mph).
+    // ms), a licence test that is not judged (+0x80), the speed display's unit ([0x2F59D8]: 0 km/h, 1 mph).
     std::array<u32, 5> session{0x157529FF, 0x157529FF, 0x157529FF, 0x157529FF, 0x157529FF};
     std::array<u32, 3> licence_times{};
     bool unjudged = false;
@@ -101,7 +102,7 @@ struct ExactFieldOptions {
     // The free run's ghost car without a whole-run ghost (car 1, the player's car once more: the start flags it a ghost),
     // driven by the race's recorders (sim::exact::SoloRecorders: its lap recordings, best lap and the ghost's playback);
     // `ghost_shown`: the race object's ghost switch (+0x217A4: the ghost car is drawn, translucent); `ghost_option`: the Options
-    // menu's Ghost (on: a lap better than the ghost's becomes the ghost at once).
+    // menu's Ghost (on: a lap better than the ghost's becomes the ghost at once, 0x17AAD8).
     bool free_run_ghost = true, ghost_shown = true, ghost_option = true;
     // The visit's free run recorders (GT3's free run keeps its race object, and with it its best lap's store and the ghost's
     // playback, from run to run until the player leaves): the race starts from them and, when the field is done, leaves them
@@ -112,7 +113,7 @@ struct ExactFieldOptions {
     // (exact_logger_tables: the Analyzer's pass over a replay). A replay's own words are kept otherwise.
     bool logger = false, logger_record = false;
     // The Analyzer's race (a replay's, `playback` its track A; the time trial, licence test and machine test): GT3's logger
-    // race (the solo race's devices, both playing): car 0 plays track A's recording, car 1, a ghost car with track B's
+    // race (RaceSolitaire::vf58's devices, both playing): car 0 plays track A's recording, car 1, a ghost car with track B's
     // car, plays `analysis_b`'s (none: no car 1); `logger_tables` (optional) the tables of a pass over it, which the race's
     // jumps (exact_logger_jump) restore from.
     std::shared_ptr<const sim::exact::RaceRecord> analysis_b;
@@ -132,6 +133,10 @@ struct FieldConfig {
     std::string event;                  // event label (opponents, AI parameters, rubber band); may be empty
     std::vector<std::string> opponents; // car (variant) labels; empty = the event's entries
     int max_opponents = 5;
+    // Not GT3's: a field bigger than the course's grid (Quick race's custom race, mod events, online; up to
+    // sim::exact::kMaxCars cars): the places past the course's grid table made along its main line (RaceSetup::made_grid).
+    // Off: never more cars than the course's grid slots, as GT3.
+    bool made_grid = false;
     // GT-mode grid: opponents ranked by whole kg per whole power (gt_grid_places), the power in HP (BHP, CV) when `grid_hp`
     // (the language's Units::power_hp, as its menus show it), else PS; otherwise they take the slots in the given order
     // (arcade: the random draw).
@@ -141,8 +146,15 @@ struct FieldConfig {
     // ("" or past the list: the race's), and the race without its event's rubber band.
     std::vector<std::string> opponent_skills;
     bool no_rubber_band = false;
+    // Each opponent's car as raced (an online race's CPU car: as every machine builds it, exact_online_source); an empty label
+    // or past the list: its label in `opponents`.
+    std::vector<ExactCarSource> opponent_sources;
+    // Each opponent's driver overrides in place of the race's (sim::exact::DriverOverrides: an online race's CPU car, as the
+    // host's disc gives its skill); unset or past the list: opponent_skills'.
+    std::vector<std::optional<std::array<u8, 16>>> opponent_drivers;
     // The split-screen battle's options (its Options page, docs/dev/RACE.md "Options"): the catch-up for the
-    // trailing player (0 off, 1 low, 2 high), the handicap in metres (> 0: player 2 starts back, < 0: player 1), tyre damage.
+    // trailing player (0 off, 1 low, 2 high), the handicap in metres (> 0: player 2 starts back, < 0: player 1), tyre damage
+    // (also the online lobby's tire wear).
     int battle_catchup = 0;
     float handicap_m = 0;
     bool battle_wear = false;
@@ -155,6 +167,8 @@ struct FieldConfig {
         // condition.
         ExactCarSource source;
         sim::EngineCondition condition;
+        // The host's CPU car (docs/dev/ONLINE.md "CPU cars"): its driver overrides, which its prediction's AI drives with.
+        std::optional<std::array<u8, 16>> driver;
     };
     std::vector<Remote> remote;
     int player_slot = -1; // the local player's grid slot (-1: behind the opponents)
@@ -162,7 +176,7 @@ struct FieldConfig {
     // one slot per car): the order above.
     std::vector<int> grid_slots;
     // Free practice: each entry's best lap so far (ms, entry + 0x11D8: GT3's race information keeps it from run to run, and
-    // the conductor's restart, starts each car's best lap from it); empty (or not one per car): none.
+    // the conductor's restart, 0x1F20B0, starts each car's best lap from it); empty (or not one per car): none.
     std::vector<u32> entry_best;
 };
 
@@ -187,7 +201,7 @@ EventStart event_start(const data::Event& ev);
 // Rolling start: the computer drives the player's car for this long after the start (300 frames).
 constexpr double kRollingAutoDrive = 5.0;
 
-// GT Mode's starting grid (gt_mode §22.1; GT3's GT race grid and championship grid). A car's figure is its
+// GT Mode's starting grid (gt_mode §22.1; GT3's GT race grid 0x12E670 and championship grid 0x18E190). A car's figure is its
 // whole kg (the showroom spec's mass, sim::exact::Showroom::mass) over the whole power the menus show for it (HP, BHP or CV
 // where the language shows them, else PS: sim::exact::shown_power), truncated: gt_grid_figure (exact_grid_figure builds a
 // car's). The opponents take the grid from pole, the lowest figure first and equal figures in entry order; the player
@@ -241,6 +255,8 @@ public:
     virtual const sim::VehicleTelemetry* opponent_telemetry(int i) const = 0;
     virtual std::optional<CarFacts> second_facts() const = 0;
     virtual std::optional<CarFacts> opponent_facts(int i) const = 0;
+    // Opponent i's engine condition (its odometer and oil: the race display's odometer, presentation §D9); nullopt: none.
+    virtual std::optional<sim::EngineCondition> opponent_condition(int i) const { (void)i; return std::nullopt; }
     // Player 2's race pad for the next step (RaceVehicle::set_pad).
     virtual void set_second_pad(const PadState* pad) { (void)pad; }
     // How often the race steps (the one place the screen takes the rate from: 60 for every race a player drives; a
@@ -258,8 +274,15 @@ public:
         int laps = 0;
         bool started = false, wrong_way = false;
         double current = 0, last = -1, best = -1, race_distance = 0;
+        // The car's race entry (car_laps only): its best lap of the visit (entry + 0x11F0) and the sum of its listed laps
+        // (entry + 0x220), < 0 / 0 for none; and whether the car has finished.
+        double entry_best = -1, entry_total = 0;
+        bool finished = false;
     };
     virtual LapInfo second_laps() const = 0;
+    // Any car's laps (as Standing::car: player 1 -1, player 2 -2, opponents 0..n-1): what the race display reads for the
+    // car it follows (presentation §D9). Empty for a field that keeps no per-car laps.
+    virtual LapInfo car_laps(int car) const { (void)car; return {}; }
     virtual int second_position() const = 0;
 
     // The race order: every car (player = -1, second player = -2, opponents 0..n-1), ranked
@@ -284,9 +307,20 @@ public:
     // (-1 / -2: player 1's / 2's car, from a field that drives the players' pit lane itself.)
     virtual std::vector<int> take_pit_entries() = 0;
     virtual bool opponent_in_pits(int i) const = 0;
+    // The HUD message the race shows on a player's car (2: player 2's): the exact core's car message (F +0x51C; the later
+    // builds' pod race prompts 0x10 and 0x11), 0 none.
+    virtual int car_message(int player) const { (void)player; return 0; }
+    // The later builds' pod race (concept §9.2): the stops made that the race noted (its information note 7: a player's car,
+    // every car in a race of two) and the cars disqualified at the line since the last call (as Standing::car).
+    struct PodNote {
+        int car = -1;
+        bool disqualified = false;
+    };
+    virtual std::vector<PodNote> take_pod_notes() { return {}; }
     virtual std::vector<Standing> standings() const = 0;
 
-    // Online battle: remote players (opponents with FieldConfig::remote entries).
+    // Online battle: remote players (opponents with FieldConfig::remote entries). The host's CPU cars (docs/dev/ONLINE.md
+    // "CPU cars") are opponents of its own field (FieldConfig::opponents) and remote cars of everyone else's.
     virtual bool opponent_remote(int i) const { (void)i; return false; }
     // The remote car's pose at the end of the coming tick (used by the next step).
     virtual void set_remote_pose(int i, const RemoteCar::Pose& p) { (void)i, (void)p; }
@@ -294,16 +328,24 @@ public:
     virtual void set_remote_finish(int i, double race_time) { (void)i, (void)race_time; }
     virtual void set_remote_retired(int i) { (void)i; }
     virtual bool opponent_retired(int i) const { (void)i; return false; }
-    // Contacts of the last step between the player's car and remote cars: the impulse the remote
-    // car felt (its owner applies it if its machine missed the hit), and when the player's car last
+    // Contacts of the last step between the player's car (or, online, one of this machine's CPU cars) and remote cars: the
+    // impulse the remote car felt (its owner applies it if its machine missed the hit), and when the player's car last
     // touched each remote car (race time; < -1e9 = never).
     struct RemoteHit {
         int opponent = -1;
+        int from = -1;                  // the car that struck it: -1 the player's, else this machine's CPU car (opponent index)
         float point_x = 0, point_z = 0; // world
         float jx = 0, jz = 0;           // impulse on the remote car, N*s
     };
     virtual std::vector<RemoteHit> take_remote_hits() { return {}; }
     virtual double last_contact_with(int i) const { (void)i; return -1e18; }
+    // When car `by` (an opponent index; -1 the player's) last touched remote car i, and when any car of this machine did.
+    virtual double last_contact_between(int by, int i) const { return by < 0 ? last_contact_with(i) : -1e18; }
+    virtual double last_local_contact(int i) const { return last_contact_with(i); }
+    // A hit on this machine's CPU car i (an opponent) that another player's machine saw (contact message).
+    virtual void apply_opponent_impulse(int i, float point_x, float point_z, float jx, float jz) {
+        (void)i, (void)point_x, (void)point_z, (void)jx, (void)jz;
+    }
     // When this machine saw a remote car complete the race distance (race time; < 0 = not yet).
     virtual double remote_observed_finish(int i) const { (void)i; return -1; }
     // A hit on the player's car that another player's machine saw (contact message).

@@ -25,12 +25,15 @@
 //   --release-url URL        where the games' "Download update" goes (https://..., at most 128
 //                            characters). {asset} in it becomes the player's package
 //                            (gt3r-windows-x64.zip, gt3r-macos-arm64.zip, gt3r-linux-x86_64.tar.gz,
-//                            gt3r-android.apk); the release notes page is the URL cut at /download/:
+//                            gt3r-android.apk, gt3r-windows-x64-vr.zip, gt3r-quest.apk); the release
+//                            notes page is the URL cut at /download/:
 //                            https://github.com/<owner>/<repo>/releases/latest/download/{asset}
 //   --versions-file PATH     the same as "latest = ...", "min_online = ...", "release_url = ..."
 //                            lines (over the flags); re-read on SIGHUP (systemctl reload
 //                            gt3r-relay) without dropping anything. tools/gt3r-relay/set-versions.sh
-//                            writes it. A missing file is fine (the flags apply).
+//                            writes it. A missing file is fine (the flags apply). "[id]" lines
+//                            in it start another game's keys: requests carrying that game tag
+//                            get that game's versions (ONLINE.md "Other games on one relay").
 //
 // Logs to stdout (one line per session event with the code and a tag for the host's /
 // joining player's IP: a keyed hash, new key each UTC day; a stats line every minute).
@@ -38,7 +41,10 @@
 //   --geoip PATH             add each player's country: a "first IP,last IP,country" CSV such as
 //                            DB-IP's IP to Country Lite (tools/gt3r-relay/update-geoip.sh fetches
 //                            it); re-read on SIGHUP. Missing: "??" until a reload finds it.
-// Nothing else is kept. Version queries are only counted (in the stats line), never logged.
+// Nothing else is kept. Version queries are only counted (in the stats line), never logged. The
+// stats line's counts of version checks and refusals are the main game's; other games' follow it
+// ("; [id] 2 sessions, 40 version checks, 0 refused as outdated, 0 joins refused as another version"); its first count of sessions is
+// every game's.
 
 #include "net/geoip.h"
 #include "net/relay_server.h"
@@ -67,13 +73,19 @@ void line(const std::string& s) {
     std::fflush(stdout);
 }
 
-std::string describe(const gt3r::net::RelayServer::Versions& v) {
+std::string describe_game(const gt3r::net::RelayServer::GameVersions& v) {
     if (!v.latest.known() && !v.min_online.known() && v.release_url.empty())
-        return "versions: not set (every game version may play online)";
-    std::string t = "versions: latest " + (v.latest.known() ? v.latest.number() : std::string("not set"));
+        return "not set (every game version may play online)";
+    std::string t = "latest " + (v.latest.known() ? v.latest.number() : std::string("not set"));
     t += v.min_online.known() ? ", min_online " + v.min_online.number() + " (older games cannot play online)"
                               : ", no min_online (every game version may play online)";
     t += ", release page " + (v.release_url.empty() ? std::string("not set") : v.release_url);
+    return t;
+}
+
+std::string describe(const gt3r::net::RelayServer::Versions& v) {
+    std::string t = "versions: " + describe_game(v.main());
+    for (const auto& [id, g] : v.games) t += "; [" + id + "] " + describe_game(g);
     return t;
 }
 
@@ -246,15 +258,23 @@ int main(int argc, char** argv) {
                           "stats: %zu sessions, %zu channels, %zu pending joins, links %zu/%zu in use, %zu racing, "
                           "%zu queued, %llu datagrams / %llu KB relayed, peak channel %.0f kbit/s, %llu dropped, "
                           "%llu challenges, %llu rate limited, typical race %.1f min, %llu version checks "
-                          "(windows %llu, macos %llu, linux %llu, android %llu), %llu refused as outdated",
+                          "(windows %llu, macos %llu, linux %llu, android %llu), %llu refused as outdated, "
+                          "%llu joins refused as another version",
                           s.sessions, s.channels, s.pending, s.links_used, s.links_capacity, s.reservations, s.queued,
                           (unsigned long long)s.relayed_datagrams, (unsigned long long)(s.relayed_bytes / 1024),
                           s.peak_channel_bytes_per_s * 8 / 1e3, (unsigned long long)s.dropped,
                           (unsigned long long)s.challenges, (unsigned long long)s.limited, s.race_estimate_ms / 60000,
                           (unsigned long long)s.version_queries, q(gt3r::net::RvPlatform::Windows),
                           q(gt3r::net::RvPlatform::MacOS), q(gt3r::net::RvPlatform::Linux),
-                          q(gt3r::net::RvPlatform::Android), (unsigned long long)s.outdated);
-            line(buf);
+                          q(gt3r::net::RvPlatform::Android), (unsigned long long)s.outdated,
+                          (unsigned long long)s.other_line);
+            // Other games after it (the line above stays the main game's alone, as before they shared the relay).
+            std::string other;
+            for (const auto& [id, g] : s.games)
+                other += "; [" + id + "] " + std::to_string(g.sessions) + " sessions, " + std::to_string(g.version_queries) +
+                         " version checks, " + std::to_string(g.outdated) + " refused as outdated, " +
+                         std::to_string(g.other_line) + " joins refused as another version";
+            line(buf + other);
             srv.reset_peak();
         }
     }

@@ -199,7 +199,7 @@ item. The checks:
 | Enter a race | ride car, then the entry rules (§8) | `00cmn/ride_car`, `license_violation`, `regulation_violation` |
 | Open a license page / take a test | §21 | `lc/no_license_<id>`, `lc/no_last_exam` |
 | Car wash / oil change | ride car, money | `00cmn/ride_car`, `no_money` |
-| After buying a car with others in the garage | — | `00cmn/cd_ride_sure` ("ride the new car?") |
+| After buying a car while having a ride car | — | `00cmn/cd_ride_sure` ("ride the new car?") |
 | Trade: buy a guest car | §19 | `not_for_buy`, `no_money`, `max_car` |
 
 Race series whose gcf section-4 unlock level is 1 (the F1 series, `Gf1_h_1000`… on this
@@ -255,9 +255,16 @@ of 0.5, 0.75 and 1.0 (§23).
 
 - **Capacity** 200 cars (`kMaxGarageCars`). A new car (bought, prize or traded) goes to
   the head of the list and gets the next serial number. The ride car stays the same car.
+- **ASM and TCS of a new car.** A bought or prize car comes with its stock settings, as in
+  GT3. Not in the original: Settings → General → New cars (`[game] new_car_asm` /
+  `new_car_tcs`) can start them with ASM or TCS at Level 0, the lowest step of the
+  settings menu (§14), on cars whose part has that slider. Settings never make a car tuned
+  (§8), so it still enters events for normal cars. A traded car keeps its settings. On
+  Gran Turismo Concept the same applies to a class entry's garage car when it is first made.
 - **The first car** in an empty garage becomes the ride car (so does any car added while
   there is no ride car). After buying a car when
-  the garage already has one or more, the dealer asks whether to ride the new one.
+  the player already has a ride car, the dealer asks whether to ride the new one; with no
+  ride car (for example after selling it) the new car becomes the ride car without asking.
 - **Selling** pays a quarter of the catalog price (car +0xEC), whatever the car's
   condition or parts. Cars with the cannot-sell flag (bit value 2: prize-only models)
   are refused, and their sell price shows "----". Selling the ride car leaves the
@@ -310,13 +317,16 @@ with the weight-reduction and body parts, without the 120 kg the race adds: an R
 1,560 kg is 1,450, 1,388 and 1,326 kg with stages 1, 2 and 3.
 
 The built torque T is the peak torque (kgf·m, from the same samples as the power) × 10,
-converted with the power's factor (× 0.98619 where the power is in HP, BHP or CV, whatever
-the torque's unit) and truncated. The garage page shows T × 0.1 with one decimal, the
-torque's unit and the torque peak's rpm: a new R34's 45.6 kgf·m is "45.0ft.lb/4500rpm" on
-NTSC-U. The dealer page shows the catalog torque instead: the engine's kgf·m × 100 in the
-language's unit (ft.lb: × 7.2329), truncated, with two decimals and the catalog rpm
-("489.66ft.lb/3700rpm" for a Viper GTS); a car without one shows nothing. Both pages show
-the fitted engine's displacement text ("2568cc").
+converted with the power's factor (× 0.98619 where the power is in HP, BHP or CV,
+whatever the torque's unit) and truncated; the torque-to-weight ratio uses it. The garage
+page shows the peak torque × 10 converted to the torque's unit (ft.lb: × 7.2329),
+truncated, then × 0.1 with one decimal, the torque's unit and the torque peak's rpm: a
+new R34's 45.6 kgf·m is "330.3ft.lb/4500rpm" on NTSC-U. GT3 prints T × 0.1 there instead,
+so NTSC-U shows the kgf·m figure labeled ft.lb ("45.0ft.lb/4500rpm"); this engine shows
+the torque in the unit its label names. The dealer page shows the catalog torque instead:
+the engine's kgf·m × 100 in the language's unit (ft.lb: × 7.2329), truncated, with two
+decimals and the catalog rpm ("489.66ft.lb/3700rpm" for a Viper GTS); a car without one
+shows nothing. Both pages show the fitted engine's displacement text ("2568cc").
 
 The ratios are computed in single precision, truncated to whole numbers and shown with three
 decimals and no unit:
@@ -385,6 +395,10 @@ the matching rear tire. Rally cars (car category 2, car +0xF1) also own dirt tir
    +0x08 must equal the car (`ts/not_exist`). A turbo car, for example, has no NA tune;
 4. the credits cover the part's price (`00cmn/no_money`).
 
+The weight reduction stages are bought in order: on the shop's Others page (`ts/ts_ot`)
+stage 2's button refuses, at half brightness, until stage 1 is owned, and stage 3's until
+stage 2 is (`enabled`, `src/game/gt_mode_menu/prechecks.cpp`). No other part has an order.
+
 Buying takes the price and marks the goods owned. A front tire also marks its rear
 tire. A tire set costs the front record's price, and the rear record counts as free.
 The shop's price widgets show "Purchased" for goods the car owns and "----" for parts
@@ -415,7 +429,8 @@ that do not exist. Measured on an R34 GT-R: turbo stages 1–4 cost 4,800 / 13,5
    | traction control | TCS level |
    | stability control | ASCC words |
 
-4. A front tire also fits the matching rear tire.
+4. A front tire also fits the matching rear tire. This is the shop's rule only: Change
+   Parts fits one end at a time (§14).
 
 A fitted change counts as "tuned" (§8). The shop shows the power before and after a
 part (`power_with`: the same peak computation on a copy with the part fitted). After
@@ -456,6 +471,14 @@ their own on the region page (`src/game/gt_mode_mods.cpp`, `docs/MODDING.md` "De
 makers"); those with their own paints number those paints themselves.
 A prize car gets its prize set's fixed color when the model's list has it, or a random
 paint otherwise (§20.3).
+
+**Purchase and wheel sounds.** Buying a car plays the `buy` sound 31 frames (about half a
+second) after the purchase is confirmed. The dealer music stops when the "purchased" page
+opens and stays off over it and over "Get in now?"; the next dealer page starts it again
+from the beginning (music §4.1). Fitting a wheel, from the wheel shop's "fit it?" or from
+the garage's wheel list, plays the `wheel` sound the same 31 frames later, and the music
+keeps playing (`gtmode_synth_dealer`, `gtmode_synth_garage_wheel_list`,
+`gtmode_menu_disc_buy_and_race`).
 
 **Wheels.** Every wheel costs the gcf `wheel` price (500 Cr on this disc, §2). A bought
 wheel goes into a player-wide inventory and is never used up. The inventory has 200
@@ -500,8 +523,16 @@ event-record bytes (`docs/formats/database.md`, table 32). Each rule fails on it
 | Aspiration | +0x1F5: 1 NA only, 2 turbo only | its fitted turbine kit makes it turbo (record +0x11 ≠ 0) when NA is asked, or NA when turbo is asked |
 | Car class | +0x1F4: 1 race car, 2 tuned, 3 production | 1: a production car (category 0); 2: not tuned; 3: a race / rally car, or tuned |
 
-A car is **tuned** when any fitted part (the wheel slot aside) differs from its stock
-part, or when its settings differ from the stock settings of its stock parts.
+A car is **tuned** when any fitted part (the tires and the wheel slot aside) differs from
+its stock part, or when one of these parts is above its kind's first stage: brakes, brake
+controller, drivetrain, transmission, suspension, LSD, weight reduction, racing
+modification, port polish, engine balance, displacement, computer, NA tune, turbo,
+flywheel, clutch, muffler, ASM and TCS; the driveshaft too unless the drivetrain is FF,
+MR or RR, and the intercooler only with a turbo. A missing part counts as the first
+stage. So a tuner car (Spoon, Mugen, Mines, Nismo R-tune...) is tuned as it comes.
+Settings and tires never count: a stock car with changed settings, or on sports or
+racing tires, is still a normal car (`gtmode_disc_normal_car_rule`; the tires checked
+for issue 620 in PCSX2 on the NTSC-U v1.10 disc and in that disc's code).
 
 `GtMode::can_enter` turns the result into one popup:
 
@@ -858,7 +889,7 @@ remembers the value it had then.
 | auto-level (computed gearboxes) | transmission +0x2A–0x2B | "Level n" |
 | gears 1–n | see below | three decimals |
 | downforce F / R | body +0x11–0x12 / +0x3A–0x3B | ×0.01 |
-| ASCC | 1 … stability control +0x11 | "Level n" |
+| ASCC | 1 … stability control +0x11 | "Level n − 1" (the lowest step is "Level 0") |
 | TCS | traction control +0x12 steps, reversed | "Level 0" = TCS off |
 | VCD | drivetrain +0x11–0x12 | "%" |
 
@@ -874,10 +905,21 @@ only move inside [lo_i, hi_i]:
 
   hi₁ = 9/8 · v₁,  lo_i = (2 v_i + v_{i+1}) / 3,  hi_{i+1} = (v_i + 2 v_{i+1}) / 3,  lo_n = 7/8 · v_n
 
-So each gear can never pass the gear next to it. The auto-level slider regenerates the
-ratios at the current final drive and clamps each into its range. Then the reference
-final drive becomes the current one, and the next ranges are built from it. Fitting a
+So each gear can never pass the gear next to it. The ranges are set when the page opens.
+The auto-level slider regenerates the ratios at the current final drive, rebuilds the
+ranges from the reference final drive as it is at that moment and clamps each ratio into
+its range. Then the reference final drive becomes the current one, so the next auto-level
+step (and the next time the page opens) builds the ranges from it. Fitting a
 transmission resets the reference to its stock final (§6.3).
+
+**Gear chart.** The transmission page's chart draws one straight line per forward
+gear: engine speed up, road speed to the right. 1st starts at 1000 rpm and every
+other gear at the rpm it lands on after the upshift into it; each line runs up to
+the upshift rpm, and the top gear's up to the rev limit. The road-speed scale is
+fixed at 0–350 km/h, so a taller or shorter gear or final drive moves the lines
+across the chart; the rpm scale runs up to the rev limit. Lines are light green, 4
+units wide and clipped to the chart; a gear whose ratio × final drive changed since
+the last frame is drawn dark orange for that frame.
 
 **Event guard.** When the menu is opened from a race's pre-race setup, a non-gear
 slider move that would make the car fail the event's entry rules (§8) is refused and
@@ -885,7 +927,10 @@ the old value is kept. A part change that would break them opens `not_to_change`
 tires cannot be changed for a dirt event (`dirt_tire_only`).
 
 **Part change pages.** The `chg/` pages list the parts the car owns. Choosing one fits
-it at once (§6.3) and saves. Items for goods the car does not own are disabled. The
+it at once (§6.3 steps 1–3), plays the `ok` sound and saves (the racing brake item plays
+none). Front and rear tires are separate pages: a front tire leaves the rear tires as
+they are, and the other way round.
+Items for goods the car does not own are disabled (the `disable` sound). The
 `attach_*` marks show what is fitted. A stage-0 item also counts as fitted when the
 car has its stock part. Port polish, engine balance, displacement and weight reduction
 have no page: they stay on the car once bought.
@@ -926,8 +971,10 @@ cameras follow. A demo that names its own car keeps it in slot 0 and draws only 
 race in which the computer drives every car, slot 0 included; it records nothing and any
 button ends it.
 
-Known difference: the followed car keeps its default paint, because the engine builds
-its look before the paint draw.
+Paint: the followed car takes its pool entry's color when the event gives one (the course
+and F1 demos with fixed liveries), and is otherwise painted by the race's paint draw along
+with the others, first in entry order (§20.4). The same holds for GT Mode's Preview, the
+same kind of race on the event the player picked.
 
 ## §16 Arcade progression
 
@@ -1135,7 +1182,7 @@ trial with no ranking yet shows its seeded records (§16).
 There are always three rows; a place with no entry shows no name, no time ("--'--.---" in
 the font's long dashes, presentation §D10) and a speed of " 0.0 km/h" (or " 0.0 mph"). A top speed is printed "%4.1f %s", rounded to tenths, in
 the race screens' unit (the game data's, mph on NTSC-U, km/h × 0.62139; the `[race]
-units` setting, Settings → Display → Speed units, overrides it): 200 km/h reads
+units` setting, Settings → General → Speed units, overrides it): 200 km/h reads
 "124.3 mph". The free time trial's list shows each entry's car name in its car column,
 "---" for an entry without a car. The
 quick menu's Records item opens the run's ranking on the records page (a free run: its
@@ -1247,6 +1294,8 @@ prize-model flag (§3.2).
 - every candidate of the set stands on a slowly turning carousel, each turning on its own spot
   and shown as a black silhouette. A light on the floor marks the car the roulette is on: it
   comes on at once and fades out over 20 frames when the roulette moves on;
+- each car's floor shadow (the showrooms', see [menus.md](menus.md) §9.5) is drawn twice
+  under it, the second copy 2 cm above the first, so it is darker than in the showrooms;
 - the roulette rests on the first candidate for 120 frames, then moves from car to car at 0.1
   car a frame for 60 frames, then slows down (never below one car every 60 frames). It travels
   whole turns of the carousel (12 cars' worth for 2, 3 or 4 candidates) plus the way to the car
@@ -1414,6 +1463,15 @@ Who draws:
 - **Arcade Single Race** draws the same way (`screen_race_launch.cpp`).
 - **The attract demo** draws every slot (§15).
 
+**Paint.** Each drawn car takes its pool entry's color id (event +0x110 + 4 × entry; it
+goes with the entry, not the grid slot). Right after the draw, every car still without
+one gets a paint from the same state, in entry order with the player first (the attract
+demo's followed car too, when its entry gives none), each pick
+steering away from colors close to the others' (docs/dev/RACE.md "Paint colours"). No
+GT-mode or arcade event on the US, PAL or Japanese disc gives an entry a color; the
+licence tests and some attract demos do. The cars keep their paints for the whole race:
+the pre-race screen, free practice, retries and replays.
+
 ## §21 Licenses
 
 There are six licenses, each with 8 tests: B, A, IB, IA, S and R (rally; menu id `d`).
@@ -1528,7 +1586,10 @@ A championship series has a `set_race_code_champ` item named after its own code
 
 1. **Start.** Choosing the championship starts round 1, the item's code + 1. It costs
    one day (§2). The field, cars − 1 opponents, is drawn once from round 1's pool, and
-   every entrant's points start at 0 (`start_championship`). Every round starts on the
+   every entrant's points start at 0 (`start_championship`). Round 1 draws their paints
+   (§20.4), and every later round keeps them: each opponent races the whole championship
+   in the same color, also after the game is saved and loaded between rounds (an older
+   save keeps the paints its next round draws). Every round starts on the
    grid of §22.1, so with the same cars the grid is the same each round.
 2. **Each round** pays its own place prize, sets cup bits and keeps best places like a
    single race, but gives no prize car (`record_round`). Points of 10, 6, 4, 3, 2 and 1

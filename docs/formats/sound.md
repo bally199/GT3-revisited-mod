@@ -195,12 +195,12 @@ disc's CORE.GT3 (bytes `B[i]`, read once at race start):
   factor `0.3 + 3.2 * |shaft| / 1047.2` with `shaft` the driven axle's
   angular speed (rear, front or the 4WD mix by drive layout).
 - **Turbo spool** (se.inf `turbine`, channel "turbo", only heard in the
-  in-car view of your own car): turbo cars only. Each physics step, while
+  car-mounted views of the camera's target: your cockpit, a replay's car mounts): turbo cars only. Each physics step, while
   the previous boost load is above 0.75 the raw level is
   `clamp(int(128 * v^2), 1, 127)` with `v = (load - 0.75) * min(T/588, 1)`
-  (T = engine torque, N m; level 1 if T <= 0); otherwise the level keeps its
-  value. Once per frame the level is scaled by 0.2 in place (so it decays
-  geometrically when not refreshed). Gain level/128, pitch factor
+  (T = engine torque, N m; level 1 if T <= 0); otherwise level 1. Right
+  after each step (once per 60 Hz frame, before the sounds read it) the
+  level is scaled by 0.2 in place. Gain level/128, pitch factor
   `max(stage-0 lag, stage-1 lag) / 6144` (the turbo lag states).
 - **Blow-off** (se.inf `b_off` one-shot, channel "blow-off", in-car own
   view only): armed while the throttle is above 90 %; when the throttle
@@ -313,6 +313,11 @@ value = bank << 24 | first_region << 12 | last_region
 Banks: 0 `sound/gt3sys.ins` (buy, cancel, cursor, ok, ...), 1
 `sound/gt3se01.ins` (clash1-5, on/off_skill, on/off_bound, rumble, turbine,
 rain_noiz, ...), 2 `sound/gt3se02.ins` (air, city, crowds, sea, tunnel).
+Gran Turismo Concept's index has 53 effects: GT3's 42 and eleven `pod_*` in bank 3,
+`sound/gt3pod.ins` (an `INST` bank of 11 regions, one per effect; the program lists the four
+bank files in this order; the race loads it with the others and a pod's new mood plays one of them: specs/concept.md
+§9.2). `se_bank_path(3)` names it, so `gt3tool se` and `se-wav` resolve
+them, and `sound-survey` lists any effect whose bank or region is missing.
 How the game plays an effect (the generic sound effect, used by every menu
 with volume 1.0 and pan 0x40): if first == last the region is keyed twice,
 at pan 0 and pan 0x7F (hard left and hard right: centred at the region's

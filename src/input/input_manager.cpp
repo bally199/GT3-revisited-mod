@@ -1,8 +1,10 @@
 #include "input/input_manager.h"
+#include "input/extra_controls.h"
 
 #include "base/config.h"
 #include "base/log.h"
 #include "platform/device_tilt.h"
+#include "platform/render_scale.h"
 
 #include <SDL3/SDL_hints.h>
 #include <SDL3/SDL_init.h>
@@ -10,6 +12,8 @@
 #include <SDL3/SDL_keyboard.h>
 #include <SDL3/SDL_mouse.h>
 #include <SDL3/SDL_sensor.h>
+#include <SDL3/SDL_timer.h>
+#include <SDL3/SDL_video.h>
 
 #include <algorithm>
 #include <cmath>
@@ -70,9 +74,11 @@ std::string initial_race_layout(const IniDocument& cfg, const std::string& sec, 
 }
 
 // The pad's layout, keyboard included: any_device_pad() reads every controller and the keyboard with it.
-const Profile& pad_layout() {
-    static const Profile prof = make_preset(pad_preset());
-    return prof;
+const Profile& pad_layout(bool vr_pad = false) {
+    static Profile prof, vr;
+    static std::optional<unsigned> made; // (the extra controls' defaults they hold: extra_controls_generation)
+    if (made != extra_controls_generation()) made = extra_controls_generation(), prof = make_preset(pad_preset()), vr = make_preset("quest");
+    return vr_pad ? vr : prof;
 }
 
 } // namespace
@@ -142,6 +148,15 @@ void InputManager::load(const IniDocument& cfg) {
         p.wheel_steering_curve = parse_curve(cfg.get(sec, "wheel_steering_curve"));
         p.steering_deadzone = parse_deadzone(cfg.get(sec, "steering_deadzone"), kStickDeadzone);
         p.wheel_steering_deadzone = parse_deadzone(cfg.get(sec, "wheel_steering_deadzone"), 0.0f);
+        const std::string mouse = to_lower(cfg.get(sec, "mouse_steering").value_or("off"));
+        p.mouse_steering = mouse == "pedals" ? MouseSteering::Pedals
+                           : mouse == "steer" || mouse == "on" ? MouseSteering::Steer
+                                                               : MouseSteering::Off;
+        p.mouse_width = 0.5f;
+        if (auto w = cfg.get(sec, "mouse_steering_width")) {
+            const float v = std::strtof(w->c_str(), nullptr);
+            if (v > 0.0f) p.mouse_width = std::clamp(v, kMouseWidthMin, kMouseWidthMax);
+        }
     }
     set_background(to_lower(cfg.get("input", "background").value_or("off")) == "on");
     xbox_rawinput_ = xbox_rawinput(cfg);
@@ -167,6 +182,10 @@ void InputManager::save(IniDocument& cfg) const {
         cfg.set(sec, "wheel_steering_curve", format_hundredths(p.wheel_steering_curve));
         cfg.set(sec, "steering_deadzone", format_hundredths(p.steering_deadzone));
         cfg.set(sec, "wheel_steering_deadzone", format_hundredths(p.wheel_steering_deadzone));
+        cfg.set(sec, "mouse_steering", p.mouse_steering == MouseSteering::Pedals  ? "pedals"
+                                       : p.mouse_steering == MouseSteering::Steer ? "steer"
+                                                                                   : "off");
+        cfg.set(sec, "mouse_steering_width", format_hundredths(p.mouse_width));
         cfg.set(sec, "race", p.bindings.race_layout);
         p.bindings.save(cfg, sec);
         p.actions.save(cfg, sec);
@@ -197,6 +216,54 @@ void InputManager::refresh(Player& p) {
     p.race = p.race_reads_menu ? Profile{} : p.bindings.combined(p.kind, true);
     p.ramp_values.clear(); // other bindings: their ramps start at rest
     p.race_ramps.clear();
+    // Mouse steering: its own small race set, merged into the race pad (evaluate). The width is
+    // the saturation: the cursor that far from the middle (of half the window) is full lock.
+    p.mouse = Profile{"mouse", {}};
+    p.mouse_ramps.clear();
+    if (p.mouse_steering != MouseSteering::Off) {
+        char width[16];
+        std::snprintf(width, sizeof(width), "%.2f", double(p.mouse_width));
+        p.mouse.add("LX", std::string("mouse.x saturation=") + width);
+        if (p.mouse_steering == MouseSteering::Pedals) {
+            p.mouse.add("Cross", "mouse.left ramp=0.12");
+            p.mouse.add("Square", "mouse.right ramp=0.08");
+        }
+    }
+}
+
+void InputManager::set_mouse_steering(int player, MouseSteering m) {
+    players_[player].mouse_steering = m;
+    refresh(players_[player]);
+}
+
+void InputManager::set_mouse_steering_width(int player, float width) {
+    players_[player].mouse_width = std::clamp(std::round(width * 100.0f) / 100.0f, kMouseWidthMin, kMouseWidthMax);
+    refresh(players_[player]);
+}
+
+bool InputManager::any_mouse_steering() const {
+    return std::any_of(players_.begin(), players_.end(),
+                       [](const Player& p) { return p.mouse_steering != MouseSteering::Off; });
+}
+
+void InputManager::update_mouse() {
+    mouse_axis_[0] = mouse_axis_[1] = std::nullopt;
+    if (platform::is_mobile()) return; // a finger's SDL mouse is not a mouse
+    SDL_Window* w = SDL_GetKeyboardFocus();
+    if (!w) return; // another app in front: the mouse is the other app's
+    int ww = 0, wh = 0;
+    if (!SDL_GetWindowSize(w, &ww, &wh) || ww <= 0 || wh <= 0) return;
+    float x = 0, y = 0;
+    if (SDL_GetMouseFocus() == w) {
+        SDL_GetMouseState(&x, &y);
+    } else { // a window, and the cursor outside it: where it is from the window's corner
+        int wx = 0, wy = 0;
+        SDL_GetWindowPosition(w, &wx, &wy);
+        SDL_GetGlobalMouseState(&x, &y);
+        x -= float(wx), y -= float(wy);
+    }
+    mouse_axis_[0] = std::clamp((x - ww * 0.5f) / (ww * 0.5f), -1.0f, 1.0f);
+    mouse_axis_[1] = std::clamp((y - wh * 0.5f) / (wh * 0.5f), -1.0f, 1.0f);
 }
 
 bool InputManager::has_custom(int player, bool race) const {
@@ -290,7 +357,12 @@ void InputManager::add_device(SDL_JoystickID id) {
     d.name = name ? name : "Unknown device";
     const SDL_JoystickType type = SDL_GetJoystickTypeForID(id);
     d.listed_wheel = type == SDL_JOYSTICK_TYPE_WHEEL;
+    d.logitech_pedals = !d.gamepad && logitech_driver_pedals(SDL_GetJoystickVendorForID(id), SDL_GetJoystickProductForID(id),
+                                                             SDL_GetJoystickGUIDForID(id).data[14]);
     d.wheel = is_wheel(type, type == SDL_JOYSTICK_TYPE_UNKNOWN && ForceFeedback::has_wheel_forces(d.joystick));
+#if GT3R_XR
+    d.vr_pad = SDL_IsJoystickVirtual(id); // (the game makes no other)
+#endif
     d.dualsense = d.gamepad && SDL_GetGamepadType(d.gamepad) == SDL_GAMEPAD_TYPE_PS5;
     if (const char* serial = SDL_GetJoystickSerial(d.joystick)) d.serial = serial;
     if (const char* path = SDL_GetJoystickPath(d.joystick)) d.path = path;
@@ -339,6 +411,7 @@ void InputManager::assign_devices() {
                     if (is_taken(d.id) || reserved[k]) continue;
                     ids.push_back(d.id);
                     ranks.push_back(d.listed_wheel ? AutoRank::Wheel : d.wheel ? AutoRank::LikelyWheel
+                                    : d.vr_pad     ? AutoRank::VrControllers
                                     : d.gamepad    ? AutoRank::Gamepad : AutoRank::Other);
                 }
                 if (int at = pick_auto_device(ranks); at >= 0) p.device = ids[size_t(at)];
@@ -367,6 +440,7 @@ void InputManager::assign_devices() {
             const Device* d = find_device(p.device);
             p.kind = device_kind(d != nullptr, d && d->gamepad, d && d->wheel,
                                  !is_auto && !p.wheel_device.empty() && p.device_filter == p.wheel_device);
+            p.bindings.vr_pad = d && d->vr_pad;
             if (p.kind == DeviceKind::Wheel && d && d->wheel && !d->listed_wheel) p.bindings.adopt_joystick_sets();
             refresh(p);
             if (p.device) taken.push_back(p.device);
@@ -490,6 +564,7 @@ std::string InputManager::describe(int player, const InputSource& src) const {
         break;
     }
     case InputSource::Kind::JoyAxis: return prefix + "Axis " + std::to_string(own.code) + half;
+    case InputSource::Kind::MouseAxis: return std::string(own.code == 1 ? "Mouse Y" : "Mouse X") + half;
     case InputSource::Kind::JoyButton: return prefix + "Button " + std::to_string(own.code);
     case InputSource::Kind::PadButton:
         if (!d || !d->gamepad) break;
@@ -510,7 +585,26 @@ std::string InputManager::describe(int player, const InputSource& src) const {
     return prefix + own.to_string();
 }
 
+SDL_Gamepad* InputManager::gamepad(int player) const {
+    const Device* d = find_device(players_[player].device);
+    return d ? d->gamepad : nullptr;
+}
+
 void InputManager::handle_event(const SDL_Event& e) {
+    switch (e.type) { // last_input_was_key
+    case SDL_EVENT_KEY_DOWN: // not a phone's or remote's system keys (Back, volume, media)
+        if (!e.key.repeat && (e.key.scancode < SDL_SCANCODE_MUTE ||
+                              (e.key.scancode > SDL_SCANCODE_VOLUMEDOWN && e.key.scancode < SDL_SCANCODE_MODE)))
+            last_input_key_ = true;
+        break;
+    case SDL_EVENT_GAMEPAD_BUTTON_DOWN:
+    case SDL_EVENT_JOYSTICK_BUTTON_DOWN:
+    case SDL_EVENT_JOYSTICK_HAT_MOTION: last_input_key_ = false; break;
+    case SDL_EVENT_GAMEPAD_AXIS_MOTION:
+        if (std::abs(int(e.gaxis.value)) > 16000) last_input_key_ = false;
+        break;
+    default: break;
+    }
     switch (e.type) {
     case SDL_EVENT_JOYSTICK_ADDED:
 #if GT3R_UWP || GT3R_SWITCH
@@ -612,7 +706,7 @@ void InputManager::update_chord_capture() {
         if (!d) continue;
         for (size_t a = 0; a < base.size(); ++a) {
             const float v = d->gamepad ? normalize_axis(SDL_GetGamepadAxis(d->gamepad, SDL_GamepadAxis(a)))
-                                       : normalize_axis(SDL_GetJoystickAxis(d->joystick, int(a)));
+                                       : normalize_axis(SDL_GetJoystickAxis(d->joystick, sdl_axis(*d, int(a))));
             const float delta = v - base[a];
             if (std::fabs(delta) < 0.5f) continue;
             InputSource s;
@@ -638,6 +732,11 @@ void InputManager::update_chord_capture() {
 void InputManager::evaluate_actions(Player& p, bool keyboard) {
     const Device* dev = find_device(p.device);
     p.actions_held = p.actions_pressed = 0;
+    // A taken input comes back once let go (or gone: its device, or the keyboard, switched off).
+    std::erase_if(p.chord_taken, [&](const InputSource& s) {
+        std::optional<float> v = read_source(p, dev, keyboard, s);
+        return !v || chord_input_released(s, *v);
+    });
     for (size_t a = 0; a < kPadActionCount; ++a) {
         const std::vector<Chord>& chords = p.actions.chords[a];
         std::vector<bool>& was = p.chord_down[a];
@@ -651,8 +750,18 @@ void InputManager::evaluate_actions(Player& p, bool keyboard) {
             if (down) p.actions_held = u8(p.actions_held | (1u << a));
             if (down && !was[c]) p.actions_pressed = u8(p.actions_pressed | (1u << a));
             was[c] = down;
+            if (down)
+                for (const InputSource& s : chords[c].inputs)
+                    if (std::find(p.chord_taken.begin(), p.chord_taken.end(), s) == p.chord_taken.end())
+                        p.chord_taken.push_back(s);
         }
     }
+}
+
+bool InputManager::chord_takes(const Player& p, const InputSource& source) const {
+    for (const InputSource& s : p.chord_taken)
+        if (same_physical_input(source, s)) return true;
+    return false;
 }
 
 std::string InputManager::describe(int player, const Chord& c) const {
@@ -679,7 +788,7 @@ void InputManager::begin_capture(int player) {
                 axes.push_back(normalize_axis(SDL_GetGamepadAxis(d.gamepad, SDL_GamepadAxis(a))));
         else
             for (int a = 0; a < SDL_GetNumJoystickAxes(d.joystick); ++a)
-                axes.push_back(normalize_axis(SDL_GetJoystickAxis(d.joystick, a)));
+                axes.push_back(normalize_axis(SDL_GetJoystickAxis(d.joystick, sdl_axis(d, a))));
         capture_baseline_.emplace_back(d.id, std::move(axes));
     }
 }
@@ -691,7 +800,7 @@ std::optional<InputManager::CapturedInput> InputManager::poll_capture() {
     return out;
 }
 
-void InputManager::update_tilt(Player& p, const Device* dev) {
+void InputManager::update_tilt(Player& p, const Device* dev, double dt) {
     float accel[3] = {0, 0, 0};
     bool ok = false;
     if (dev && dev->has_accel) {
@@ -703,15 +812,17 @@ void InputManager::update_tilt(Player& p, const Device* dev) {
         ok = true;
     }
     if (!ok) return;
-    // Roll around the axis pointing at the player (clockwise = right).
-    float roll = platform::steering_roll(accel);
+    // Roll around the axis pointing at the player (clockwise = right), smoothed:
+    // unfiltered accelerometer jitter trembles the steering and the meter.
+    float roll = p.tilt_filter.filter(platform::steering_roll(accel), dt);
+    p.tilt_roll = roll;
     p.tilt = std::clamp(roll / kTiltRange, -1.0f, 1.0f);
 }
 
 std::optional<float> InputManager::read_source(const Player& p, const Device* dev, bool keyboard,
                                                const InputSource& src) const {
     if (!src.device.empty() && src.kind != InputSource::Kind::Key && src.kind != InputSource::Kind::Mouse &&
-        src.kind != InputSource::Kind::Tilt) {
+        src.kind != InputSource::Kind::Tilt && src.kind != InputSource::Kind::MouseAxis) {
         dev = find_tagged(src.device, p.device); // another device than the Controller; not connected: nothing
         if (!dev) return std::nullopt;
     }
@@ -738,11 +849,12 @@ std::optional<float> InputManager::read_source(const Player& p, const Device* de
         return SDL_GetJoystickButton(dev->joystick, src.code) ? 1.0f : 0.0f;
     case InputSource::Kind::JoyAxis:
         if (!dev || src.code >= SDL_GetNumJoystickAxes(dev->joystick)) return std::nullopt;
-        return normalize_axis(SDL_GetJoystickAxis(dev->joystick, src.code));
+        return normalize_axis(SDL_GetJoystickAxis(dev->joystick, sdl_axis(*dev, src.code)));
     case InputSource::Kind::JoyHat:
         if (!dev || src.code >= SDL_GetNumJoystickHats(dev->joystick)) return std::nullopt;
         return (SDL_GetJoystickHat(dev->joystick, src.code) & src.hat_dir) ? 1.0f : 0.0f;
     case InputSource::Kind::Tilt: return p.tilt;
+    case InputSource::Kind::MouseAxis: return mouse_axis_[src.code == 1 ? 1 : 0];
     }
     return std::nullopt;
 }
@@ -753,8 +865,8 @@ void InputManager::note_moved_axes() {
         const int n = std::min(SDL_GetNumJoystickAxes(d.joystick), 32);
         for (int a = 0; a < n; ++a) {
             Sint16 rest = 0; // stays 0 until the axis first reports
-            SDL_GetJoystickAxisInitialState(d.joystick, a, &rest);
-            if (std::abs(int(SDL_GetJoystickAxis(d.joystick, a)) - rest) > kMoved) d.moved_axes |= 1u << a;
+            SDL_GetJoystickAxisInitialState(d.joystick, sdl_axis(d, a), &rest);
+            if (std::abs(int(SDL_GetJoystickAxis(d.joystick, sdl_axis(d, a))) - rest) > kMoved) d.moved_axes |= 1u << a;
         }
     }
 }
@@ -768,16 +880,23 @@ bool InputManager::idle_centred(const Player& p, const Device* dev, const InputS
     if (!source.device.empty()) dev = find_tagged(source.device, p.device);
     if (!dev || (dev->moved_axes >> source.code & 1)) return false;
     Sint16 rest = 0; // stays 0 until the axis first reports
-    SDL_GetJoystickAxisInitialState(dev->joystick, source.code, &rest);
+    SDL_GetJoystickAxisInitialState(dev->joystick, sdl_axis(*dev, source.code), &rest);
     return std::fabs(normalize_axis(rest)) < 0.5f;
 }
 
 void InputManager::evaluate(Player& p, double dt) {
     const Device* dev = find_device(p.device);
     const bool keyboard = keyboard_active(int(&p - players_.data()));
-    update_tilt(p, dev);
+    update_tilt(p, dev, dt);
     evaluate_profile(p, dev, keyboard, p.menu, p.ramp_values, p.state, dt);
     evaluate_profile(p, dev, keyboard, p.race_reads_menu ? p.menu : p.race, p.race_ramps, p.race_state, dt, true);
+    if (!p.mouse.bindings.empty()) { // mouse steering: the stronger steer, gas and brake win
+        static const Player none{}; // (its mouse only: no overlay)
+        PadState mouse;
+        evaluate_profile(none, nullptr, true, p.mouse, p.mouse_ramps, mouse, dt, true);
+        mouse.connected = false;
+        p.race_state = merge_pads({p.race_state, mouse});
+    }
     // The steering curve: the race's steering only (the menus read the stick as it is).
     if (p.steering_curve != 1.0f || p.wheel_steering_curve != 1.0f)
         if (const float c = steering_curve(p); c != 1.0f)
@@ -793,7 +912,7 @@ void InputManager::evaluate_any_device(double dt) {
     std::vector<float> ramps; // the controller bindings have none
     for (const Device& d : devices_) {
         if (!d.gamepad) continue;
-        evaluate_profile(none, &d, false, pad_layout(), ramps, s, dt);
+        evaluate_profile(none, &d, false, pad_layout(d.vr_pad), ramps, s, dt);
         pads.push_back(s);
     }
     any_pad_ = merge_pads(pads);
@@ -804,6 +923,7 @@ void InputManager::evaluate_profile(const Player& p, const Device* dev, bool key
     float button_val[kPadButtonCount] = {};
     bool button_digital[kPadButtonCount] = {};
     float axis_val[kPadAxisCount] = {};
+    u8 extra = 0; // the app's own controls (input/extra_controls.h)
     if (ramps.size() != prof.bindings.size()) ramps.assign(prof.bindings.size(), 0.0f);
     const float steer_deadzone = race ? steering_deadzone(p) : 0.0f;
 
@@ -813,7 +933,7 @@ void InputManager::evaluate_profile(const Player& p, const Device* dev, bool key
         // A source that isn't there is left out, not read as 0: `pedal` and `invert` would
         // turn that 0 into a press (the wheel preset with no wheel held Cross and Square).
         std::optional<float> read = read_source(p, dev, keyboard, b.source);
-        if (!read || (o.pedal && idle_centred(p, dev, b.source))) {
+        if (!read || (o.pedal && idle_centred(p, dev, b.source)) || chord_takes(p, b.source)) {
             ramps[bi] = 0.0f;
             continue;
         }
@@ -826,7 +946,8 @@ void InputManager::evaluate_profile(const Player& p, const Device* dev, bool key
             else if (b.source.half == InputSource::Half::Negative) v = std::max(-v, 0.0f);
             // Radial shaping on magnitude, sign preserved.
             const bool steer = race && b.target.kind == PadTarget::Kind::Axis && b.target.axis == PadAxis::LX &&
-                               b.source.kind != InputSource::Kind::Tilt && !o.pedal;
+                               b.source.kind != InputSource::Kind::Tilt &&
+                               b.source.kind != InputSource::Kind::MouseAxis && !o.pedal;
             const float deadzone = steer ? steer_deadzone : o.deadzone;
             float m = std::fabs(v);
             float range = std::max(o.saturation - deadzone, 1e-4f);
@@ -840,12 +961,15 @@ void InputManager::evaluate_profile(const Player& p, const Device* dev, bool key
 
         if (o.ramp > 0.0f) {
             float& cur = ramps[bi];
-            float rate = static_cast<float>(dt) / o.ramp;
+            float rate = static_cast<float>(std::max(dt, 0.0)) / o.ramp; // (a step back would press a released key)
             cur = v > cur ? std::min(v, cur + rate) : std::max(v, cur - rate * 2.0f); // release faster
             v = cur;
         }
 
-        if (b.target.kind == PadTarget::Kind::Button) {
+        if (b.target.kind == PadTarget::Kind::Extra) {
+            const float thr = o.threshold > 0.0f ? o.threshold : !b.source.is_analog() ? 0.0f : race && o.pedal ? kRacePedalPress : kPressThreshold;
+            if (std::clamp(v, 0.0f, 1.0f) > thr && b.target.extra < 8) extra = u8(extra | (1u << b.target.extra));
+        } else if (b.target.kind == PadTarget::Kind::Button) {
             size_t i = static_cast<size_t>(b.target.button);
             float bv = std::clamp(v, 0.0f, 1.0f);
             button_val[i] = std::max(button_val[i], bv);
@@ -872,6 +996,7 @@ void InputManager::evaluate_profile(const Player& p, const Device* dev, bool key
     }
 
     s.connected = dev != nullptr || p.keyboard || p.overlay.connected;
+    s.extra = u8(extra | (p.overlay.connected ? p.overlay.extra : 0)); // (the on-screen controls' extra button)
     s.buttons = 0;
     for (size_t i = 0; i < kPadButtonCount; ++i) {
         bool pressed = button_digital[i];
@@ -895,7 +1020,7 @@ void InputManager::update(double dt) {
             if (!d) continue;
             for (size_t a = 0; a < base.size(); ++a) {
                 float v = d->gamepad ? normalize_axis(SDL_GetGamepadAxis(d->gamepad, SDL_GamepadAxis(a)))
-                                     : normalize_axis(SDL_GetJoystickAxis(d->joystick, int(a)));
+                                     : normalize_axis(SDL_GetJoystickAxis(d->joystick, sdl_axis(*d, int(a))));
                 float delta = v - base[a];
                 if (std::fabs(delta) <= best) continue;
                 best = std::fabs(delta);
@@ -913,10 +1038,15 @@ void InputManager::update(double dt) {
         if (captured_) capturing_ = false;
     }
     note_moved_axes();
+    update_mouse();
     for (Player& p : players_) {
+        if (capturing_) { // the capture takes every input
+            p.actions_held = p.actions_pressed = 0;
+            p.chord_taken.clear();
+        } else {
+            evaluate_actions(p, keyboard_active(int(&p - players_.data()))); // first: the inputs it takes
+        }
         evaluate(p, dt);
-        if (capturing_) p.actions_held = p.actions_pressed = 0; // the capture takes every input
-        else evaluate_actions(p, keyboard_active(int(&p - players_.data())));
     }
     evaluate_any_device(dt);
     {
@@ -927,6 +1057,10 @@ void InputManager::update(double dt) {
     std::fill(key_latch_.begin(), key_latch_.end(), false);
 
     time_ += dt;
+    if (rumble_resend_at_ && SDL_GetTicks() >= rumble_resend_at_) {
+        rumble_resend_at_ = 0;
+        resend_rumble(); // window_focus_gained's second round
+    }
     for (Player& p : players_) {
         // The Controller, and a wheel Steer is bound to on another device (its forces).
         const Device* steer = tagged_steering(p);
@@ -991,6 +1125,20 @@ bool is_wheel(SDL_JoystickType type, bool wheel_forces) {
     return type == SDL_JOYSTICK_TYPE_WHEEL || (type == SDL_JOYSTICK_TYPE_UNKNOWN && wheel_forces);
 }
 
+bool logitech_driver_pedals(u16 vendor, u16 product, u8 driver) {
+    // G29 (native mode, which the driver switches it to), G27, G25: SDL_hidapi_lg4ff.c's axes.
+    return vendor == 0x046d && (product == 0xc24f || product == 0xc29b || product == 0xc299) && driver == 'h';
+}
+
+int logitech_driver_axis(int axis) {
+    switch (axis) {
+    case 1: return 2; // gas
+    case 2: return 3; // brake
+    case 3: return 1; // clutch
+    default: return axis;
+    }
+}
+
 DeviceKind device_kind(bool connected, bool gamepad, bool wheel, bool named_wheel) {
     if (!connected) return DeviceKind::Keyboard;
     if (gamepad) return DeviceKind::Pad;
@@ -1024,7 +1172,7 @@ bool menus_drivable(const Profile& menu, bool pad, bool joystick, bool keys) {
 }
 
 int pick_auto_device(const std::vector<AutoRank>& devices) {
-    for (AutoRank rank : {AutoRank::Wheel, AutoRank::LikelyWheel, AutoRank::Gamepad, AutoRank::Other})
+    for (AutoRank rank : {AutoRank::Wheel, AutoRank::LikelyWheel, AutoRank::Gamepad, AutoRank::VrControllers, AutoRank::Other})
         if (auto it = std::find(devices.begin(), devices.end(), rank); it != devices.end())
             return int(it - devices.begin());
     return -1;
@@ -1035,6 +1183,7 @@ PadState merge_pads(const std::vector<PadState>& pads) {
     for (const PadState& p : pads) {
         out.connected |= p.connected;
         out.buttons |= p.buttons;
+        out.extra |= p.extra;
         for (size_t i = 0; i < kPadButtonCount; ++i) out.pressure[i] = std::max(out.pressure[i], p.pressure[i]);
         for (size_t i = 0; i < kPadAxisCount; ++i) {
             const PadAxis a = static_cast<PadAxis>(i);
@@ -1099,6 +1248,43 @@ void InputManager::apply_background() const {
     if (background_ || background_held_) SDL_SetHint(SDL_HINT_JOYSTICK_ALLOW_BACKGROUND_EVENTS, "1");
     else SDL_ResetHint(SDL_HINT_JOYSTICK_ALLOW_BACKGROUND_EVENTS);
 #endif
+}
+
+bool InputManager::reads_background() const {
+#if GT3R_XR
+    return true;
+#else
+    return background_ || background_held_;
+#endif
+}
+
+void InputManager::window_focus_gained() {
+    resend_rumble();
+    // Windows may hand the pads' output back to the game a moment after the focus.
+    rumble_resend_at_ = SDL_GetTicks() + 100;
+    if (rumble_resend_at_ == 0) rumble_resend_at_ = 1;
+}
+
+void InputManager::resend_rumble() {
+    for (const Device& d : devices_) {
+        if (d.wheel || d.vr_pad || ffb_.drives_wheel(d.id)) continue;
+        const SDL_PropertiesID props = SDL_GetJoystickProperties(d.joystick);
+        // SDL skips a level the device already has (by its own record): a level one step up first, which
+        // set_rumble never sends (its levels are whole multiples of 257), so the real one is written.
+        if (SDL_GetBooleanProperty(props, SDL_PROP_JOYSTICK_CAP_RUMBLE_BOOLEAN, false)) {
+            SDL_RumbleJoystick(d.joystick, 1, 0, 100);
+            int player = -1;
+            for (size_t i = 0; i < players_.size() && player < 0; ++i)
+                if (players_[i].device == d.id) player = int(i);
+            if (player >= 0) set_rumble(player, players_[size_t(player)].rumble);
+            else SDL_RumbleJoystick(d.joystick, 0, 0, 0);
+        }
+        // The impulse triggers the same way, stopped: a race playing them sends its level on the next frame.
+        if (SDL_GetBooleanProperty(props, SDL_PROP_JOYSTICK_CAP_TRIGGER_RUMBLE_BOOLEAN, false)) {
+            SDL_RumbleJoystickTriggers(d.joystick, 1, 0, 100);
+            SDL_RumbleJoystickTriggers(d.joystick, 0, 0, 0);
+        }
+    }
 }
 
 void InputManager::vibrate_phone(float strength) {

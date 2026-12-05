@@ -21,6 +21,8 @@ struct ZipItem {
     u16 method = 8;    // 0 stored, 8 Deflate (others are written stored, as a label only)
     bool symlink = false;
     bool bad_crc = false;
+    u16 flags = 0;     // general purpose bits (bit 11: the name is UTF-8)
+    std::string unicode_path = {}; // an Info-ZIP Unicode Path field with this UTF-8 name, when not empty
 };
 
 void put16(Bytes& b, u32 v) { b.push_back(u8(v)), b.push_back(u8(v >> 8)); }
@@ -49,7 +51,7 @@ Bytes make_zip(const std::vector<ZipItem>& items, bool zip64 = false) {
         u32 crc = u32(crc32(0, reinterpret_cast<const Bytef*>(it.data.data()), uInt(it.data.size())));
         if (it.bad_crc) crc ^= 1;
         const u64 offset = out.size();
-        put32(out, 0x04034b50), put16(out, 20), put16(out, 0), put16(out, it.method), put32(out, 0);
+        put32(out, 0x04034b50), put16(out, 20), put16(out, it.flags), put16(out, it.method), put32(out, 0);
         put32(out, crc), put32(out, u32(body.size())), put32(out, u32(it.data.size()));
         put16(out, u16(it.name.size())), put16(out, 0);
         out.insert(out.end(), it.name.begin(), it.name.end());
@@ -57,7 +59,12 @@ Bytes make_zip(const std::vector<ZipItem>& items, bool zip64 = false) {
 
         Bytes extra;
         if (zip64) put16(extra, 1), put16(extra, 24), put64(extra, it.data.size()), put64(extra, body.size()), put64(extra, offset);
-        put32(cd, 0x02014b50), put16(cd, 3 << 8 | 20), put16(cd, 20), put16(cd, 0), put16(cd, it.method), put32(cd, 0);
+        if (!it.unicode_path.empty()) {
+            put16(extra, 0x7075), put16(extra, u32(5 + it.unicode_path.size())), extra.push_back(1);
+            put32(extra, u32(crc32(0, reinterpret_cast<const Bytef*>(it.name.data()), uInt(it.name.size()))));
+            extra.insert(extra.end(), it.unicode_path.begin(), it.unicode_path.end());
+        }
+        put32(cd, 0x02014b50), put16(cd, 3 << 8 | 20), put16(cd, 20), put16(cd, it.flags), put16(cd, it.method), put32(cd, 0);
         put32(cd, crc);
         put32(cd, zip64 ? 0xFFFFFFFF : u32(body.size())), put32(cd, zip64 ? 0xFFFFFFFF : u32(it.data.size()));
         put16(cd, u16(it.name.size())), put16(cd, u16(extra.size())), put16(cd, 0), put16(cd, 0), put16(cd, 0);
@@ -85,6 +92,8 @@ std::string str(const fs::path& p) {
     const std::u8string s = p.u8string();
     return std::string(s.begin(), s.end());
 }
+// A UTF-8 path (a plain std::string is read in the system's code page on Windows).
+fs::path u8path(const std::string& s) { return fs::path(std::u8string(s.begin(), s.end())); }
 
 // A fresh folder for one test: <test temp root>/mod-archive-<n>/ with mods/ and the archive.
 struct Scratch {
@@ -106,10 +115,10 @@ struct Scratch {
         return ZipArchive::open(path);
     }
     std::string read(const std::string& rel) const {
-        auto b = read_host_file(str(root / "mods" / rel));
+        auto b = read_host_file(str(root / "mods" / u8path(rel)));
         return b ? std::string(b->begin(), b->end()) : std::string("<missing>");
     }
-    bool exists(const std::string& rel) const { return fs::exists(root / "mods" / rel); }
+    bool exists(const std::string& rel) const { return fs::exists(root / "mods" / u8path(rel)); }
 };
 
 // Plans and installs `zip` into s.mods(); the plan, or nullopt with *error.
@@ -189,6 +198,11 @@ TEST(mod_archive_top_level_mod_ids) {
     auto loose = s.zip(make_zip({{"Readme.md", "hi"}, {"pack/files/a.bin", "a"}}), "loose.zip");
     auto plan3 = plan_mod_install(*loose, "loose.zip", s.mods());
     CHECK(plan3 && plan3->mods.size() == 1 && plan3->mods[0].id == "pack" && plan3->mods[0].files.size() == 1);
+    // Paint colours alone (liveries/*.ini, race/custom_paints.h): a mod too.
+    auto paints = s.zip(make_zip({{"liveries/orange.ini", "[livery]\nmodel = ni0137\ncolor = #FF7A00\n"}}), "orange.zip");
+    auto plan4 = install(s, *paints, "R34 orange.zip");
+    CHECK(plan4 && plan4->mods.size() == 1 && plan4->mods[0].id == "R34_orange");
+    CHECK(s.read("R34_orange/liveries/orange.ini").rfind("[livery]", 0) == 0);
 }
 
 TEST(mod_archive_several_mods) {
@@ -270,6 +284,35 @@ TEST(mod_archive_zip64_and_symlinks) {
     CHECK(!s.exists("m/files/link"));
 }
 
+TEST(mod_archive_names_not_in_utf8) {
+    Scratch s;
+    // Unmarked names are code page 437 (0x82 is e-acute, 0xE1 sharp s); marked ones and Unicode Paths are UTF-8.
+    auto zip = s.zip(make_zip({{"m/mod.ini", "[mod]\n"},
+                               {"m/files/caf\x82.txt", "a"},
+                               {"m/files/stra\xE1" "e.txt", "b"},
+                               {"m/files/r\xC3\xA9sum\xC3\xA9.txt", "c", 8, false, false, 1u << 11},
+                               {"m/files/n\x82.txt", "d", 8, false, false, 0, "m/files/\xE6\x97\xA5.txt"},
+                               {"m/files/plain.txt", "e"}}));
+    CHECK(zip != nullptr);
+    if (!zip) return;
+    std::string err;
+    CHECK(install(s, *zip, "test.zip", &err));
+    CHECK(err.empty());
+    CHECK(s.read("m/files/caf\xC3\xA9.txt") == "a");
+    CHECK(s.read("m/files/stra\xC3\x9F" "e.txt") == "b");
+    CHECK(s.read("m/files/r\xC3\xA9sum\xC3\xA9.txt") == "c");
+    CHECK(s.read("m/files/\xE6\x97\xA5.txt") == "d");
+    CHECK(s.read("m/files/plain.txt") == "e");
+    // Marked UTF-8 but not: refused before anything is written.
+    auto bad = s.zip(make_zip({{"b/mod.ini", "[mod]\n"}, {"b/files/caf\x82.txt", "x", 8, false, false, 1u << 11}}), "bad.zip");
+    CHECK(bad && !plan_mod_install(*bad, "bad.zip", s.mods(), &err));
+    CHECK(err.find("unsafe") != std::string::npos);
+    CHECK(!s.exists("b"));
+    CHECK(!safe_archive_path("a/\xC0\xAF"));      // an overlong '/'
+    CHECK(!safe_archive_path("a/\xED\xA0\x80")); // a surrogate
+    CHECK(safe_archive_path("a/\xF0\x9F\x8F\x8E.png"));
+}
+
 TEST(mod_archive_remove) {
     Scratch s;
     fs::create_directories(s.root / "mods" / "gone" / "files");
@@ -279,4 +322,63 @@ TEST(mod_archive_remove) {
     CHECK(!remove_mod_folder(s.mods(), ".."));
     CHECK(!remove_mod_folder(s.mods(), "a/b"));
     CHECK(fs::exists(s.root / "mods"));
+}
+
+TEST(mod_archive_pcsx2_replacements_without_manifest) {
+    Scratch s;
+    auto loose = s.zip(make_zip({{"replacements/track/1234-00000000.png", "texture"}}), "loose-textures.zip");
+    auto wrapped = s.zip(make_zip({{"Pack/Readme.txt", "read me"},
+                                   {"Pack/replacements/HUD/5678-00000000.png", "hud"}}), "wrapped-textures.zip");
+    CHECK(loose && wrapped);
+    if (!loose || !wrapped) return;
+    const auto loose_plan = install(s, *loose, "Loose Textures.zip");
+    const auto wrapped_plan = install(s, *wrapped, "Wrapped Textures.zip");
+    CHECK(loose_plan && wrapped_plan);
+    CHECK(s.read("Loose_Textures/replacements/track/1234-00000000.png") == "texture");
+    CHECK(s.read("Pack/replacements/HUD/5678-00000000.png") == "hud");
+    CHECK(!s.exists("Pack/mod.ini"));
+}
+
+TEST(mod_archive_pcsx2_textures_folder) {
+    Scratch s;
+    // PCSX2's textures folder: each serial folder with replacements/ is a mod named after the serial.
+    auto top = s.zip(make_zip({{"README.txt", "read me"},
+                               {"textures/SCUS-97328/replacements/hud/1234-00000000.png", "us"},
+                               {"textures/SCPS-17001/replacements/5678-00000000.png", "jp"}}),
+                     "packs.zip");
+    CHECK(top != nullptr);
+    if (!top) return;
+    auto plan = install(s, *top, "packs.zip");
+    CHECK(plan && plan->mods.size() == 2);
+    CHECK(s.read("SCUS-97328/replacements/hud/1234-00000000.png") == "us");
+    CHECK(s.read("SCPS-17001/replacements/5678-00000000.png") == "jp");
+    CHECK(!s.exists("packs"));
+
+    // The same inside the only top folder.
+    auto wrapped = s.zip(make_zip({{"PCSX2/textures/SCES-50294/replacements/9abc-00000000.png", "eu"}}), "wrapped.zip");
+    CHECK(wrapped && install(s, *wrapped, "wrapped.zip"));
+    CHECK(s.read("SCES-50294/replacements/9abc-00000000.png") == "eu");
+
+    // A texture pack of the game's own pictures stays one mod.
+    auto native = s.zip(make_zip({{"textures/cars/body-0123456789abcdef.png", "own"}}), "own.zip");
+    CHECK(native && install(s, *native, "own.zip"));
+    CHECK(s.read("own/textures/cars/body-0123456789abcdef.png") == "own");
+}
+
+TEST(mod_archive_pcsx2_serial_folders) {
+    Scratch s;
+    // A serial folder in the only top folder is a pack too, and PCSX2's dumps/ is left out.
+    auto nested = s.zip(make_zip({{"Pack/Readme.txt", "read me"},
+                                  {"Pack/SCPS-17001/replacements/b.png", "b"},
+                                  {"Pack/SCPS-17001/dumps/b.png", "dump"}}), "Nested.zip");
+    auto own = s.zip(make_zip({{"textures/SCUS-97328/replacements/a.png", "a"},
+                               {"textures/SCUS-97328/dumps/a.png", "dump"}}), "PCSX2 Textures.zip");
+    CHECK(nested && own);
+    if (!nested || !own) return;
+    CHECK(install(s, *nested, "Nested.zip").has_value());
+    CHECK(install(s, *own, "PCSX2 Textures.zip").has_value());
+    CHECK(s.read("SCPS-17001/replacements/b.png") == "b");
+    CHECK(!s.exists("SCPS-17001/dumps"));
+    CHECK(s.read("SCUS-97328/replacements/a.png") == "a");
+    CHECK(!s.exists("SCUS-97328/dumps"));
 }

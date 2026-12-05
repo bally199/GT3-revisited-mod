@@ -2,7 +2,7 @@
 // upshift), the looping effect voice and its priority, every wheel's tyre loops and
 // their placement, the music / effects trim, the rn_01.es wind unit, CRSS course ambience
 // (with GT3R_DISC: every course's CRSS section), the race music cues and request
-// levels, and the race playlist.
+// levels, the race playlist, and the music read again from another disc.
 
 #include "test_framework.h"
 #include "exact_drive.h"
@@ -14,6 +14,7 @@
 #include "audio/engine_sound.h"
 #include "audio/loop_effect.h"
 #include "audio/surround_cue.h"
+#include "base/file.h"
 #include "base/game_random.h"
 #include "base/ps2_float.h"
 #include "formats/course/course_file.h"
@@ -35,6 +36,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <filesystem>
 #include <optional>
 #include <string>
 
@@ -56,24 +58,26 @@ TEST(sound_car_models) {
     CHECK(whine(false, 1, 400, 3, 3, 500).gain == 0 && whine(true, 0, 400, 3, 3, 500).gain == 0);
     Loop wh = whine(true, 1, 490, 3, 3, 1047.1976f);
     CHECK(std::abs(wh.gain - 1.0f) < 1e-5f && std::abs(wh.pitch - 3.5f) < 1e-4f);
-    // Turbo: level from the load above 0.75, scaled 0.2 per frame; blow-off
+    // Turbo: level from the load above 0.75, scaled 0.2 per step; blow-off
     // once when the throttle drops under 75 %, re-armed above 90 %.
     Turbo t;
     t.step(true, 1.0f, 1.75f, 1.75f, 600, 3000, 0);
-    t.frame();
-    CHECK(t.level() == 25 && std::abs(t.spool().pitch - 3000 / 6144.0f) < 1e-5f && t.blow_off() == 0);
+    t.tick();
+    CHECK(t.level() == 25 && std::abs(t.spool().pitch - 3000 / 6144.0f) < 1e-5f && t.take_blow_off() == 0);
+    CHECK(t.level() == 25); // read again (a frame without a step, above 60 Hz): not scaled again
     t.step(true, 0.2f, 1.6f, 0.5f, 100, 2000, 0);
-    t.frame();
-    CHECK(std::abs(t.blow_off() - (1.6f - 0.8f) / 256 * 2.5f) < 1e-6f);
+    t.tick();
     t.step(true, 0.2f, 0.5f, 0.5f, 100, 1000, 0);
-    t.frame();
-    CHECK(t.blow_off() == 0); // not again until re-armed
+    t.tick(); // two steps before the next frame (below 60 Hz): the firing waits for it
+    CHECK(std::abs(t.take_blow_off() - (1.6f - 0.8f) / 256 * 2.5f) < 1e-6f);
+    CHECK(t.take_blow_off() == 0); // played once, not again until re-armed
     t.step(true, 0.95f, 0.5f, 0.6f, 100, 1000, 0);
+    t.tick();
     t.step(true, 0.5f, 1.2f, 0.6f, 100, 1000, 0);
-    t.frame();
-    CHECK(t.blow_off() > 0);
+    t.tick();
+    CHECK(t.take_blow_off() > 0);
     t.step(false, 1, 2, 2, 600, 0, 0);
-    t.frame();
+    t.tick();
     CHECK(t.level() == 0);
 }
 
@@ -244,6 +248,43 @@ TEST(sound_tyre_voice_placement) {
     // Within 25 cm the source is first moved back along z by 0.25 - d (here: behind, centred).
     Placement near_ = place_voice(0, 0.1f, 1);
     CHECK(close(near_.z_over_d, -1) && close(near_.left, near_.right));
+}
+
+// The extra loops (issue 222) are the car's first effect slots, placed like its tyre loops: no
+// floor under a faint spool in the cockpit, every car (the followed one too) faded by 32/d from the
+// camera, the whine's pitch moved by the Doppler factor, the spool's not.
+TEST(sound_car_extra_loops) {
+    using namespace race;
+    std::vector<sound::SoundEffect> index;
+    for (const char* n : {car_sound::kWhine, car_sound::kTurboSpool, car_sound::kInCar}) index.push_back({n, 0, 0, 0});
+    VoiceMixer m;
+    RaceSfx sfx; // (no one-shots)
+    CarExtraSounds car;
+    CHECK(car.bind({loop_bank(12900)}, index));
+    for (int i = 0; i < 2; ++i) car.step({true, 1.0f, 1.0f, 600, 3000, 0}); // load 1.0 at 600 N m: raw 8, 1 after the scale
+    CHECK(car.turbo().level() == 1);
+    CarExtraSounds::Frame f;
+    f.view = SoundView::InCarTarget; // the target in the cockpit: at the camera
+    f.u = 30, f.whine = true, f.torque = 300, f.ratio = 2, f.first_ratio = 3, f.shaft = 300;
+    f.doppler = 1.1f;
+    car.update(sfx, m, f);
+    const CarSfx::Voice& spool = car.voice(CarExtraSounds::kSpool);
+    CHECK(close(std::hypot(spool.left, spool.right), 0.5f / 128.0f) && close(spool.pitch, 3000 / 6144.0f)); // (0.004)
+    CHECK(car.voice(CarExtraSounds::kInCar).left > 0 && m.active_voices() == 3);
+    // On a trackside camera 64 m away: the TV gains (no spool, no in-car loop) at half volume.
+    f.view = SoundView::Other;
+    f.x = 0, f.z = 64;
+    car.update(sfx, m, f);
+    const car_sound::Loop wh = car_sound::whine(true, 1, 300, 2, 3, 300);
+    const CarSfx::Voice& whine = car.voice(CarExtraSounds::kWhine);
+    CHECK(close(std::hypot(whine.left, whine.right), 0.2f * wh.gain * 0.5f) && close(whine.pitch, 1.1f * wh.pitch));
+    CHECK(car.voice(CarExtraSounds::kSpool).left == 0 && car.voice(CarExtraSounds::kInCar).left == 0);
+    std::vector<s16> out(2 * 4800);
+    m.mix(out.data(), 4800); // (keyed-off voices finish their release)
+    CHECK(m.active_voices() == 1);
+    car.stop(m);
+    m.mix(out.data(), 4800);
+    CHECK(m.active_voices() == 0);
 }
 
 TEST(sound_car_sfx_per_wheel_voices) {
@@ -426,6 +467,43 @@ TEST(sound_bgm_ids) {
             ++seen[size_t(track)];
         }
     CHECK(std::all_of(seen.begin(), seen.end(), [](int v) { return v == 1; }));
+}
+
+// A stream index (bgm/ads.inf) whose group 0x12 (the long start jingle) holds `file` alone.
+static Bytes one_jingle_index(const char* file) {
+    Bytes d(0x240, 0);
+    auto w32 = [&d](size_t o, u32 v) { std::memcpy(&d[o], &v, 4); };
+    std::memcpy(d.data(), "MADS", 4);
+    w32(0x10, 0x100);
+    w32(0x14, 1);
+    const char* names[4] = {"str01", file, "jg11", "artist"};
+    for (size_t k = 0; k < 4; ++k) {
+        w32(0x100 + 4 * k, u32(0x180 + 0x20 * k));
+        std::memcpy(&d[0x180 + 0x20 * k], names[k], std::strlen(names[k]));
+    }
+    return d;
+}
+
+// Another disc, or a mod change (App::close_disc, App::rescan_mods): each release names its
+// streams its own way (US str10a.ads, PAL str10e.ads), so the index is read again. The first
+// disc's index used to stay, and the next disc's jingles and quick-menu music were silent
+// (public issue 260).
+TEST(sound_bgm_index_after_disc_change) {
+    Vfs us(nullptr), eu(nullptr);
+    for (auto [vfs, file] : {std::pair{&us, "str01a.ads"}, std::pair{&eu, "str01e.ads"}}) {
+        const std::filesystem::path mods = test::temp_dir(std::string("bgm-index-") + file);
+        const std::filesystem::path inf = mods / "index" / "files" / "bgm" / "ads.inf";
+        std::filesystem::create_directories(inf.parent_path());
+        CHECK(write_host_file(inf.string(), one_jingle_index(file)));
+        vfs->scan_mods(mods.string(), nullptr);
+    }
+    bgm::Player player;
+    CHECK((player.files(us, bgm::kStartLong) == std::vector<std::string>{"str01a.ads"}));
+    player.forget();
+    CHECK((player.files(eu, bgm::kStartLong) == std::vector<std::string>{"str01e.ads"}));
+    eu.set_mod_enabled("index", false); // the mod with the index goes: no streams
+    player.forget();
+    CHECK(player.files(eu, bgm::kStartLong).empty());
 }
 
 // A licence run's end, as GT3 plays it (music §3.1): its judging posts the failed event for a course-out and for a time
@@ -976,6 +1054,35 @@ TEST(sound_race_playlist_from_another_disc) {
     SDL_QuitSubSystem(SDL_INIT_AUDIO);
 }
 
+// The same through the audio engine with the disc's music (any region; App::close_disc): the
+// next disc's stream index and sequenced music are read, and a sequence that plays on keeps its
+// banks until the next one starts.
+TEST(sound_disc_music_after_disc_change) {
+    Disc* disc = test::any_region_disc();
+    if (!disc) SKIP("needs GT3R_DISC");
+    SDL_SetHint(SDL_HINT_AUDIO_DRIVER, "dummy");
+    if (!SDL_InitSubSystem(SDL_INIT_AUDIO)) SKIP("no audio");
+    {
+        AudioEngine audio;
+        if (!audio.ok()) SKIP("no audio device");
+        Vfs vfs(&disc->volume());
+        Vfs none(nullptr); // a disc with no music
+        CHECK(audio.bgm().play(audio, vfs, bgm::kQuickMenu, -1, true, bgm::kMenuVolume));
+        CHECK(!audio.music_index(vfs).empty());
+        audio.stop_music();
+        audio.forget_disc_music();
+        CHECK(audio.bgm().files(none, bgm::kQuickMenu).empty() && audio.music_index(none).empty());
+        audio.forget_disc_music(); // back to the disc
+        CHECK(audio.bgm().play(audio, vfs, bgm::kQuickMenu, -1, true, bgm::kMenuVolume));
+        CHECK(audio.play_sequence(vfs, "gtmenu01", bgm::kMenuVolume));
+        audio.forget_disc_music();
+        CHECK(!audio.music_index(none).empty() && audio.sequence_playing());
+        CHECK(!audio.play_sequence(none, "gtmenu01") && !audio.sequence_playing());
+        CHECK(audio.music_index(none).empty());
+    }
+    SDL_QuitSubSystem(SDL_INIT_AUDIO);
+}
+
 // The Replay Theater page plays stream 0x1A ("Are You Gonna Go My Way", looping) at the
 // menu level (music §4.1); the title page is silent.
 TEST(sound_replay_theater_music) {
@@ -983,6 +1090,17 @@ TEST(sound_replay_theater_music) {
     CHECK(bgm::kReplayTheater == 0x1A && bgm::is_stream(bgm::kReplayTheater));
     CHECK(menu::flow::page_music("gt_mode", "root").empty());
     CHECK(menu::flow::page_music("gt_mode", "lc/lc_b") == "license01");
+}
+
+// A GT-mode page that matches none of the page tests stops the BGM: the dealer's "purchased"
+// page silences the dealer music; "Get in now?" and the dealer pages ask for it again. Other
+// sets keep the current music on such a page.
+TEST(sound_purchase_page_music) {
+    CHECK(menu::flow::page_music("gt_mode", "00cmn/cd_bought").empty());
+    CHECK(menu::flow::page_music("gt_mode", "00cmn/cd_ride_sure") == "dealer01");
+    CHECK(menu::flow::page_music("gt_mode", "cd/cd") == "dealer01");
+    CHECK(menu::flow::page_music("gt_mode", "00cmn/ws_fit_sure") == "wash01");
+    CHECK(menu::flow::page_music("memorycard", "file_operation") == "\x01");
 }
 
 // Full throttle through the gears in a turbo car (the R34 on the machine tests' straight, the game's own physics): the
@@ -1012,19 +1130,19 @@ TEST(sound_turbo_blow_off_on_upshift) {
         processed.step(st.turbo, st.throttle, prev_load, st.load, st.torque, st.lag0, st.lag1);
         pad.step(st.turbo, in.throttle, prev_load, st.load, st.torque, st.lag0, st.lag1);
         prev_load = st.load;
-        processed.frame();
-        pad.frame();
+        processed.tick();
+        pad.tick();
         if (car.state().gear > gear && gear >= 1) ++upshifts, last_shift = i;
         gear = car.state().gear;
-        if (processed.blow_off() > 0) {
+        if (const float b = processed.take_blow_off(); b > 0) {
             ++fired;
             late += i - last_shift > 2; // fires on the shift itself
-            loudest = std::max(loudest, processed.blow_off());
+            loudest = std::max(loudest, b);
         }
-        fired_pad += pad.blow_off() > 0;
+        fired_pad += pad.take_blow_off() > 0;
     }
-    // In the cockpit (channel gain 0.2, 32 / d with d = 1 m) the one-shot plays above the
-    // effects' 0.01 floor.
+    // In the cockpit (channel gain 0.2, 32 / d with the car about 1 m from the eye) the one-shot
+    // plays above the effects' 0.01 floor.
     const float cockpit = race::sfx_gain(race::SoundView::InCarTarget, race::kChBlowOff) * loudest * 32.0f;
     std::printf("  turbo: %d upshifts, %d blow-offs (pad throttle: %d), cockpit volume up to %.3f\n", upshifts,
                 fired, fired_pad, cockpit);

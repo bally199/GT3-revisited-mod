@@ -6,9 +6,11 @@
 // Keep it plain data so tools (OBJ/glTF export) and tests can use it too.
 
 #include "base/bytes.h"
+#include "scene/texels.h"
 
 #include <array>
 #include <string>
+#include <memory>
 #include <vector>
 
 namespace gt3r::scene {
@@ -58,6 +60,20 @@ enum PrimitiveFlags : u32 {
     // is below 0x80. Every reflection pass leaves 0x80 where it draws, so these skip what an
     // earlier one covered and the texels at full reflectivity (texel x vertex alpha = 0x80).
     kDestAlphaTest = 1u << 15,
+    // A car's windows: the glass and the reflection and depth passes drawn over it
+    // (mark_car_glass, glTF "glass" materials). Left out where DrawItem::hide_glass asks.
+    kGlass = 1u << 16,
+    // Lies on the surface of an earlier primitive of its mesh, built from other vertices (a
+    // window frame on its glass): drawn with a small depth bias towards the eye. GT3's 24-bit Z
+    // makes such faces equal and its GEQUAL test lets the later one win; a float depth buffer
+    // sees their sub-millimetre differences and the two fight (mark_coplanar_overlays).
+    kCoplanarOverlay = 1u << 17,
+    // Every UV of the primitive lies inside the texture on that axis (mark_inside_uvs): sampled
+    // clamped there even when its texture repeats. Pictures packed side by side in one texture
+    // (Midfield's pines) start their UVs a texel or two inside the edge, so the GS never filters
+    // in the far side; our MSAA (shaded at pixel centres past the triangle) and mip levels would.
+    kClampU = 1u << 18,
+    kClampV = 1u << 19,
 };
 
 // Fixed-function lighting material of a lit primitive (GT3 cars: GTM1 material
@@ -84,6 +100,7 @@ struct Material {
     bool specular_local = false;
 };
 
+// (race_scene.cpp's same_drawing compares every field: a new one goes there too.)
 struct Primitive {
     u32 first_index = 0;
     u32 index_count = 0; // triangle list
@@ -105,11 +122,31 @@ struct Primitive {
     bool env_point = false;              // kind 3: an op 0x31 point was set before the draw
     float env_point_pos[3] = {0, 0, 0}; // that point (model space)
     float env_alpha[2] = {1, 0};         // the weight rows' alpha lanes (C0.w, C1.w), env_kind passes
+    // Car reflection passes textured with the pass under them (gtm1::Options::weighted_reflection):
+    // texels with alpha <= under_ref (0..1) failed that pass's GS alpha test and wrote nothing, so the
+    // reflection there is weighted by under_alpha (0..1, the frame alpha before that pass), not by
+    // the texel. under_ref < 0: every texel is the weight.
+    float under_ref = -1;
+    float under_alpha = 0;
+    // The part of its texture the primitive shows, where it stops inside the texture (its UVs'
+    // box: min u, min v, max u, max v; an axis with max <= min: none). Pictures packed side by
+    // side (Trial Mountain's GRAN TURISMO billboards: the left three quarters of a texture whose
+    // last quarter is another picture) sample only inside it: the renderer keeps the sample half
+    // a texel of the mip level in use inside, so filtering never takes in the neighbour, where the
+    // GS's bilinear filter shows it on a sub-pixel strip at its resolution (mark_inside_uvs).
+    float uv_region[4] = {0, 0, 0, 0};
+    // The fog colour its node program set for it (gtm1::Options::node_fog; 0..1): fogged to this
+    // instead of render::DrawOptions::fog_color.
+    bool fog_own = false;
+    float fog_rgb[3] = {0, 0, 0};
 };
 
 struct Mesh {
     std::string name;
     int lod = 0;  // 0 = highest detail
+    // The GTM1 node it draws (courses: the visibility lists pick nodes, render::DrawItem::nodes),
+    // -1 = none.
+    int node = -1;
     std::array<float, 16> transform{1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1}; // column-major
     std::vector<Vertex> vertices;
     std::vector<u32> indices;
@@ -119,9 +156,15 @@ struct Mesh {
 struct Texture {
     std::string name;
     u32 width = 0, height = 0;
-    std::vector<u32> rgba; // RGBA8 row-major
+    Texels rgba; // RGBA8 row-major (copies share the texels: scene/texels.h)
     bool clamp_u = false, clamp_v = false;
-    bool no_mips = false; // sampled from the full-size image only (GS MXL 0), e.g. the tyres
+    bool no_mips = false; // sampled from the full-size image only (GS MXL 0): tyres, car bodies
+    // The game samples it point-filtered (its Tex1 record's TEX1: MMAG NEAREST): no texel's colour
+    // spreads into its neighbours there (gtm1 cut-out copies rely on it). Texture pack pictures: false.
+    bool nearest = false;
+    // A livery's coverage of each texel (0..255; gtm1::overlay_livery), null when no livery covers it: the
+    // lower-detail models take a livery from the textures that have one (formats/model/livery_transfer.h).
+    std::shared_ptr<const std::vector<u8>> livery_cover;
 };
 
 struct Model {
@@ -143,6 +186,30 @@ inline void Model::compute_bounds() {
                 if (first || v.pos[i] > bounds_max[i]) bounds_max[i] = v.pos[i];
                 if (i == 2) first = false;
             }
+}
+
+// Copies the meshes accepted by `keep` (and only the textures they use) into a new model.
+template <class Pred>
+Model extract(const Model& src, Pred keep) {
+    Model out;
+    out.name = src.name;
+    std::vector<int> remap(src.textures.size(), -1);
+    for (const Mesh& m : src.meshes) {
+        if (!keep(m)) continue;
+        Mesh copy = m;
+        for (Primitive& p : copy.primitives) {
+            if (p.texture < 0 || size_t(p.texture) >= src.textures.size()) continue;
+            int& r = remap[size_t(p.texture)];
+            if (r < 0) {
+                r = int(out.textures.size());
+                out.textures.push_back(src.textures[size_t(p.texture)]);
+            }
+            p.texture = r;
+        }
+        out.meshes.push_back(std::move(copy));
+    }
+    out.compute_bounds();
+    return out;
 }
 
 } // namespace gt3r::scene

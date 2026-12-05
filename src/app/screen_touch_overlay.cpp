@@ -105,11 +105,13 @@ void body(Ui& ui, const Widget& w, float a, float radius) {
 void draw_controls(Ui& ui, const TouchControls& controls, float ox, float oy) {
     SDL_Renderer* r = ui.renderer();
     const TouchConfig& cfg = controls.config();
-    const float a = cfg.opacity, ink = std::min(1.0f, a * 1.7f);
+    const float fade = controls.alpha(); // (fading out while a replay plays)
 
     for (Widget w : controls.widgets()) {
         if (w.hidden) continue;
-        w.x += ox, w.y += oy, w.origin_x += ox, w.origin_y += oy, w.knob_x += ox;
+        const float f = w.keep_shown ? 1.0f : fade; // (photo mode's SAVE never fades)
+        const float a = cfg.opacity * f, ink = std::min(1.0f, cfg.opacity * 1.7f) * f;
+        w.x += ox, w.y += oy, w.origin_x += ox, w.origin_y += oy, w.knob_x += ox, w.knob_y += oy;
         const Color fg = with_alpha(w.active ? kHot : Color{240, 242, 246}, ink);
         switch (w.kind) {
         case Widget::Kind::Button: {
@@ -137,6 +139,15 @@ void draw_controls(Ui& ui, const TouchControls& controls, float ox, float oy) {
             break;
         }
         case Widget::Kind::Action: {
+            if (w.action != TouchAction::PreviousSong && w.action != TouchAction::NextSong) {
+                // Photo mode's: the roll, MENU and the camera menu's rows labelled; the crosshair's
+                // focus button is the screen's own drawing.
+                if (w.label.empty()) break;
+                body(ui, w, a, w.shape == Widget::Shape::Rect ? std::min(6.0f, w.h / 2) : std::min(w.w, w.h) / 2);
+                if (w.shape == Widget::Shape::Rect) label(ui, w.x + w.w / 2, w.y + w.h / 2, w.label, fg);
+                else label(ui, w.x, w.y, w.label, fg);
+                break;
+            }
             // Ours: the song buttons, |<< and >>|.
             body(ui, w, a, std::min(w.w, w.h) / 2);
             const bool next = w.action == TouchAction::NextSong;
@@ -204,6 +215,15 @@ void draw_controls(Ui& ui, const TouchControls& controls, float ox, float oy) {
                 triangle(r, tx, ty, bx + ar.dy * s, by - ar.dx * s, bx - ar.dy * s, by + ar.dx * s,
                          with_alpha(on ? kHot : kRim, on ? ink : a * 1.1f));
             }
+            break;
+        }
+        case Widget::Kind::Stick: { // (photo mode) the base, a ring round its reach and the knob
+            ui.fill_circle(w.x, w.y, w.w, with_alpha(kBody, a * 0.45f));
+            ui.frame_round(w.x - w.w, w.y - w.h, 2 * w.w, 2 * w.h, w.w, 1.2f, with_alpha(w.active ? kHot : kRim, a * 0.7f));
+            const float kr = w.w * 0.42f;
+            ui.fill_circle(w.knob_x, w.knob_y, kr, with_alpha(w.active ? Color{110, 86, 20} : kBody, a * 0.85f));
+            ui.frame_round(w.knob_x - kr, w.knob_y - kr, 2 * kr, 2 * kr, kr, 1.6f, with_alpha(w.active ? kHot : kRim, ink));
+            if (!w.active) label(ui, w.x, w.y + w.w + 8, "MOVE", with_alpha(kRim, ink));
             break;
         }
         case Widget::Kind::Steering: {
@@ -308,7 +328,12 @@ template <class F> void with_whole_window(SDL_Renderer* r, const WindowSpace& w,
         SDL_SetRenderScale(r, w.k, w.k);
     }
     clip_to_whole_window(r);
+    // The controls are translucent: draw them blended whatever the screen under them left set.
+    SDL_BlendMode prev_blend = SDL_BLENDMODE_BLEND;
+    SDL_GetRenderDrawBlendMode(r, &prev_blend);
+    SDL_SetRenderDrawBlendMode(r, SDL_BLENDMODE_BLEND);
     draw(w.ox, w.oy);
+    SDL_SetRenderDrawBlendMode(r, prev_blend);
     SDL_SetRenderClipRect(r, nullptr);
     if (w.logical) {
         SDL_SetRenderScale(r, 1, 1);
@@ -331,10 +356,16 @@ void TouchOverlay::load(const IniDocument& config) {
     if (const char* v = SDL_getenv("GT3R_TOUCH_SHOW"); v && *v == '1') controls_.note_touch();
 }
 
-bool TouchOverlay::event(const SDL_Event& e) {
+bool TouchOverlay::event(const SDL_Event& e, const std::vector<UiRect>& screen_first) {
+    auto screens = [&](float x, float y) {
+        for (const UiRect& r : screen_first)
+            if (r.contains(x, y)) return true;
+        return false;
+    };
     switch (e.type) {
     case SDL_EVENT_FINGER_DOWN:
         if (e.tfinger.touchID == SDL_MOUSE_TOUCHID) return false; // synthesized from a mouse
+        if (screens(e.tfinger.x, e.tfinger.y)) return false;
         return controls_.finger_down(e.tfinger.fingerID, e.tfinger.x, e.tfinger.y, e.tfinger.pressure);
     case SDL_EVENT_FINGER_MOTION:
         if (e.tfinger.touchID != SDL_MOUSE_TOUCHID)
@@ -348,7 +379,7 @@ bool TouchOverlay::event(const SDL_Event& e) {
     // start on a control so the screen underneath doesn't see a click.
     case SDL_EVENT_MOUSE_BUTTON_DOWN:
         if (e.button.which != SDL_TOUCH_MOUSEID) return false;
-        swallow_mouse_ = controls_.hit(e.button.x, e.button.y);
+        swallow_mouse_ = !screens(e.button.x, e.button.y) && controls_.hit(e.button.x, e.button.y);
         return swallow_mouse_;
     case SDL_EVENT_MOUSE_MOTION: return e.motion.which == SDL_TOUCH_MOUSEID && swallow_mouse_;
     case SDL_EVENT_MOUSE_BUTTON_UP:
@@ -378,9 +409,10 @@ bool TouchOverlay::event(const SDL_Event& e) {
     }
 }
 
-void TouchOverlay::update(double dt, TouchLayout layout, InputManager& input) {
+void TouchOverlay::update(double dt, TouchLayout layout, bool fade, InputManager& input) {
     controls_.set_layout(layout);
-    controls_.update(dt, input.tilt(0));
+    controls_.set_fade(fade);
+    controls_.update(dt, input.tilt_roll(0));
     input.set_overlay(0, controls_.pad());
 }
 
@@ -392,7 +424,7 @@ void TouchOverlay::render(Ui& ui) {
     // presentation (which clips to the game area) switched off.
     const WindowSpace w = window_space(ui.renderer(), safe_window_);
     lay_out(controls_, w);
-    if (!controls_.visible()) return;
+    if (!controls_.visible() || controls_.alpha() <= 0.0f) return;
     with_whole_window(ui.renderer(), w, [&](float ox, float oy) { draw_controls(ui, controls_, ox, oy); });
 }
 

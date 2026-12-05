@@ -25,6 +25,8 @@
 // the wheel and drags move along the strip; the paint chips, the strip's arrows, the tabs
 // and the footer's actions are buttons; the right button goes back.
 
+#include "app/menu_widgets.h"
+#include "app/online_lobby.h"
 #include "app/ui.h"
 #include "base/bytes.h"
 
@@ -40,6 +42,7 @@
 namespace gt3r {
 
 class App;
+class Vfs;
 namespace data {
 class CarDatabase;
 }
@@ -65,6 +68,14 @@ struct PickerCar {
 // A car's id on a list, in config files and in a race request: an arcade car's label, else its car's.
 inline const std::string& car_key(const PickerCar& c) { return c.arcade.empty() ? c.label : c.arcade; }
 
+// How many cars a course's start grid holds (its road's grid slots, as the race reads them), 0 when it cannot be read.
+int course_grid_size(const Vfs& vfs, const std::string& course);
+// The most cars one of our own races (Quick race's custom race, mod events, online) holds on a course: kMaxFieldCars where
+// the course has a start grid and racing lines (the places past its grid are made along its main line,
+// race::FieldConfig::made_grid), else its grid's slots; 0 when it cannot be read.
+constexpr int kMaxFieldCars = 32;
+int course_field_size(const Vfs& vfs, const std::string& course);
+
 // The arcade's class lists added to `cars` (the car page's classes: the cars as the arcade races them), every car of them,
 // nothing locked. Labels this disc's region lacks cannot be built and are left out.
 void add_arcade_cars(App& app, const data::CarDatabase& db, const game::GtData& gd, std::vector<PickerCar>& cars);
@@ -73,9 +84,7 @@ void add_arcade_cars(App& app, const data::CarDatabase& db, const game::GtData& 
 // under its maker). `facts(i)`: car i's.
 void assign_car_classes(std::vector<PickerCar>& cars, bool dirt, const std::function<const game::CarFacts&(int)>& facts);
 
-struct PickerCourse {
-    std::string label, name;
-};
+using PickerCourse = LobbyCourse;
 
 struct PaintInfo {
     u32 rgb = 0; // bytes R, G, B
@@ -135,7 +144,8 @@ public:
     CarTurntable& operator=(const CarTurntable&) = delete;
     // Shows `car` (database label) with paint index `paint`; the model loads once the
     // choice has rested a few frames (as the original's showroom waits for its load).
-    void draw(App& app, const SDL_FRect& dst, const data::CarDatabase& db, const PickerCar& car, int paint,
+    // Returns false while the model is loading or when a 3D preview is unavailable.
+    bool draw(App& app, const SDL_FRect& dst, const data::CarDatabase& db, const PickerCar& car, int paint,
               PickerArt& art);
 
 private:
@@ -153,6 +163,8 @@ public:
     // car may be chosen; the pages then offer to list only those.
     void open(App& app, PickerArt& art, const data::CarDatabase& db, const std::vector<PickerCar>& cars, int selected,
               int paint, std::function<std::string(int, int)> note, std::function<bool(int)> allowed = {});
+    // The cars' database, for paints() before the picker is opened.
+    void set_database(const data::CarDatabase& db) { db_ = &db; }
     Result update(App& app);
     void render(App& app, Ui& ui);
     void event(const SDL_Event& e) { pointer_.event(e); }
@@ -238,7 +250,7 @@ private:
     void select(App& app, int to);
     const std::vector<PickerCourse>* courses_ = nullptr;
     std::function<u32(const std::string&)> length_m_;
-    std::string hint_ = "The host chooses the course", back_ = "Triangle: back to the lobby";
+    std::string hint_ = "The host chooses the course", back_ = "{Triangle}: back to the lobby";
     int sel_ = 0, prev_ = -1;
     float strip_x_ = 0;
     int pulse_ = 0, fade_ = 0; // frames since the last move
@@ -248,24 +260,6 @@ private:
     HitList hits_;
 };
 
-// A footer whose actions are buttons: `hint` (the movement keys) at the left, then each action
-// ("Cross: choose") as a button from the right edge, highlighted under the pointer. Their
-// rectangles go to `hits` as `id` with the action's `arg`.
-struct FooterAction {
-    std::string label;
-    int arg = 0;
-};
-void footer_actions(Ui& ui, std::string_view hint, const std::vector<FooterAction>& actions, HitList& hits, int id,
-                    const PointerInput& pointer);
-
-// A row's value in `r`, between "<" and ">" buttons that keep their place as the value changes; they go to `hits` as `left`
-// and `right` with `arg`. `indent`: room before the value for what the caller draws there (an icon, a paint chip).
-void value_arrows(Ui& ui, const UiRect& r, std::string_view value, Color c, HitList& hits, int left, int right, int arg,
-                  const PointerInput& pointer, float indent = 0);
-
-// The pointer's last position is over `r` (a mouse / VR pointer; hover highlights).
-bool hovering(const PointerInput& pointer, const UiRect& r);
-
 // The name of a car's strip icon ("<name>_mini" on ar/select_car): an arcade car's picture
 // (GtData::ArcadeCar::image), else its label.
 std::string car_icon_name(const PickerCar& c);
@@ -274,7 +268,5 @@ std::string car_icon_name(const PickerCar& c);
 // when the menu SE option is on.
 void picker_sound(App& app, const char* name);
 
-// A paint chip: the colour filled, outlined.
-void draw_paint_chip(Ui& ui, float x, float y, float w, float h, u32 rgb, bool focused);
 
 } // namespace gt3r

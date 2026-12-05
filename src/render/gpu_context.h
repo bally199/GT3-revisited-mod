@@ -19,6 +19,8 @@
 #include "render/gpu_gles.h" // the OpenGL ES fallback (GT3R_GLES): routes the SDL_GPU calls
 #include "xr/xr_session.h"   // VR builds (GT3R_XR)
 
+#include <algorithm>
+#include <array>
 #include <SDL3/SDL.h>
 
 #include <atomic>
@@ -63,9 +65,12 @@ struct PipelineKey {
     // Write the alpha channel as coverage (pictures composited over the 2D frame with a
     // transparent clear); otherwise alpha is never written.
     bool coverage = false;
+    // With coverage: the alpha channel is what the pixel lets through of the page instead, each
+    // blend multiplying it by its own destination factor (DrawOptions::transmission).
+    bool transmission = false;
     AlphaWrite alpha = AlphaWrite::Keep;
     // One sample and no depth target, whatever the MSAA level: View3D's small single-sample
-    // passes (the depth of field's downsampled pictures).
+    // passes (the depth of field's downsampled pictures, the post passes' quads when MSAA has no vignette).
     bool single = false;
     // The corners of triangles GT3 clips at the guard band (render/guard_band.h): View3D's
     // ClipVertex layout and model.vert built with CLIPPED.
@@ -73,6 +78,9 @@ struct PipelineKey {
     // A modelled rim's turned copies (DrawItem::spin_turn): model.vert's and model.frag's
     // SPIN_COPIES variants.
     bool spin_copy = false;
+    // With spin_copy: the copies' mask instead of their colour (View3D::spin_resolve): each covered
+    // sample of a target cleared to white is written black, nothing else (no depth writes).
+    bool spin_mask = false;
     // A draw that samples its texture in one of the rare ways (DrawItem::wheel_blur, gs_bilinear;
     // the heat haze): model.frag's FX variant. The other draws do without that code, which slows
     // every fragment on phone GPUs even where it does not run.
@@ -91,6 +99,13 @@ struct PipelineKey {
     // Writes the depth whatever is there and no colour: View3D's depth reset after an item
     // (DrawItem::depth_reset).
     bool depth_reset = false;
+    // A small depth bias towards the eye (scene::kCoplanarOverlay): wins over the earlier face it
+    // lies on, as GT3's Z buffer lets it.
+    bool depth_bias = false;
+    // The colour target is GpuContext::accum_format() (View3D's accumulation pass).
+    bool accum = false;
+    // Half of each pixel's samples (DrawItem::half_samples): model.frag's HALF_SAMPLES variant.
+    bool half_samples = false;
     auto operator<=>(const PipelineKey&) const = default;
 };
 
@@ -115,6 +130,10 @@ struct GpuOptions {
     // VR builds (GT3R_XR): create the device through the headset's OpenXR runtime when there is
     // one; the 2D renderer then draws offscreen (canvases of xr::Session) instead of the window.
     bool xr = false;
+    std::string xr_runtime = "auto"; // [vr] runtime (xr::Session::DeviceRequest::runtime)
+    // A file the Vulkan device keeps the pipelines it built in, for the next start (the Android
+    // build's SDL: android/sdl-pipeline-cache.patch; other builds' SDL ignores it). Empty: none.
+    std::string pipeline_cache;
 };
 
 class Uploader;
@@ -155,9 +174,15 @@ public:
     // Offscreen 3D formats.
     static constexpr SDL_GPUTextureFormat kColorFormat = SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM;
     SDL_GPUTextureFormat depth_format() const { return depth_format_; }
+    // Photo mode's running mean of pictures (View3D, DrawOptions::accumulate): half floats where
+    // the device renders to and blends them, else the colour format (the mean then rounds to 8
+    // bits at every picture).
+    SDL_GPUTextureFormat accum_format() const { return accum_format_; }
     SDL_GPUSampleCount sample_count() const { return samples_; }
     // The SPIN_COPIES shader variants were created (PipelineKey::spin_copy).
     bool spin_copies() const { return vs_copy_ && fs_copy_; }
+    // The HALF_SAMPLES variant was created and the 3D pass has samples to halve (not OpenGL ES 3.0: no sample masks).
+    bool half_samples() const { return fs_half_ && !gles_ && msaa() > 1; }
     int msaa() const { return 1 << int(samples_); }
     // The MSAA levels the GPU draws the 3D pass with (1 = off), lowest first.
     std::vector<int> msaa_levels() const;
@@ -169,6 +194,9 @@ public:
     bool anisotropy_supported() const { return anisotropy_; }
     int anisotropy() const { return anisotropy_ ? aniso_level_ : 1; }
     void set_anisotropy(int level);
+    // The anisotropy the mipmapped samplers filter with: anisotropy() within the device's limit
+    // (OpenGL ES: GL_MAX_TEXTURE_MAX_ANISOTROPY_EXT). model.frag's region_uv reads it.
+    int sampler_anisotropy() const { return std::min(anisotropy(), aniso_max_); }
     // 3D views render at this fraction of their on-screen pixel size and are upscaled when
     // composited (cheaper on high-resolution phones/tablets); above 1 (supersampling) they
     // render larger and are scaled down (View3D::draw).
@@ -206,7 +234,9 @@ public:
     // counted per holder (GpuModel). GT3 repeats most textures across LOD sets and models (a
     // race: 3,674 uploads, 839 distinct), and the Galaxy A15's Mali driver spends ~185 KB of
     // memory on every texture object besides its texels. New ones upload with `up`.
-    SDL_GPUTexture* acquire_texture(Uploader& up, u32 width, u32 height, const u32* rgba);
+    // `hash` (when known): texel_hash of the width x height texels.
+    SDL_GPUTexture* acquire_texture(Uploader& up, u32 width, u32 height, const u32* rgba,
+                                    const std::array<u64, 2>* hash = nullptr);
     // Drops a hold from acquire_texture; other textures are released outright.
     void release_texture(SDL_GPUTexture* texture);
     // HD texture packs (docs/MODDING.md "Texture packs"): the textures acquire_texture makes,
@@ -254,7 +284,8 @@ private:
         FxFragment,
         CopyVertex,
         CopyFragment,
-        NoColorFragment
+        NoColorFragment,
+        HalfFragment
     };
     SDL_GPUShader* make_shader(Stage stage);
     bool create_samplers();
@@ -271,6 +302,7 @@ private:
     bool gles_ = false;
     bool anisotropy_ = true; // the device was created with anisotropic filtering
     int aniso_level_ = 4;    // the samplers' anisotropy (when anisotropy_)
+    int aniso_max_ = 16;     // the device's limit (SDL_GPU: 16 wherever it has anisotropy)
 #if GT3R_XR
     bool xr_ = false;
     xr::Session::DeviceRequest xr_request_;
@@ -288,9 +320,11 @@ private:
     SDL_GPUShader* fs_no_color_ = nullptr; // PipelineKey::depth_reset
     // model.vert's and model.frag's SPIN_COPIES variants (null: spin_turn items drawn plain)
     SDL_GPUShader *vs_copy_ = nullptr, *fs_copy_ = nullptr;
+    SDL_GPUShader* fs_half_ = nullptr; // model.frag's HALF_SAMPLES variant (PipelineKey::half_samples)
     SDL_GPUSampler* samplers_[8] = {};
     SDL_GPUTexture* white_ = nullptr;
     SDL_GPUTextureFormat depth_format_ = SDL_GPU_TEXTUREFORMAT_D16_UNORM;
+    SDL_GPUTextureFormat accum_format_ = kColorFormat;
     SDL_GPUSampleCount samples_ = SDL_GPU_SAMPLECOUNT_1;
     bool msaa_supported(SDL_GPUSampleCount c) const; // both the color and the depth target
     std::map<PipelineKey, SDL_GPUGraphicsPipeline*> pipelines_;

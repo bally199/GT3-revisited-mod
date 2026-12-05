@@ -9,7 +9,9 @@
 #include "input/input_manager.h"
 #include "platform/aspect.h"
 #include "platform/display_insets.h"
+#include "platform/recent_discs.h"
 #include "race/custom_music.h"
+#include "race/interp.h"
 #include "render/dynamic_scale.h"
 #include "render/gamma_pass.h"
 #include "render/gpu_context.h"
@@ -21,14 +23,17 @@
 #include <SDL3/SDL.h>
 
 #include <deque>
+#include <atomic>
 #include <functional>
 #include <memory>
+#include <optional>
 #include <string>
 #include <vector>
 
 namespace gt3r {
 
 class App;
+struct PresenceText; // app/presence.h
 
 class Screen {
 public:
@@ -45,10 +50,16 @@ public:
     // On-screen touch controls for this screen (phones/tablets): menu
     // navigation by default; screens that drive a car return Driving.
     virtual TouchLayout touch_layout() const { return TouchLayout::Menu; }
+    // Ours: the menu layout's L1 / R1 / SELECT / START (TouchControls::set_menu_top_row). Pages that
+    // never read them return false.
+    virtual bool touch_top_row() const { return true; }
+    // Ours: the controls fade out while nobody touches them (TouchControls::set_fade): a race
+    // that is only watched (replays, demonstrations).
+    virtual bool touch_fades() const { return false; }
     // Our own frontend screens (setup, hub, settings) lay out to the whole
     // window instead of the letterboxed 640x360 space: Ui::width()/height()
     // vary, Ui::safe() is the area clear of display cutouts and rounded
-    // corners, and Ui::touch() asks for finger-sized targets (see App::layout_ui).
+    // corners, and Ui::touch() asks for finger-sized targets (see App::layout_ui; App::finger_ui).
     virtual bool adaptive_ui() const { return false; }
     // The game's own screens (its menus, races, movies) lay out to the game area of Settings ->
     // Display -> Aspect ratio (App::aspect): Ui::width() is 640 (16:9), 480 (4:3) or the
@@ -64,6 +75,9 @@ public:
     // headset, A pressed there clicks it as the trigger does; elsewhere A is the pad's Cross
     // (App::xr_pointer). Screens without pointer input keep the default.
     virtual bool clickable(float, float) const { return false; }
+    // The Discord status while this screen is on top (app/presence.h): fills `t` and returns
+    // true, or returns false to let the screen below say.
+    virtual bool presence(App&, PresenceText&) { return false; }
 };
 
 class App {
@@ -73,6 +87,9 @@ public:
     SDL_AppResult event(const SDL_Event& e);
     void shutdown();
 
+    // The Discord status from the screens (Screen::presence), top first: false when none says.
+    bool screen_presence(PresenceText& t);
+
     // Opens a disc image and remembers it in the config. Returns an error
     // message on failure, empty on success.
     std::string open_disc(const std::string& path);
@@ -81,9 +98,11 @@ public:
     // Opens `path` on the next frame, like a file picked in the dialog: on
     // success the screen stack restarts (hub + game start) for the new disc.
     void request_disc(const std::string& path) { set_dialog_result(path); }
-    // [game] recent1..5, most recent first (see platform/recent_discs.h).
+    // The disc library: [game] recent1..N, most recent first (see platform/recent_discs.h).
     std::vector<std::string> recent_discs() const;
     void forget_recent_disc(const std::string& path);
+    // What a library image is, as of when it was last opened (nullopt: not opened by this version yet).
+    std::optional<platform::DiscRecord> disc_record(const std::string& path) const;
     // The path of the last disc image that failed to open (empty after a success).
     const std::string& failed_disc_path() const { return failed_disc_path_; }
 
@@ -132,6 +151,9 @@ public:
     // Always 16:9 in VR (the headset's virtual screen).
     platform::Aspect aspect() const;
     void set_aspect(platform::Aspect a);
+    // Ours: an aspect the game area takes for now instead of the setting (Super Sampled PS2's
+    // 4:3 in replays), never saved; nothing: the setting's again.
+    void set_aspect_override(std::optional<platform::Aspect> a) { aspect_override_ = a; }
     // [video] full_car_detail = on | off (default on, off on phones and tablets): every car with its
     // full-detail model and textures at any distance; off: GT3's simpler models in the distance
     // (race::car_lod). Read when a race starts.
@@ -159,6 +181,17 @@ public:
     void set_dynamic_resolution(bool on);
     // The dynamic scale now in use, or null when off.
     const render::DynamicScale* dynamic_scale() const { return dyn_on_ ? &dyn_ : nullptr; }
+    // The dynamic resolution keeps its scale while on (photo mode's accumulation: every picture of
+    // its mean the same size).
+    void hold_render_scale(bool on) { hold_scale_ = on; }
+    // Video export: vsync and [video] limit_60fps off while on, so frames are drawn as fast as
+    // they build; off puts back the settings' vsync and frame limit. (Not with a headset or
+    // windowless, whose pacing is their own.)
+    void set_unpaced(bool on);
+    // Super Sampled PS2: the app's frames held to about `hz` (every Nth refresh nearest it; 0: as
+    // the settings say). frame_rate_cap: the rate they are held to (0: none).
+    void set_frame_cap(double hz);
+    double frame_rate_cap() const;
     // Races: the dynamic scale a race reaches is where the next launch starts ([video]
     // dynamic_start), so a phone that holds full resolution starts there and a slow one does
     // not start too high. Only with 3D resolution on Auto (a manual setting starts at its own
@@ -177,6 +210,9 @@ public:
     Disc* disc() { return disc_.get(); }
     Vfs* vfs() { return vfs_.get(); }
     InputManager& input() { return *input_; }
+    // A race calls this on each frame the players drive (not paused, not a replay): with mouse
+    // steering on, the cursor is kept in view and in the window (App::idle_cursor).
+    void note_driving() { driving_ = true; }
     AudioEngine& audio() { return *audio_; }
     IniDocument& config() { return config_; }
     TouchOverlay& touch() { return touch_; }
@@ -184,6 +220,8 @@ public:
     MenuInput& menu() { return menu_; }
     SDL_Renderer* renderer() { return renderer_; }
     SDL_Window* window() { return window_; }
+    // A scripted run without a window (platform/windowless.h, docs/dev/TESTING.md "Scripted runs").
+    bool windowless() const { return windowless_; }
     // The UI as laid out for the frame being drawn (the last one while screens update).
     const Ui& ui() const { return *ui_; }
     // Frames drawn so far (counted after each one).
@@ -196,6 +234,11 @@ public:
     xr::Session* xr() { return xr_.get(); }
     void set_xr_settings(const xr::Settings& s);
 #endif
+    // Phone and tablet sizing: mobile builds, or GT3R_PHONE on the desktop (not in a headset).
+    bool touch_ui() const { return touch_ui_; }
+    // Finger-sized targets in our screens (Ui::touch): a touch screen while player 1 has no controller. With one
+    // connected, the rows and buttons keep the desktop's density (the text keeps the touch screen's size).
+    bool finger_ui() const { return touch_ui_ && input_ && input_->kind(0) == DeviceKind::Keyboard; }
     const std::string& data_dir() const { return data_dir_; }
     std::string mods_dir() const { return data_dir_ + "mods"; }
     // The save folder (game/save_folder.h): [saves] folder, by default the user data folder;
@@ -246,9 +289,10 @@ public:
     bool language_chosen() const;
     // Chooses the language (one of languages(); others are ignored) and keeps it in the config.
     void set_language(const std::string& code);
-    // The game's start: the opening movie, then the title menu; first the language page on a
-    // PAL disc whose language was not chosen yet.
-    void push_game_start();
+    // The game's start: the opening movie (unless `movie` is false: another disc picked from
+    // the library goes straight on), then the title menu; first the language page on a PAL
+    // disc whose language was not chosen yet.
+    void push_game_start(bool movie = true);
     // The languages the disc runs in (disc/region.h playable_languages): NTSC-U US, NTSC-J
     // JP, PAL BR, FR, GR, IT, SP.
     std::vector<std::string> languages() const;
@@ -276,6 +320,9 @@ private:
     s64 xr_last_display_ = 0; // previous frame's display time (frame step)
     // The right controller's pointer on the virtual screen: mouse events to the screens.
     void xr_pointer();
+    // A point of the canvas, (u, v) in 0..1 from the top left, in UI units.
+    void canvas_to_ui(float u, float v, float& x, float& y);
+    void mirror_pointer(SDL_Event& e);
     bool xr_pointer_on_ = false, xr_pointer_down_ = false;
     float xr_pointer_x_ = 0, xr_pointer_y_ = 0;
 #endif
@@ -290,8 +337,10 @@ private:
     std::unique_ptr<Ui> ui_;
     std::unique_ptr<InputManager> input_;
     std::unique_ptr<AudioEngine> audio_;
-    std::unique_ptr<Disc> disc_;
-    std::unique_ptr<Vfs> vfs_;
+    // Shared with what reads them on other threads (menu readers, disc streams, the texture export:
+    // vfs/vfs.h): a disc closed while one is still read lasts until its reader goes.
+    std::shared_ptr<Disc> disc_;
+    std::shared_ptr<Vfs> vfs_;
     IniDocument config_;
     std::string data_dir_;
     std::string config_path_;
@@ -306,10 +355,14 @@ private:
     int pops_ = 0;
     bool quit_ = false;
     Uint64 last_ticks_ = 0;
+    race::FramePacer pacer_; // with vsync: steps by the display's frame period (App::iterate)
     // Desktop: the mouse cursor hides over the window after a moment without mouse use and
     // comes back with the next move, click or wheel turn (App::idle_cursor).
+    // While a player drives with mouse steering (note_driving, each frame) the cursor stays
+    // in view and can't leave the window (a click outside it would take the game's focus).
     Uint64 mouse_used_ns_ = 0;
     bool cursor_hidden_ = false;
+    bool driving_ = false, mouse_grabbed_ = false;
     void idle_cursor(Uint64 now);
 
     SDL_Mutex* dialog_mutex_ = nullptr;
@@ -320,6 +373,16 @@ private:
     bool screenshot_requested_ = false;
     std::string auto_shot_path_; // --shot: capture after a few frames, then exit
     bool dump_all_ = false;      // --dump-all: the texture tour, then exit
+    // Windowless (platform/windowless.h): the window hidden and never presented, the player's
+    // input dropped (on_event_filter), frames paced by --pace.
+    bool windowless_ = false;
+    std::atomic<bool> pushing_scripted_{false}; // a scripted event on its way through SDL_PushEvent
+    static bool SDLCALL on_event_filter(void* app, SDL_Event* e);
+    void wait_for_gpu(); // the frame's GPU work finished without a present
+    void apply_pace(const std::vector<std::string>& args);
+    void pace_frame(); // sleeps until the next frame's time
+    Uint64 pace_ns_ = 0, pace_next_ = 0; // a frame's time with --pace (0: unpaced), the next frame's start
+    Uint64 hitch_prev_end_ = 0; // GT3R_HITCH: the previous frame's end (after the pace's sleep)
     int frame_ = 0;
     // 3D resolution: [video] render_scale (or --render-scale) and the dynamic scale under it.
     float configured_scale_ = 1;
@@ -327,6 +390,7 @@ private:
     bool render_scale_arg_ = false;
     render::DynamicScale dyn_;
     bool dyn_on_ = false;
+    bool hold_scale_ = false; // hold_render_scale
     void reset_dynamic_scale();
     float race_scale_ = 0; // note_race_scale: the dynamic scale in the last race frame (0: none)
     static double dyn_cycle_s();
@@ -340,6 +404,9 @@ private:
     void texture_tour_step();
     std::atomic<int> movie_dump_done_{0}, movie_dump_total_{-1}; // -1: not started
     void apply_half_rate();
+    bool unpaced_ = false; // set_unpaced
+    double frame_cap_ = 0; // set_frame_cap
+    std::optional<platform::Aspect> aspect_override_; // set_aspect_override
     void apply_frame_limit();
     // [video] gamma, and its pass while it is not 1 (destroyed before gpu_).
     float gamma_ = 1.0f;
@@ -364,11 +431,12 @@ std::unique_ptr<Screen> make_developer_screen(); // Developer options (tools)
 std::unique_ptr<Screen> make_browser_screen(const std::string& open_path = "");
 std::unique_ptr<Screen> make_jukebox_screen();
 std::unique_ptr<Screen> make_mods_screen();
-// Settings; `tab` picks the first page shown (SettingsTab order: 0 Display .. 5 Disc & saves).
+std::unique_ptr<Screen> make_new_livery_screen(); // a livery template for a car, into a mod (app/screen_new_livery.cpp)
+// Settings; `tab` picks the first page shown (SettingsTab order: 0 General .. 7 Disc & saves).
 // `to_game`: opened from the game's menus, which it returns to ("Back to game").
 std::unique_ptr<Screen> make_settings_screen(int tab = 0, bool to_game = false);
-constexpr int kSettingsTabControls = 2;
-constexpr int kSettingsTabDisc = 5;
+constexpr int kSettingsTabControls = 3;
+constexpr int kSettingsTabDisc = 7;
 // Settings -> Touch -> Customize layout: move, resize and hide the on-screen controls. `to_game`:
 // Settings was opened from the game's menus (make_settings_screen's to_game); Triangle then closes
 // this and Settings at once, back to the game (the screen pops itself, then calls it).

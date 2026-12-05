@@ -5,6 +5,7 @@
 #include <map>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 namespace gt3r {
@@ -28,6 +29,7 @@ class IniDocument;
 //   steer_range = 0.14     ; drag distance for full lock, as a fraction of screen width
 //   look       = drag      ; drag: a finger put down on the open screen, clear of the controls,
 //                          ; looks around (the race pad's right stick; let go: ahead); off
+//   tilt_range = 45        ; tilt steering: degrees of roll for full lock
 //   tilt_deadzone = 0.04   ; tilt steering deadzone (fraction of full lock)
 //   opacity    = 0.5       ; 0..1
 //   size       = 1.0       ; control size multiplier (0.6 .. 1.6)
@@ -35,11 +37,41 @@ class IniDocument;
 //   drive.gas  = right 40 bottom 66 size 1.2 ; a control moved / resized / hidden in the
 //   menu.dpad  = hidden                      ; layout editor (TouchPlacement)
 //   drive.music = shown                      ; the song buttons, shown though hidden by default
-enum class TouchLayout : u8 { None, Menu, Driving };
+//   drive.extra = right 20 bottom 150        ; an app's extra button (set_extra_button), placed like the rest
+//
+// The Photo layout (ours, a paused replay's photo mode, app/screen_race_photo.cpp): a left stick
+// (the pad's left stick: the camera's moves), UP / DOWN (R2 / L2: its height) with the roll
+// buttons beside them, SAVE (Cross), BACK (Circle) and MENU (the camera menu: its rows, follow and
+// shutter, each between < and >, while set_photo_menu shows it), and the crosshair in the game
+// area's centre, a focus button the screen draws itself; a finger on the open screen aims the view
+// and two pinch its zoom (take_gesture).
+enum class TouchLayout : u8 { None, Menu, Driving, Photo };
+
+// Ours: the Photo layout's gestures since the last take_gesture(), UI units. One finger on the
+// open screen drags (`drag_x`, `drag_y`: how far it moved); two pinch (`pinch`: their distance now
+// over before, > 1 spreading them).
+struct TouchGesture {
+    float drag_x = 0, drag_y = 0;
+    float pinch = 1;
+    bool any() const { return drag_x != 0 || drag_y != 0 || pinch != 1; }
+};
 
 // Ours: what a touch control does besides pressing the pad: the driving layout's song buttons
 // (the race's Previous / Next song, as the controls' chords do).
-enum class TouchAction : u8 { None, PreviousSong, NextSong };
+// The Photo layout's (photo mode's): focus at the crosshair, the camera menu shown / hidden, its
+// rows' < and >, and the roll left / right (held).
+enum class TouchAction : u8 {
+    None, PreviousSong, NextSong,
+    Focus, PhotoMenu, FollowPrev, FollowNext, ShutterPrev, ShutterNext, RollLeft, RollRight,
+    AspectPrev, AspectNext, GridPrev, GridNext, AperturePrev, ApertureNext, OrientationPrev, OrientationNext
+};
+// The camera menu's rows (TouchControls::set_photo_menu, in this order): each row's < and >.
+constexpr TouchAction kPhotoMenuActions[][2] = {{TouchAction::FollowPrev, TouchAction::FollowNext},
+                                                 {TouchAction::ShutterPrev, TouchAction::ShutterNext},
+                                                 {TouchAction::AperturePrev, TouchAction::ApertureNext},
+                                                 {TouchAction::AspectPrev, TouchAction::AspectNext},
+                                                 {TouchAction::OrientationPrev, TouchAction::OrientationNext},
+                                                 {TouchAction::GridPrev, TouchAction::GridNext}};
 
 // Rectangle in UI units (Ui::kWidth x Ui::kHeight space).
 struct TouchRect {
@@ -53,6 +85,7 @@ struct TouchRect {
 // so a layout carries over to screens of other shapes:
 //   x: `x` units in from the left or right edge, or from the screen's centre line (+ = right)
 //   y: `y` units in from the top or bottom edge
+// (a control may sit closer to the screen's edge than that area, up to the edge itself)
 // Saved as `[touch] <key> = [left|center|right <x> top|bottom <y>] [size <scale>] [hidden]`.
 struct TouchPlacement {
     enum class AnchorX : u8 { Default, Left, Centre, Right }; // Default: where the layout puts it
@@ -78,11 +111,12 @@ struct TouchConfig {
     enum class Pedals : u8 { Position, Area, Full };
 
     Mode mode = Mode::Auto;
-    Steering steering = Steering::Drag;
+    Steering steering = Steering::Buttons;
     Pedals pedals = Pedals::Position;
     float pedal_min = 0.35f;
     float steer_range = 0.14f;
     bool look = true; // [touch] look = drag
+    float tilt_range = 45.0f;  // degrees of roll for full lock (tilt steering)
     float tilt_deadzone = 0.04f;
     float opacity = 0.5f;
     float size = 1.0f;
@@ -113,7 +147,7 @@ public:
     // What the overlay draws. Coordinates are UI units; circles use (x, y) as
     // the centre and w as the radius.
     struct Widget {
-        enum class Kind : u8 { Button, DPad, Pedal, Steering, Action };
+        enum class Kind : u8 { Button, DPad, Pedal, Steering, Action, Stick };
         enum class Shape : u8 { Rect, Circle };
         Kind kind = Kind::Button;
         Shape shape = Shape::Circle;
@@ -123,18 +157,24 @@ public:
         const char* key = "";
         bool hidden = false; // hidden in the layout editor: not drawn, takes no touches
         bool no_slide = false; // takes only a finger put down on it, never one sliding onto it (reverse)
+        bool keep_shown = false; // never fades (photo mode's SAVE): drawn and pressed while the rest is faded out
         PadButton button = PadButton::Cross; // Button / Pedal
+        int extra = -1; // Button: one of the app's own controls (PadState::extra's bit) it holds instead of `button`
         TouchAction action = TouchAction::None; // Action
         std::string label;                   // short text; empty for face-button symbols
         bool active = false;                 // currently held
         float value = 0.0f;                  // pedal pressure / steering -1..1
-        // Steering: where the finger went down (knob origin), valid while active.
-        float origin_x = 0, origin_y = 0, knob_x = 0;
+        // Steering: where the finger went down (knob origin), valid while active. Stick: its
+        // knob (knob_x, knob_y; at its centre unless active).
+        float origin_x = 0, origin_y = 0, knob_x = 0, knob_y = 0;
     };
 
     void configure(const TouchConfig& cfg);
     const TouchConfig& config() const { return cfg_; }
     void set_layout(TouchLayout layout);
+    // Ours: the menu layout's top row (L1, R1, SELECT, START), shown by default. A page that never
+    // reads those buttons leaves it out, so it keeps off the page's title and first rows.
+    void set_menu_top_row(bool shown);
     // The whole window in UI units; extends past 0..kWidth / 0..kHeight where
     // the game area is letterboxed. Controls anchor to its edges, so they sit
     // in the side bars of wide phones. Default: the game area itself.
@@ -167,7 +207,8 @@ public:
     std::string_view key_at(float x, float y) const;
     TouchRect group_bounds(std::string_view key) const;
     // The placement that puts `key`'s centre at (x, y) (UI units as drawn), keeping its size
-    // and kept inside the area the controls stay in.
+    // and kept on the screen (up to its very edges: past the margin and any cutout or
+    // rounded-corner inset, which only the default layout keeps clear of).
     TouchPlacement placement_at(std::string_view key, float x, float y) const;
 
     // Finger input in UI coordinates. `pressure` is 0..1 as reported by the
@@ -195,13 +236,39 @@ public:
     void note_other_input();
     bool visible() const;
 
-    // `tilt` is the device roll, -1..1 = full lock (InputManager::tilt).
-    void update(double dt, float tilt);
+    // Ours: while a race is only watched (replays, demonstrations; set every frame) the
+    // controls fade out kFadeDelay seconds after the last touch and fade back in on the next
+    // one. Once faded out a touch anywhere only brings them back: it presses nothing it
+    // can't see, and the screen underneath never gets it. The controls keep their place in
+    // safe_area() / control_bounds() meanwhile, so the HUD doesn't jump as they come and go.
+    void set_fade(bool on);
+    // How much of the controls is drawn, 0..1 (multiplies TouchConfig::opacity): 1 unless fading.
+    float alpha() const { return alpha_; }
+    bool faded_out() const { return fade_ && alpha_ <= 0.0f && visible(); }
+    static constexpr double kFadeDelay = 3.0; // seconds after the last touch
+    static constexpr double kFadeOut = 0.6, kFadeIn = 0.15; // seconds for a whole fade
+
+    // `roll` is the device roll in radians (InputManager::tilt_roll): tilt_range
+    // degrees of it is full lock with tilt steering.
+    void update(double dt, float roll);
     // Contribution to player 1's pad; neutral when hidden.
     const PadState& pad() const { return pad_; }
     // An action control pressed down in the last update() (one frame per press).
-    bool action_pressed(TouchAction a) const { return a != TouchAction::None && (pressed_actions_ & (1u << unsigned(a))); }
+    bool action_pressed(TouchAction a) const { return a != TouchAction::None && (pressed_actions_ & (1u << unsigned(a))) != 0; }
+    // An action control held down (a finger on it).
+    bool action_held(TouchAction a) const { return a != TouchAction::None && (held_actions_ & (1u << unsigned(a))) != 0; }
     const std::vector<Widget>& widgets() const { return widgets_; }
+    // The Photo layout's gestures since the last call (then none again).
+    TouchGesture take_gesture() { return std::exchange(gesture_, TouchGesture{}); }
+    // The Photo layout's camera menu: shown or not, and its rows' values (kPhotoMenuActions' rows:
+    // follow, shutter, aperture, aspect, orientation, grid).
+    void set_photo_menu(bool shown, const std::vector<std::string>& values);
+    bool photo_menu() const { return photo_menu_; }
+    // Ours: a button of the driving layout for one of the app's own controls (input/extra_controls.h,
+    // 0 .. 7): held, it holds that control on player 1's pad (PadState::extra) as a binding of it does.
+    // It sits above shift down (placement key drive.extra), `label` on it. -1, the default: no such button.
+    void set_extra_button(int control, std::string label);
+    int extra_button() const { return extra_control_; }
 
 private:
     struct Finger {
@@ -210,6 +277,7 @@ private:
         float x = 0, y = 0, pressure = 1.0f;
         float origin_x = 0, origin_y = 0; // steering: touch-down point
         bool look = false;     // on the open screen: looks around (opens_look), no widget
+        bool gesture = false;  // the Photo layout's open screen: drags and pinches (TouchGesture)
         bool seen = false;     // reported by at least one update()
         bool released = false; // lifted before any update() saw it: report once, then drop
     };
@@ -234,10 +302,19 @@ private:
     float inset_l_ = 0, inset_t_ = 0, inset_r_ = 0, inset_b_ = 0;
     TouchLayout layout_ = TouchLayout::None;
     bool touch_active_ = false;
+    bool fade_ = false;
+    float alpha_ = 1.0f;
+    double idle_ = 0; // seconds since the last touch (fading)
     std::vector<Widget> widgets_;
     std::vector<Finger> fingers_;
     PadState pad_;
-    u8 held_actions_ = 0, pressed_actions_ = 0; // bit (1 << TouchAction)
+    u32 held_actions_ = 0, pressed_actions_ = 0; // bit (1 << TouchAction)
+    TouchGesture gesture_;
+    bool photo_menu_ = false;
+    std::vector<std::string> photo_values_;
+    bool menu_top_row_ = true; // set_menu_top_row
+    int extra_control_ = -1; // set_extra_button
+    std::string extra_label_;
 };
 
 } // namespace gt3r

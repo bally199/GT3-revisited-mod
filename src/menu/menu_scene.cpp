@@ -2,6 +2,7 @@
 #include "menu/menu_scene.h"
 
 #include "base/log.h"
+#include "formats/texture_pack.h"
 #include "vfs/vfs.h"
 
 #include <algorithm>
@@ -24,15 +25,15 @@ MenuScene MenuScene::load(ByteSpan data, std::string path) {
     std::vector<std::string> errors(count);
     std::atomic<size_t> next{0};
     auto work = [&] {
-        GsMemory gs;
         for (size_t i; (i = next.fetch_add(1)) < count;) {
             try {
                 Bytes tex = s.file_.image_data(data, i);
                 Tex1 set = Tex1::parse(tex);
                 if (set.textures.empty()) throw FormatError("empty Tex1 set");
-                gs.reset();
+                GsMemory gs; // (cheap: cleared block by block as it is written)
                 set.upload(tex, gs);
                 Tex1::Image img = set.decode(gs, 0);
+                texture_pack::replace_decoded(tex, 0, img); // the elements' UVs address a pack's picture the same way
                 s.images_[i] = {img.width, img.height, std::move(img.rgba)};
             } catch (const std::exception& e) {
                 errors[i] = e.what()[0] ? e.what() : "failed";

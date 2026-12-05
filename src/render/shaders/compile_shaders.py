@@ -4,7 +4,7 @@
 Shaders are authored once in Vulkan GLSL (model.vert, model.frag) and
 compiled offline (model.vert twice: model_clip_vert with CLIPPED defined):
 
-    GLSL --glslangValidator--> SPIR-V --spirv-opt -O--> SPIR-V (Vulkan: Linux, Android, Windows)
+    GLSL --glslangValidator--> SPIR-V --spirv-opt (-O less redundancy elimination)--> SPIR-V (Vulkan: Linux, Android, Windows)
     SPIR-V --spirv-cross-----> MSL      (Metal: macOS, iOS)
     SPIR-V --spirv-cross-----> GLSL ES 3.00 (OpenGL ES 3.0: render/gpu_gles.*)
 
@@ -31,7 +31,7 @@ OUT = HERE / "generated"
 # the same with the GS's filter (PipelineKey::gs_filter), model_frag_resample the depth of field's
 # pictures (PipelineKey::resample), model_frag_fx with its rare sampling (PipelineKey::fx); the
 # _copy shaders draw the modelled rims' turned copies (DrawItem::spin_turn; OpenGL ES 3.0 has no
-# sample masks).
+# sample masks); model_frag_half draws into half of each pixel's samples (DrawItem::half_samples, the ghost car).
 SHADERS = [("model_vert", "model.vert", [], []), ("model_clip_vert", "model.vert", ["CLIPPED"], []),
            ("model_frag", "model.frag", [], []), ("model_frag_plain", "model.frag", ["PLAIN"], []),
            ("model_frag_filter", "model.frag", ["PLAIN", "GS_FILTER"], []),
@@ -39,6 +39,7 @@ SHADERS = [("model_vert", "model.vert", [], []), ("model_clip_vert", "model.vert
            ("model_frag_fx", "model.frag", ["FX"], []),
            ("model_vert_copy", "model.vert", ["SPIN_COPIES"], []),
            ("model_frag_copy", "model.frag", ["SPIN_COPIES", "FX"], ["NO_SAMPLE_MASK"]),
+           ("model_frag_half", "model.frag", ["HALF_SAMPLES", "FX"], ["NO_SAMPLE_MASK"]),
            ("no_color_frag", "no_color.frag", [], []),
            ("present_vert", "present.vert", [], []), ("present_frag", "present.frag", [], []),
            ("gamma_vert", "gamma.vert", [], []), ("gamma_frag", "gamma.frag", [], [])]
@@ -84,6 +85,29 @@ def gles(spv: str, vertex: bool):
     return src, block_names, sampler_names
 
 
+# spirv-opt -O's passes (SPIRV-Tools 2025.1, `spirv-opt -O --print-all`), less
+# --redundancy-elimination (its steps 22 and 41): the code it leaves, an Adreno 650 driver
+# (Galaxy Tab S7, Vulkan) compiled wrong, the normals in model.frag off across whole triangles of
+# a car (its reflection in patches; an Adreno 750 is fine). Found by running the first n passes.
+# Keep the list: going back to -O brings the pass back. (SPIRV-Tools 2026.4's -O has
+# --scalar-replacement=0, no size limit, in place of =100; the same code for these shaders.)
+OPT_PASSES = [
+    "--wrap-opkill", "--eliminate-dead-branches", "--merge-return", "--inline-entry-points-exhaustive",
+    "--eliminate-dead-functions", "--eliminate-dead-code-aggressive", "--private-to-local",
+    "--eliminate-local-single-block", "--eliminate-local-single-store", "--eliminate-dead-code-aggressive",
+    "--scalar-replacement=100", "--convert-local-access-chains", "--eliminate-local-single-block",
+    "--eliminate-local-single-store", "--eliminate-dead-code-aggressive", "--ssa-rewrite",
+    "--eliminate-dead-code-aggressive", "--ccp", "--eliminate-dead-code-aggressive", "--loop-unroll",
+    "--eliminate-dead-branches", "--combine-access-chains", "--simplify-instructions",
+    "--scalar-replacement=100", "--convert-local-access-chains", "--eliminate-local-single-block",
+    "--eliminate-local-single-store", "--eliminate-dead-code-aggressive", "--ssa-rewrite",
+    "--eliminate-dead-code-aggressive", "--vector-dce", "--eliminate-dead-inserts", "--eliminate-dead-branches",
+    "--simplify-instructions", "--if-conversion", "--copy-propagate-arrays", "--reduce-load-size",
+    "--eliminate-dead-code-aggressive", "--merge-blocks", "--eliminate-dead-branches", "--merge-blocks",
+    "--simplify-instructions",
+]
+
+
 def main():
     OUT.mkdir(exist_ok=True)
     with tempfile.TemporaryDirectory() as tmp:
@@ -96,15 +120,14 @@ def main():
             # (Phone drivers do not make up for an unoptimised module: 28 -> 22 ms a frame on an
             # Adreno 619. The MSL and GLSL ES come from the plain module, as readable as before.)
             opt = spv + ".opt"
-            run("spirv-opt", "-O", spv, "-o", opt)
+            run("spirv-opt", *OPT_PASSES, spv, "-o", opt)
             spirv = pathlib.Path(opt).read_bytes()
             es_spv = spv
             if es_defines:
                 es_spv = os.path.join(tmp, name + "_es.spv")
                 run("glslangValidator", "-V", "--quiet", *flags, *[f"-D{d}" for d in es_defines], str(HERE / src),
                     "-o", es_spv)
-            # A vertex shader by its source (model_vert_copy's name ends in _copy: by name it went
-            # without the y flip and z remap, and its rims came out upside down in OpenGL ES).
+            # (By the source's stage: names like model_vert_copy do not end in _vert.)
             es, es_blocks, es_samplers = gles(es_spv, src.endswith(".vert"))
             built = src + (" with " + ", ".join(defines) if defines else "")
             header = f"""// Generated by src/render/shaders/compile_shaders.py from {built}. Do not edit.

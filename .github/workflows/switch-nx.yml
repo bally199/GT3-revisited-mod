@@ -8,7 +8,7 @@ name: switch-nx
 on:
   workflow_dispatch:
   push:
-    branches: [switch-nx]
+    branches: [switch-nx, upstream-0.9]
     paths:
       - 'src/**'
       - 'cmake/**'

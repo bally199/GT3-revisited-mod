@@ -16,19 +16,23 @@
 //
 // Scripted screenshots:
 //   GT3R_GT3MENU_SCRIPT="down,cross,wait:40,down"  keys run at start-up, one
-//       60 Hz frame each (plus a release frame); wait:N idles N frames
+//       60 Hz frame each (plus a release frame); wait:N idles N frames; p2:<key>
+//       is player 2's key (the 2 player car page)
 //   GT3R_GT3MENU_FREEZE=1   stop the menu clock after the script (so --shot
 //       captures exactly the scripted frame, e.g. mid-transition)
 //   GT3R_LANG=FR            menu language folder
 //   GT3R_GT3MENU_OPEN=gt_mode:cd/cd_usa_ford   open a page directly
 
+#include "game/gt_mode_menu.h"
 #include "game/replay_theater.h"
 #include "app/app.h"
+#include "app/presence.h"
 #include "app/save_dialogs.h"
 #include "base/config.h"
 #include "app/screen_movies.h"
 #include "app/screen_registry.h"
 #include "base/log.h"
+#include "race/course_ahead.h"
 #include "menu/flow/game_flow.h"
 #include "menu/flow/gt_mode_hooks.h"
 #include "menu/flow/menu_sound.h"
@@ -157,7 +161,10 @@ public:
     bool follows_aspect() const override { return true; }
 
     void update(App& app, double dt) override {
-        if (!flow_ && !init_tried_) init_tried_ = true, init(app); // once: a failure shows its error (no retry every frame)
+        if (!flow_ && !init_tried_) {
+            init_tried_ = true, init(app); // once: a failure shows its error (no retry every frame)
+            if (flow_ && in_game_) return;  // (a script that started a race at once: back here when it ends)
+        }
         if (!flow_) {
             if (app.menu().pressed(PadButton::Triangle)) app.pop();
             return;
@@ -175,6 +182,13 @@ public:
         if (in_game_) {
             // Back from gameplay (the pushed screen was popped).
             in_game_ = false;
+            if (attract_movie_ && !movie_skipped_) {
+                menu::flow::GameResult done;
+                done.mode = "movie";
+                done.finished = true;
+                menu::flow::post_game_result(std::move(done));
+            }
+            attract_movie_ = false;
             flow_->game_finished();
             if (!script_.empty()) run_script(app);
         }
@@ -239,6 +253,7 @@ public:
         while (acc_ >= kFrame) {
             acc_ -= kFrame;
             step(app, keys, acc_ < kFrame);
+            if (flow_->switch_due()) break; // show the black frame before the next tick loads
         }
     }
 
@@ -246,7 +261,7 @@ public:
         if (!flow_) {
             ui.header("GAME MENUS", "");
             ui.text(8, 40, error_.empty() ? "loading..." : error_, colors::kBad);
-            ui.footer("Triangle: back");
+            ui.footer("{Triangle}: back");
             return;
         }
         draw_frame(app);
@@ -305,12 +320,32 @@ private:
     }
 
     bool on_title() const {
-        return !language_page_ && flow_ && flow_->controller() && !flow_->switching() &&
-               flow_->controller()->page_name() == "root" && !flow_->controller()->busy();
+        return !language_page_ && flow_ && flow_->on_title_page(); // (Concept: its title page ar/push_start)
     }
 
     // The title's GT3R menu button (the game's own items take A as Cross after a hover).
     bool clickable(float x, float y) const override { return on_title() && gt3r_button_.contains(x, y); }
+
+    // The Discord status (app/presence.h): which part of the game's menus is open.
+    bool presence(App&, PresenceText& t) override {
+        if (language_page_ || !flow_ || !flow_->controller()) return false;
+        if (flow_->attract()) {
+            t.details = "Watching the demo";
+            return true;
+        }
+        const std::string& c = flow_->control();
+        if (flow_->on_title_page() || (c == "gt_mode" && flow_->controller()->page_name() == "root")) t.details = "Title menu";
+        else if (c == "concept") t.details = "In the menus";
+        else if (c == "gt_mode") {
+            t.details = "GT Mode";
+            if (game::GtModeSession* s = game::gt_mode_session()) t.state = "Day " + std::to_string(s->gt().state().day);
+        } else if (c == "arcade") t.details = "Arcade";
+        else if (c == "option") t.details = "Options";
+        else if (c == "memorycard") t.details = flow_->theater() ? "Replay Theater" : "Saving and loading";
+        else if (c == "logger") t.details = "Analyzer";
+        else t.details = "In the menus";
+        return true;
+    }
 
     std::string menu_music_; // the menu's current BGM sequence ("" = none)
     struct Message {
@@ -329,13 +364,14 @@ private:
         // GT mode: 3D car renders on top of the widget's own art.
         renderer_->set_widget_overlay_drawer([this, &app](SDL_Renderer* r, const Element& e, const SDL_FRect& box,
                                                           float alpha) {
-            if (flow_ && flow_->gt_active())
+            // (Concept's control too: the Game Status show room's car.)
+            if (flow_ && (flow_->gt_active() || flow_->control() == "concept"))
                 if (const GtModeWidgetDrawer& d = gt_mode_widget_drawer(); d && flow_->controller())
                     d(app, r, e, box, alpha, flow_->controller()->page_name(), element_image(renderer_->drawing_scene(), e),
                       &canvas_);
             // 2 Player car page: each player's car ("ar/select_car_2p:<entry>#paint@age%player");
             // player 2's draw comes one page width to the right.
-            if (flow_ && flow_->control() == "arcade" && flow_->two_player(0) && e.name == "car") {
+            if (flow_ && flow_->arcade_pages() && flow_->two_player(0) && e.name == "car") {
                 if (const GtModeWidgetDrawer& d = gt_mode_widget_drawer(); d) {
                     const float page_w = box.w;
                     const int p = box.x >= page_w * 0.5f ? 1 : 0;
@@ -352,7 +388,7 @@ private:
                 return;
             }
             // Arcade car pickers: the focused car in 3D ("<page>:<entry>").
-            if (flow_ && flow_->control() == "arcade" && flow_->carousel() && e.name == "car")
+            if (flow_ && flow_->arcade_pages() && flow_->carousel() && e.name == "car")
                 if (const GtModeWidgetDrawer& d = gt_mode_widget_drawer(); d && flow_->controller()) {
                     const GameFlow::Carousel& c = *flow_->carousel();
                     d(app, r, e, box, alpha,
@@ -380,18 +416,6 @@ private:
             if (!movie_.texture()) return;
             SDL_FRect src, dst;
             movie_.picture_rects(box, src, dst); // handles field-split movies
-            // Car page steps: 2-D blur over the background (a 3 x 3 box of offset copies).
-            float blur = flow_ && flow_->carousel() ? flow_->carousel()->blur : 0;
-            if (blur > 0.01f) {
-                float px = blur * dst.w / 640.0f;
-                for (int k = 0; k < 9; ++k) {
-                    SDL_FRect d = dst;
-                    d.x += float(k % 3 - 1) * px;
-                    d.y += float(k / 3 - 1) * px;
-                    draw_modulated(r, movie_.texture(), src, d, e, k == 0 ? alpha : alpha / float(k + 1));
-                }
-                return;
-            }
             // Field-split movies: each field leaves one frame row of the box uncovered (the bottom
             // one for the first field, the top one for the second), so those rows flickered at the
             // field rate, as on the PS2 and in PCSX2. That row gets the field stretched over the
@@ -414,6 +438,8 @@ private:
             }
             draw_modulated(r, movie_.texture(), src, dst, e, alpha);
         });
+        // Car page steps: Blur2D over the page drawn so far, the 3D car included.
+        renderer_->set_blur_drawer([this](SDL_Renderer* r, float radius) { canvas_.blur(r, radius); });
         if (fonts_.load(*app.vfs(), app.renderer())) use_game_fonts(*renderer_, fonts_);
         sounds_.load(*app.vfs());
         apply_options(app);
@@ -423,7 +449,7 @@ private:
             connect_options(app);
             game::install_replay_theater(app.save_folder(), app.vfs()); // Replay Theater files
             install_save_dialogs(app);                                // the save page's file dialogs
-            if (language_page_) flow_->start("language", "root");
+            if (language_page_) flow_->start("language", app.vfs()->region().language_page());
             else flow_->start();
         } catch (const std::exception& e) {
             error_ = e.what();
@@ -444,10 +470,13 @@ private:
                 size_t c = s.find(',', start);
                 std::string tok = s.substr(start, c == std::string::npos ? c : c - start);
                 if (tok.rfind("wait:", 0) == 0) {
-                    for (int i = std::atoi(tok.c_str() + 5); i > 0; --i) script_.push_back(0);
+                    for (int i = std::atoi(tok.c_str() + 5); i > 0; --i) script_.push_back({0, 0});
+                } else if (MenuKeys k2 = tok.rfind("p2:", 0) == 0 ? key_from_name(tok.substr(3)) : 0) {
+                    script_.push_back({0, k2});
+                    script_.push_back({0, 0});
                 } else if (MenuKeys k = key_from_name(tok)) {
-                    script_.push_back(k);
-                    script_.push_back(0);
+                    script_.push_back({k, 0});
+                    script_.push_back({0, 0});
                 } else if (!tok.empty()) {
                     LOG_WARN("gt3menu: unknown script token '%s'", tok.c_str());
                 }
@@ -455,7 +484,7 @@ private:
                 start = c + 1;
             }
             // Let the first page settle before the scripted keys.
-            for (int i = 0; i < 30; ++i) script_.push_front(0);
+            for (int i = 0; i < 30; ++i) script_.push_front({0, 0});
             run_script(app);
             const char* fr = std::getenv("GT3R_GT3MENU_FREEZE");
             frozen_ = fr && *fr && *fr != '0';
@@ -466,8 +495,9 @@ private:
     // (with GT3R_GTMODE_FAKE_RACE the rest then drives the result pages, e.g. the name entry).
     void run_script(App& app) {
         while (!script_.empty() && !flow_->waiting_for_game()) {
-            MenuKeys k = script_.front();
+            const auto [k, k2] = script_.front();
             script_.pop_front();
+            flow_->set_player2_keys(k2);
             step(app, k);
         }
     }
@@ -496,6 +526,17 @@ private:
     // slow frame: only the last picture shows, and a page's 3D passes would slow the next frame.
     void step(App& app, MenuKeys keys, bool draw = true) {
         flow_->tick(keys);
+        // A race chosen: its course is read and built on a thread while the transition runs (race/course_ahead.h).
+        if (const std::optional<GameRequest>& r = flow_->pending_request(); !r) {
+            course_ahead_ = false;
+        } else if (!course_ahead_ && r->kind == GameRequest::Kind::StartRace && r->mode != "online_battle" &&
+                   !r->course.empty()) {
+            course_ahead_ = true;
+            if (app.vfs() && app.gpu())
+                race::build_course_ahead(app.vfs()->weak_from_this().lock(), *app.gpu(),
+                                         course_file_path(*app.vfs(), r->course), r->course,
+                                         true /* RaceScreen's preset_.sheen default */);
+        }
         for (const std::string& s : flow_->take_sounds()) sounds_.play(app.audio().voices(), s);
         for (std::string& m : flow_->take_log()) messages_.push_back({std::move(m), 240});
         if (messages_.size() > 4) messages_.erase(messages_.begin());
@@ -562,6 +603,12 @@ private:
         movie_path_ = path;
         movie_.stop();
         if (path.empty()) return;
+        // A page's movie that this disc does not have: none, quietly (GT3's names on a Concept disc, a release
+        // without a file its page table names).
+        if (!app.vfs()->exists(path)) {
+            movie_path_.clear();
+            return;
+        }
         try {
             movie_.set_audio_device(app.audio().output_device_id());
             movie_.start(video::open_movie(*app.vfs(), path), app.audio().music_volume());
@@ -592,7 +639,12 @@ private:
         transition_.stop();
         if (r.kind == GameRequest::Kind::PlayMovie) {
             // GT-mode endings: the movie screen pops itself; the menu then resumes.
-            play_movie(app, r.course);
+            // (An attract movie that played to its end counts as finished: the sequence goes on; a skipped one ends it.)
+            MovieScreenOptions mo;
+            movie_skipped_ = false;
+            mo.skipped = &movie_skipped_;
+            attract_movie_ = flow_->attract();
+            play_movie(app, r.course, {}, mo);
             in_game_ = true;
             return;
         }
@@ -630,6 +682,7 @@ private:
             float w = kMenuWidth, h = kMenuHeight;
             SDL_GetTextureSize(picture, &w, &h);
             SDL_SetRenderTarget(r, picture);
+            if (flow_->switch_due()) transition_.cover(); // it ends in black before the cut
             for (; pending_draws_ > 0; --pending_draws_) transition_.draw_frame(r, SDL_FRect{0, 0, w, h});
             // The last frame before the next control loads (which blocks, its HD art especially):
             // the effect settled now, where the game would go on drawing it while that loads.
@@ -653,6 +706,7 @@ private:
             canvas_.end(r);
         }
         SDL_SetRenderTarget(r, prev);
+        if (const menu::flow::GtModeWidgetRelease& trim = menu::flow::gt_mode_widget_trim()) trim(app);
     }
 
     text::GameFonts fonts_; // before renderer_: the text drawer refers to it
@@ -731,8 +785,10 @@ private:
     std::vector<std::pair<SDL_FPoint, SDL_FPoint>> drags_;
     std::vector<std::pair<SDL_FPoint, float>> wheels_;
     bool in_game_ = false;
+    bool course_ahead_ = false; // the pending race's course asked for (build_course_ahead)
+    bool movie_skipped_ = false, attract_movie_ = false; // the flow's movie on screen: ended by a button; an attract step
     bool frozen_ = false;
-    std::deque<MenuKeys> script_;
+    std::deque<std::pair<MenuKeys, MenuKeys>> script_; // GT3R_GT3MENU_SCRIPT: player 1's and player 2's keys a frame
     std::vector<Message> messages_;
     std::string lang_ = "US";
     std::vector<std::string> languages_;

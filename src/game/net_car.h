@@ -20,13 +20,19 @@
 
 #include "base/bytes.h"
 #include "disc/region.h"
+#include "net/protocol.h"
 #include "sim/car_spec.h"
 #include "sim/exact/params_build.h"
 
 #include <array>
 #include <functional>
+#include <vector>
 #include <optional>
 #include <string>
+
+namespace gt3r {
+struct DiscInfo;
+}
 
 namespace gt3r::data {
 class CarDatabase;
@@ -55,12 +61,40 @@ struct OnlineCar {
     std::string donor;   // the disc car under it (data::ModCar::donor); "" = not known
     // Arcade car.
     std::string arcade; // arcade car label (table 35), e.g. "nsx_s_zero_97_290"
+    // Chosen in the lobby (docs/dev/ONLINE.md "Tires and settings"): a disc, mod or arcade car's tires (a tire type,
+    // kTireTypes; -1: the car's own) and a disc or mod car's settings (none: its parts' stock settings). A garage car
+    // carries both in its parts and settings. They travel after the digest (older games ignore them, and build another
+    // digest).
+    int tires = -1;
+    std::optional<sim::CarSettings> tune;
+    // A custom colour (race/custom_paints.h; docs/dev/ONLINE.md "Custom colours"), bytes R, G, B: `paint` is then its finish
+    // (the paint a game without it shows). Travels with the lobby tires (a disc, mod or arcade car's; no physics, so not in
+    // the digest).
+    std::optional<u32> color;
+    // A livery's package (game/livery_package.h): lower-case hex SHA-256 and size, after the colour (lobby flag 4; a mod
+    // car's colour and livery are flags 8 and 16). Others
+    // without it see `paint` (and the colour).
+    std::string livery;
+    u32 livery_size = 0;
     // The owner's online_car_digest (absent from older games' descriptors; a protocol-3 game's held another digest, but
     // those games cannot join a protocol-4 lobby).
     std::optional<std::array<u8, 32>> digest;
 };
 
 constexpr size_t kMaxOnlineCarBytes = 1024;
+
+// What travels beside a car's descriptor in its own message (net::Msg::CarExtra; docs/dev/ONLINE.md "Mod wheels"),
+// which older games ignore: the car's mod wheel and its package (game/wheel_package.h), so a player who lacks the wheel
+// can download it. The wheel is the one the car wears (a garage car's fitted wheel, a mod car's own); none: no mod
+// wheel.
+struct OnlineCarExtra {
+    std::string wheel;         // the mod wheel's label (vfs/mod_wheels.h)
+    std::string wheel_package; // lower-case hex SHA-256 of its package
+    u32 wheel_package_size = 0;
+    bool operator==(const OnlineCarExtra&) const = default;
+};
+Bytes encode_online_car_extra(const OnlineCarExtra& e);
+std::optional<OnlineCarExtra> decode_online_car_extra(ByteSpan data); // nullopt on malformed input
 
 // A mod car another player can download: one from the lobby's car list, or a garage mod car with its package.
 inline bool online_car_is_mod(const OnlineCar& c) {
@@ -91,6 +125,15 @@ OnlineCar online_car_from_arcade(const data::CarDatabase& db, const std::string&
 // spec (the descriptor's digest), as the regional twins of a car do.
 std::optional<sim::CarSpec> online_car_spec(const data::CarDatabase& db, const OnlineCar& c, std::string* error = nullptr,
                                             const std::string& course = {});
+
+// Our car in paint index `paint` of its model's list here: a custom colour goes as its colour and finish (garage
+// cars wear their own paints).
+void set_online_car_paint(const data::CarDatabase& db, OnlineCar& c, int paint);
+// The name its custom colours and liveries are kept under here (race::paint_key); "" when the car is not here.
+std::string online_paint_key(const data::CarDatabase& db, const OnlineCar& c);
+// The paint index this machine draws `c` in: its custom colour's (added for the session when not installed here, as
+// `owner`'s), else its paint.
+int online_car_local_paint(const data::CarDatabase& db, const OnlineCar& c, const std::string& owner = {});
 
 // The database car this machine draws `c` as: an arcade car's base car on this disc (a regional
 // twin may carry another label than the owner's), else its own label; "" when it is not here.
@@ -131,6 +174,11 @@ inline bool car_here_blocks(CarHere h) {
 }
 // "is not on this disc", "is different on this disc", "has no model on this disc", "is not a legal setup" ("" otherwise).
 const char* car_here_text(CarHere h);
+
+// The disc this machine races online (net::OnlineDisc; docs/dev/ONLINE.md "Discs"): a Gran Turismo 3 release in the
+// known list with its own files is "gt3", whatever its region; any other disc is its files' fingerprint. `info` null (no
+// disc image): the game the files are.
+net::OnlineDisc online_disc(const DiscInfo* info, GameKind game);
 
 // --- Arcade classes ---
 // The arcade's road and rally classes (gcf tag 14) in its class page's order: 1 "CLASS_C",
@@ -175,21 +223,56 @@ std::string catalog_torque_text(const data::CarDatabase& db, u64 engine_id, cons
 // the flat (plausibility checks).
 float geared_top_speed(const sim::CarSpec& spec);
 
+// --- Tires and settings (docs/dev/ONLINE.md "Tires and settings") ---
+
+// A tire type is a tyre stage (the tyre records' +0x10): 0 the car's own (its stock set), 1 sports, 2 .. 8 the racing
+// compounds from super-slick to super-soft, 9 simulation, 10 and 11 the arcade's racing and drift tires (arcade cars).
+constexpr int kTireTypes = 12;
+constexpr u16 kAllTires = (1u << kTireTypes) - 1;
+// "Stock tires", "Sports tires", "Racing Super-slick tires", ... (the names GT3's parts pages give them).
+const char* tire_type_name(int type);
+// The tire types `c` can race on: a disc, mod or garage car's sets GT Mode fits on it (fittable_parts), an arcade car's sets
+// the database has for its base car (its own two and the tune shop's).
+std::vector<int> online_tire_choices(const data::CarDatabase& db, const OnlineCar& c);
+// The tire type `c` races on (on a road course): its chosen one, else a garage car's fitted set, a disc or mod car's own (0),
+// an arcade car's racing set (10). -1 when not known here.
+int online_car_tires(const data::CarDatabase& db, const OnlineCar& c);
+// Puts `c` on tire type `type`, one of online_tire_choices: a garage car's tire parts, else OnlineCar::tires (0: the car's
+// own, which a disc or mod car sends as -1). False when the car has no such set.
+bool set_online_car_tires(const data::CarDatabase& db, OnlineCar& c, int type);
+// A disc, mod or garage car's parts as it races: a garage car's, a disc or mod car's own with its chosen tires. nullopt for an
+// arcade car (its variant's parts) or a car not in this database.
+std::optional<std::array<u64, 27>> online_car_parts(const data::CarDatabase& db, const OnlineCar& c);
+// Its settings with those parts: a garage car's, a disc or mod car's tune, else the parts' stock settings.
+std::optional<sim::CarSettings> online_car_settings(const data::CarDatabase& db, const OnlineCar& c);
+// Whether its settings can be changed in the lobby: a disc, mod or garage car of this database (not an arcade car).
+bool online_car_tunable(const data::CarDatabase& db, const OnlineCar& c);
+// Gives `c` settings `s` (a garage car's, else OnlineCar::tune; none when they are the parts' stock settings).
+void set_online_car_settings(const data::CarDatabase& db, OnlineCar& c, const sim::CarSettings& s);
+// Settings as text ("-3000,3500,...": every word, in the descriptor's order) and back (nullopt when malformed): a car's lobby
+// settings kept in the config.
+std::string settings_text(const sim::CarSettings& s);
+std::optional<sim::CarSettings> settings_from_text(const std::string& text);
+
 // --- Lobby car rules (docs/dev/ONLINE.md "Lobby car rules") ---
 
 // A lobby's rules. Each choice is 0 for "any car".
 struct CarRules {
     bool allow_mods = true;  // mod cars may race
-    bool stock_only = false; // no tuned garage cars (parts or settings off the stock car's)
+    bool stock_only = false; // no tuned garage cars (GtMode::tuned: GT3's own test, parts only)
     int max_ps = 0;          // power limit at the crank (PS, the car's own spec)
     int car_class = 0;       // 1..5: only that class's cars (car_class(); arcade_class_tag)
     int category = 0;        // 1 production cars, 2 race and rally cars (car +0xF1)
     int drive = 0;           // as GT3's events count it: 1 FF, 2 FR, 3 4WD, 4 MR, 5 RR
     int aspiration = 0;      // 1 NA, 2 turbo
+    bool stock_settings = false; // every car on the stock settings its parts give (no settings changed)
+    u16 tires = kAllTires;   // the tire types allowed (bit n: type n, kTireTypes)
     bool dirt_course = false; // the course is dirt: the arcade's class page refuses the road
-                              // classes there, and the rally class on road courses
+                              // classes there, and the rally class on road courses (and every car
+                              // races on dirt tires there: the tire rule does not apply)
     bool any() const {
-        return allow_mods && !stock_only && !max_ps && !car_class && !category && !drive && !aspiration;
+        return allow_mods && !stock_only && !stock_settings && !max_ps && !car_class && !category && !drive && !aspiration &&
+               (tires & kAllTires) == kAllTires;
     }
 };
 constexpr int kDriveRules = 5, kCategoryRules = 2, kAspirationRules = 2;
@@ -207,11 +290,15 @@ struct CarFacts {
     int drive = 0;        // 1 FF, 2 FR, 3 4WD, 4 MR, 5 RR (CarRules::drive); 0 = unknown
     bool turbo = false;   // turbo kit fitted (as GT3's events read it: turbo kit record +0x11)
     int category = 0;     // car +0xF1: 0 production, 1 race, 2 rally
-    bool tuned = false;   // a garage car off the stock car (GtMode::tuned)
+    bool tuned = false;   // a garage car GT3 counts as tuned (GtMode::tuned), its tires not counted (the tire rule's)
+    bool settings_changed = false; // settings off the stock ones its parts give (a garage car's, lobby settings)
+    int tires = -1;       // the tire type it races on (online_car_tires)
+    int tires_rear = -1;  // a garage car's rear set's (GT Mode can fit the rear set apart); -1 for the others
     int arcade_class = 0; // the class list it is in (arcade cars, mod cars with one); 0 = none
     float kg_per_ps = 0;  // weight per power: the spec's mass less 120 kg over its power (built)
     int weight_class = 0; // the class of that weight per power (data::class_by_weight), 1..4
-    std::string setup;    // a garage car GT Mode cannot build: why (garage_setup_problem); "" otherwise
+    std::string setup;    // a garage car (or a disc or mod car with lobby tires or settings) GT Mode cannot build: why
+                          // (garage_setup_problem); "" otherwise
     bool mod = false;     // a mod car: the descriptor names one (online_car_is_mod), or it is one in this database
 };
 // `gd` (may be null) gives the arcade class lists.

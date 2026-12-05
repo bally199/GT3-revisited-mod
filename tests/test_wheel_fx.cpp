@@ -5,9 +5,14 @@
 #include "formats/model/brake_model.h"
 #include "formats/model/car_model.h"
 #include "formats/model/gtm1.h"
+#include "formats/model/tyre_model.h"
 #include "formats/model/wheel_model.h"
+#include "formats/model/wheel_spec.h"
+#include "game/data/car_database.h"
 #include "race/wheel_fx.h"
+#include "vfs/vfs.h"
 
+#include <algorithm>
 #include <cmath>
 #include <cstring>
 
@@ -140,6 +145,59 @@ TEST(brake_parts_geometry) {
     CHECK(build_brake_parts(b, rec, false, 8.0f).meshes[0].primitives.size() == 1);
 }
 
+// A rim face in the hub frame: a square of half size `half` across the axle at `x` (car axes).
+scene::Model rim_face(float x, float half) {
+    scene::Model m;
+    scene::Mesh mesh;
+    for (int k = 0; k < 4; ++k) {
+        scene::Vertex v;
+        v.pos[0] = x, v.pos[1] = k & 1 ? half : -half, v.pos[2] = k & 2 ? half : -half;
+        mesh.vertices.push_back(v);
+    }
+    mesh.indices = {0, 1, 2, 2, 1, 3};
+    m.meshes.push_back(mesh);
+    return m;
+}
+
+TEST(brake_record_behind_rim) {
+    const BrakeParts b = BrakeParts::parse(synthetic_brake_bin());
+    BrakeRecord rec;
+    rec.caliper = -1, rec.rotor = 1, rec.radius = 0.2f, rec.offset = -0.05f;
+    const scene::Model race = rim_face(-0.08f, 0.1f); // a race rim in front of the place, as GT3 means it
+    // A left wheel's spokes 3 cm out of the hub (x -0.03): the rotor 5 cm out is in front of them,
+    // so it moves in to 3 mm behind them; a right wheel's the same with x mirrored.
+    CHECK(near(brake_record_behind_rim(b, rec, rim_face(-0.03f, 0.1f), race, false, 0.1f).offset, -0.027f));
+    CHECK(near(brake_record_behind_rim(b, rec, rim_face(0.03f, 0.1f), rim_face(0.08f, 0.1f), true, 0.1f).offset, -0.027f));
+    // Spokes outward of the rotor already: unchanged.
+    CHECK(brake_record_behind_rim(b, rec, rim_face(-0.08f, 0.1f), race, false, 0.1f).offset == -0.05f);
+    // Only where the rim covers the parts: a face crossing the rotor's disc counts inside it.
+    scene::Model slanted = rim_face(-0.03f, 0.3f);
+    slanted.meshes[0].vertices[0].pos[0] = 0.07f; // a corner at (-0.3, -0.3), outside the disc, 7 cm in
+    const float o = brake_record_behind_rim(b, rec, slanted, race, false, 0.2f).offset;
+    CHECK(o > -0.027f && o < 0.07f);
+    // A race rim that already reaches behind the place (a dish GT3 draws the parts through): only
+    // what the menus' rim reaches beyond it counts.
+    CHECK(near(brake_record_behind_rim(b, rec, rim_face(-0.03f, 0.1f), rim_face(-0.04f, 0.1f), false, 0.1f).offset, -0.04f));
+    CHECK(brake_record_behind_rim(b, rec, rim_face(-0.05f, 0.1f), rim_face(-0.04f, 0.1f), false, 0.1f).offset == -0.05f);
+    // A barrel (faces along the axle) round the rotor counts for nothing.
+    scene::Model barrel = rim_face(0, 0.1f);
+    for (size_t k = 0; k < 4; ++k) {
+        scene::Vertex& v = barrel.meshes[0].vertices[k];
+        v.pos[0] = k & 2 ? 0.09f : -0.06f, v.pos[2] = 0.15f; // y +-0.1: inside the rotor's 0.2 m disc
+    }
+    CHECK(brake_record_behind_rim(b, rec, barrel, race, false, 0.1f).offset == -0.05f);
+    // No further in than max_inward.
+    CHECK(near(brake_record_behind_rim(b, rec, rim_face(0.05f, 0.1f), race, false, 0.02f).offset, 0.02f));
+    // The caliper (5 mm outward of the rotor) clears the rim too: its square here is at radial
+    // 0.75 r +- 0.4 r towards the back (z 0.07 to 0.23), beyond a 5 cm hub but not a 10 cm one.
+    rec.caliper = 0;
+    CHECK(near(brake_record_behind_rim(b, rec, rim_face(-0.03f, 0.05f), race, false, 0.1f).offset, -0.027f));
+    CHECK(near(brake_record_behind_rim(b, rec, rim_face(-0.03f, 0.1f), race, false, 0.1f).offset, -0.022f));
+    // No rotor: the record as it is.
+    rec.rotor = 9;
+    CHECK(brake_record_behind_rim(b, rec, rim_face(0.05f, 0.1f), race, false, 0.1f).offset == -0.05f);
+}
+
 TEST(brake_glow) {
     const BrakeParts b = BrakeParts::parse(synthetic_brake_bin());
     BrakeRecord rec;
@@ -205,6 +263,86 @@ TEST(wheel_rim_blur) {
     CHECK(!race::rim_spinning_image(0.052f) && race::rim_spinning_image(0.0524f) && race::rim_spinning_image(-0.06f));
 }
 
+// Showroom wheels: the disc a spinning rim's filter mask draws, measured from the rim in the hub frame.
+TEST(wheel_rim_mask_disc) {
+    // A square face 3 cm out (x -0.03) with corners 0.1 from the axle each way, and a second mesh
+    // (a barrel) 9 cm in, moved by its transform: the radius is the corners' distance from the
+    // axle, the faces the two meshes' x.
+    scene::Model rim = rim_face(-0.03f, 0.1f);
+    scene::Model barrel = rim_face(0.04f, 0.05f);
+    barrel.meshes[0].transform[12] = 0.05f; // (column-major: x translation)
+    rim.meshes.push_back(barrel.meshes[0]);
+    const race::RimDisc d = race::rim_disc(rim);
+    CHECK(near(d.radius, std::sqrt(0.02f)));
+    CHECK(near(d.min_x, -0.03f) && near(d.max_x, 0.09f));
+    // A transform's turn moves the faces too: half a turn about y (a right wheel built turned).
+    scene::Model turned = rim_face(-0.03f, 0.1f);
+    turned.meshes[0].transform = {-1, 0, 0, 0, 0, 1, 0, 0, 0, 0, -1, 0, 0, 0, 0, 1};
+    const race::RimDisc t = race::rim_disc(turned);
+    CHECK(near(t.min_x, 0.03f) && near(t.max_x, 0.03f) && near(t.radius, std::sqrt(0.02f)));
+    // No vertices: no disc.
+    CHECK(race::rim_disc(scene::Model{}).radius == 0);
+}
+
+// The tyre's inner ring, from the race's own tyre: the outer sidewall's inner edge (radius
+// b = R - 0.75 H, at the outer face x_o), not the black disc closing the inner side to the axle.
+TEST(wheel_tyre_inner_ring) {
+    TyreShape shape;
+    shape.radius = 0.316f, shape.width = 0.205f, shape.sidewall = 0.113f;
+    const float b = shape.radius - 0.75f * shape.sidewall;
+    const float xo = -0.5f * shape.width + race_tyre_detail(0).outer_inset;
+    scene::Model tyre;
+    for (scene::Mesh& m : build_tyre(shape, race_tyre_detail(0), -1, false, 0))
+        if (m.name != "band") tyre.meshes.push_back(std::move(m));
+    const race::TyreRing ring = race::tyre_inner_ring(tyre);
+    CHECK(near(ring.radius, b, 1e-4f));
+    CHECK(near(ring.min_x, xo, 1e-4f) && near(ring.max_x, xo, 1e-4f)); // the outer side's only
+    // A symmetric tyre has its sidewall on the inner side too: a ring on each side.
+    shape.flags = 2;
+    scene::Model sym;
+    for (scene::Mesh& m : build_tyre(shape, race_tyre_detail(0), -1, false, 0))
+        if (m.name != "band") sym.meshes.push_back(std::move(m));
+    const race::TyreRing both = race::tyre_inner_ring(sym);
+    CHECK(near(both.radius, b, 1e-4f) && near(both.min_x, xo, 1e-4f) && both.max_x > 0.09f);
+    CHECK(race::tyre_inner_ring(scene::Model{}).radius == 0);
+}
+
+// The mask's shape: the disc `out` beyond the rim's face, and a sidewall from its edge to the
+// tyre's inner ring on the same side; the disc alone where the ring is on the other side.
+TEST(wheel_spin_mask_shape) {
+    race::RimDisc rim;
+    rim.radius = 0.2f, rim.min_x = -0.09f, rim.max_x = 0.05f;
+    race::TyreRing ring;
+    ring.radius = 0.21f, ring.min_x = ring.max_x = -0.07f; // outer side only (recessed 2 cm)
+    auto radius = [](const scene::Vertex& v) { return std::sqrt(v.pos[1] * v.pos[1] + v.pos[2] * v.pos[2]); };
+    const scene::Model minus = race::spin_mask_shape(rim, ring, true, 0.005f, 16);
+    CHECK(minus.meshes.size() == 1);
+    if (minus.meshes.size() != 1) return;
+    const scene::Mesh& m = minus.meshes[0];
+    CHECK(m.vertices.size() == 1 + 16 + 16);
+    CHECK(m.indices.size() == size_t(16 * 3 + 16 * 6) && m.primitives[0].index_count == m.indices.size());
+    CHECK(m.primitives[0].flags == (scene::kDoubleSided | scene::kUnlit));
+    CHECK(near(m.vertices[0].pos[0], -0.095f) && near(radius(m.vertices[0]), 0));
+    for (size_t k = 1; k <= 16; ++k) CHECK(near(m.vertices[k].pos[0], -0.095f) && near(radius(m.vertices[k]), 0.2f));
+    for (size_t k = 17; k < 33; ++k) CHECK(near(m.vertices[k].pos[0], -0.07f) && near(radius(m.vertices[k]), 0.21f));
+    // Every index in range, and the sidewall joins the disc's edge to the ring: after the disc's 16
+    // fans, quad k is edge k, ring k, ring k + 1 and edge k, ring k + 1, edge k + 1 (edge 1 + k,
+    // ring 17 + k), the last one closing on edge 0 and ring 0.
+    for (u32 i : m.indices) CHECK(i < m.vertices.size());
+    const auto quad = [&](size_t k) {
+        const u32* q = m.indices.data() + 16 * 3 + 6 * k;
+        return std::array<u32, 6>{q[0], q[1], q[2], q[3], q[4], q[5]};
+    };
+    CHECK((quad(0) == std::array<u32, 6>{1, 17, 18, 1, 18, 2}));
+    CHECK((quad(15) == std::array<u32, 6>{16, 32, 17, 16, 17, 1}));
+    // The +x face: the ring lies across the rim's middle, so the disc alone, at max_x + out.
+    const scene::Model plus = race::spin_mask_shape(rim, ring, false, 0.005f, 16);
+    CHECK(plus.meshes[0].vertices.size() == 1 + 16 && plus.meshes[0].indices.size() == size_t(16 * 3));
+    CHECK(near(plus.meshes[0].vertices[5].pos[0], 0.055f));
+    // No ring at all: the disc alone.
+    CHECK(race::spin_mask_shape(rim, race::TyreRing{}, true, 0.005f, 16).meshes[0].vertices.size() == 17);
+}
+
 // race/brake.bin on the disc, and every car's brake records within its tables.
 TEST(brake_parts_disc) {
     Disc* disc = test::test_disc();
@@ -249,4 +387,61 @@ TEST(brake_parts_disc) {
     }
     std::printf("  %zu cars, %zu with a front caliper, %zu with a spinning rim image\n", cars, with_caliper, spinning);
     CHECK(cars == 286 && with_caliper > 200 && spinning > 200);
+}
+
+// Showroom wheels (issue 345): the menus' deeper rims move the brake parts in (the GT40 race
+// car's front by over 4 cm); a race rim measured against itself never does.
+TEST(brake_parts_behind_showroom_rims_disc) {
+    Disc* disc = test::test_disc();
+    if (!disc) SKIP("needs GT3R_DISC");
+    Vfs vfs(&disc->volume());
+    data::CarDatabase db;
+    CHECK(db.load(vfs));
+    const std::optional<Bytes> bb = vfs.read("race/brake.bin");
+    CHECK(bb.has_value());
+    if (!bb) return;
+    const BrakeParts bin = BrakeParts::parse(*bb);
+    size_t cars = 0, moved = 0;
+    float most = 0;
+    std::string most_model;
+    std::vector<std::string> seen;
+    for (const data::Car& car : db.cars()) {
+        const std::string model = db.model_of(car);
+        if (std::find(seen.begin(), seen.end(), model) != seen.end()) continue;
+        seen.push_back(model);
+        const std::optional<Bytes> race = vfs.read("cars/day/" + model);
+        const std::optional<Bytes> menu = vfs.read("menu/cars/" + model);
+        if (!race || !menu || !CarFile::is_car(*race) || !CarFile::is_car(*menu)) continue;
+        const std::optional<WheelSpec> ws = wheel_spec_from_database(db, model);
+        if (!ws) continue;
+        const std::array<BrakeRecord, 2> rec = parse_brake_records(CarFile::parse(*race).info);
+        ++cars;
+        auto rims = [&](int lod, bool showroom, bool right) {
+            CarModelOptions o;
+            o.lod = lod, o.wheels = true, o.wheel_spec = ws;
+            if (showroom) o.showroom_car = *menu;
+            const char* name = right ? "wheel_fr" : "wheel_fl";
+            scene::Model rim = scene::extract(load_car_model(*race, o, model), [&](const scene::Mesh& x) { return x.name == name; });
+            const float cx = (right ? 0.5f : -0.5f) * ws->track[0], cy = ws->radius[0], cz = -0.5f * ws->wheelbase;
+            for (scene::Mesh& x : rim.meshes)
+                for (scene::Vertex& v : x.vertices) v.pos[0] -= cx, v.pos[1] -= cy, v.pos[2] -= cz;
+            return rim;
+        };
+        for (int i = 0; i < 2; ++i) { // fl, fr (the rears' rims are the same files)
+            const bool right = i == 1;
+            const float max_in = 0.5f * ws->width[0] - 0.01f;
+            const scene::Model menu_rim = rims(0, true, right), race0 = rims(0, false, right);
+            const BrakeRecord in = brake_record_behind_rim(bin, rec[0], menu_rim, race0, right, max_in);
+            CHECK(in.offset >= rec[0].offset && in.offset <= std::max(rec[0].offset, max_in));
+            // A race rim against itself never moves them.
+            CHECK(brake_record_behind_rim(bin, rec[0], race0, race0, right, max_in).offset == rec[0].offset);
+            if (in.offset == rec[0].offset) continue;
+            ++moved;
+            if (in.offset - rec[0].offset > most) most = in.offset - rec[0].offset, most_model = model;
+            if (model == "fo0007") CHECK(in.offset - rec[0].offset > 0.04f);
+        }
+    }
+    std::printf("  %zu cars: %zu front menu rims move the parts in (most %.3f m, %s)\n", cars, moved, most,
+                most_model.c_str());
+    CHECK(cars > 200 && moved > 0);
 }

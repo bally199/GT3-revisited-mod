@@ -42,6 +42,9 @@ namespace {
 
 class MoviesScreen : public Screen {
 public:
+    // (L1 / R1 and START only while a movie plays)
+    bool touch_top_row() const override { return playing_ >= 0; }
+
     void update(App& app, double) override {
         if (!loaded_) load(app);
         const MenuInput& m = app.menu();
@@ -85,28 +88,30 @@ public:
 
     void on_event(App&, const SDL_Event& e) override { xr_list_.event(e); }
 
-    void render(App&, Ui& ui) override {
+    void render(App& app, Ui& ui) override {
         xr_list_.clear();
         if (playing_ >= 0) return render_playback(ui);
+        rows_ = app.touch().fit_rows(4, Ui::kWidth - 4, 26, 12, kRows); // (above the on-screen controls)
         if (gallery_) return render_gallery(ui);
         ui.header("MOVIE THEATER", std::to_string(files_.size()) + " movies");
         if (files_.empty()) ui.text_center(150, error_.empty() ? "No movies found" : error_, colors::kBad);
         if (!error_.empty() && !files_.empty()) ui.text(10, Ui::kHeight - 44, error_, colors::kBad);
         int n = int(files_.size());
-        int first = xr_list_.first(0, sel_, kRows, ui.list_window(n, sel_, kRows));
-        xr_list_.rows(0, first, std::min(kRows, n - first), 4, Ui::kWidth - 4, 26, 12);
-        for (int i = 0; i < kRows && first + i < n; ++i) {
+        int first = xr_list_.first(0, sel_, rows_, ui.list_window(n, sel_, rows_));
+        xr_list_.rows(0, first, std::min(rows_, n - first), 4, Ui::kWidth - 4, 26, 12);
+        for (int i = 0; i < rows_ && first + i < n; ++i) {
             int idx = first + i;
             float y = 28 + i * 12.0f;
             if (idx == sel_) ui.fill(4, y - 2, Ui::kWidth - 8, 12, colors::kHighlight);
             ui.text(22, y, movie_title(files_[idx].name), colors::kText);
             ui.text_right(Ui::kWidth - 10, y, files_[idx].name, colors::kDim);
         }
-        ui.footer("Cross: play   Square: course preview stills   Triangle: back");
+        ui.footer("{Cross}: play   {Square}: course preview stills   {Triangle}: back");
     }
 
 private:
     static constexpr int kRows = 24;
+    int rows_ = kRows; // the lists' rows shown (fewer above the on-screen controls)
 
     struct MovieFile {
         std::string path, name;
@@ -169,9 +174,9 @@ private:
             ui.text_center(150, "stream/course.ipic not found", colors::kBad);
         } else {
             int n = int(entries.size());
-            int first = xr_list_.first(0, still_sel_, kRows, ui.list_window(n, still_sel_, kRows));
-            xr_list_.rows(0, first, std::min(kRows, n - first), 4, 154, 26, 12);
-            for (int i = 0; i < kRows && first + i < n; ++i) {
+            int first = xr_list_.first(0, still_sel_, rows_, ui.list_window(n, still_sel_, rows_));
+            xr_list_.rows(0, first, std::min(rows_, n - first), 4, 154, 26, 12);
+            for (int i = 0; i < rows_ && first + i < n; ++i) {
                 int idx = first + i;
                 float y = 28 + i * 12.0f;
                 if (idx == still_sel_) ui.fill(4, y - 2, 150, 12, colors::kHighlight);
@@ -197,7 +202,7 @@ private:
                 ui.text(200, 150, "cannot decode " + name, colors::kBad);
             }
         }
-        ui.footer("Up/Down: course   Square/Triangle: back to movies");
+        ui.footer("{Up/Down}: course   {Square}/{Triangle}: back to movies");
     }
 
     void render_playback(Ui& ui) {
@@ -228,7 +233,7 @@ private:
         ui.bar(10, Ui::kHeight - 30, Ui::kWidth - 190, 6, len > 0 ? float(std::min(1.0, pos / len)) : 0.0f,
                colors::kAccent);
         ui.text_right(Ui::kWidth - 10, Ui::kHeight - 31, t, colors::kDim);
-        ui.footer("Cross: pause  L1/R1: prev/next  Left/Right: volume  Square: info  Circle: stop");
+        ui.footer("{Cross}: pause  {L1}/{R1}: prev/next  {Left/Right}: volume  {Square}: info  {Circle}: stop");
     }
 
     std::vector<MovieFile> files_;
@@ -268,7 +273,10 @@ public:
                 player_.set_audio_device(app.audio().output_device_id());
                 if (opt_.loop) {
                     std::string path = path_;
-                    player_.start_loop([vfs, path] { return video::open_movie(*vfs, path); }, volume);
+                    // (keep: the Vfs, and its disc, outlive a disc opened meanwhile)
+                    player_.start_loop([vfs, keep = vfs->weak_from_this().lock(), path] {
+                        return video::open_movie(*vfs, path);
+                    }, volume);
                 } else {
                     player_.start(video::open_movie(*vfs, path_), volume);
                 }
@@ -281,6 +289,7 @@ public:
         const MenuInput& m = app.menu();
         bool skip = opt_.skippable &&
                     (m.pressed(PadButton::Cross) || m.pressed(PadButton::Start) || m.pressed(PadButton::Circle));
+        if (skip && opt_.skipped) *opt_.skipped = true;
         if (skip || (!opt_.loop && player_.finished())) finish(app);
     }
 

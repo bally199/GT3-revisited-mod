@@ -2,7 +2,10 @@
 // the file of its concern (internal.h lists them), and attach() opens the game when the GT-mode
 // control opens.
 
+#include "game/gt_mode_mods.h"
 #include "game/gt_mode_menu/internal.h"
+
+#include "game/concept_menu.h"
 
 #include "base/log.h"
 
@@ -11,7 +14,6 @@
 
 namespace gt3r::game {
 
-void install_mod_menu_patches(); // gt_mode_mods.cpp
 
 using namespace gt_menu;
 
@@ -66,6 +68,7 @@ void install_gt_mode_menu() {
         to_log_file(lines);
         return consumed;
     };
+    h.take_event_sounds = [] { return std::exchange(menu_state().event_sounds, {}); };
     h.intercept = intercept;
     h.enabled = enabled;
     h.listed = listed;
@@ -108,6 +111,7 @@ void install_gt_mode_menu() {
     h.presentation = next_presentation;
     h.resume_request = resume_request;
     menu::flow::set_gt_mode_hooks(std::move(h));
+    install_concept_menu();
 }
 
 } // namespace gt3r::game

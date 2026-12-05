@@ -30,7 +30,7 @@ struct RaceChange {
         TimeScale = 8,      // ExactRace::set_time_scale(F::raw(a))
         FlowByte = 9,       // ExactRace::set_flow_byte(a)
         Timer = 10,         // ExactRace::set_timer(a)
-        Hit = 11,           // the conductor's hit rule for car's hit of kind a, impulse F::raw(b) (hit_course_out): the
+        Hit = 11,           // the conductor's virtual 41 for car's hit of kind a, impulse F::raw(b) (hit_course_out): the
                             // course's rigid bodies (the game's pylons) touched by the car
     };
     u32 frame = 0;
@@ -43,7 +43,10 @@ struct RaceChange {
 void apply_change(ExactRace& race, const RaceChange& c);
 
 struct RaceRecord {
-    static constexpr u32 kVersion = 5; // the record's own layout (inside a replay file; versions 1 to 4 still read)
+    // The record's own layout (inside a replay file; versions 1 to 5 still read). 6: each recorder snapshot keeps its
+    // car's electric drive (Car::ev), which the car's record image does not hold. 7: up to kMaxCars cars and the made grid
+    // (RaceSetup::made_grid). 8: the made grid of today's races (MadeGrid::On); only a record that has one is written as 8.
+    static constexpr u32 kVersion = 8;
 
     // ---- the program and the course ----
     u64 program = 0;        // ProgramData::fingerprint of the program the race ran on
@@ -67,6 +70,7 @@ struct RaceRecord {
     bool effects = true;
     u32 info = 0, conductor = 0, course_addr = 0;
     u32 road_addr = 0; // (version 2)
+    MadeGrid made_grid = MadeGrid::Off; // (version 7; version 8: MadeGrid::On) RaceSetup::made_grid
     std::vector<StartEntry> entries;
     // The solo modes' recorders at the run's start (RaceSetup::recorders, version 3: the free run's best lap and ghost carried
     // from the runs before, a whole-run ghost's recording), the ghost car (RaceSetup::ghost_car) and whether its frames are the

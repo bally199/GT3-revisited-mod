@@ -10,24 +10,108 @@
 #include "race/arcade_car.h"
 #include "vfs/vfs.h"
 
+#include <map>
 #include <cmath>
+#include <cstring>
+#include <future>
 #include <mutex>
+#include <system_error>
 
 namespace gt3r::race {
 
 namespace {
 
-u64 hash_bytes(ByteSpan b) {
-    u64 h = 1469598103934665603ull;
-    for (u8 c : b) h = (h ^ c) * 1099511628211ull;
+u64 hash_bytes(ByteSpan b) { return record_hash(b); } // (RaceCourse::file_hash is the same hash)
+
+// 8 bytes a step, for the course cache's check that a file is the one it holds. Never stored, so free to differ from
+// hash_bytes (which the race records' data fingerprint keeps).
+u64 quick_hash(ByteSpan b) {
+    u64 h = 0x9E3779B97F4A7C15ull ^ u64(b.size());
+    auto mix = [&h](u64 w) {
+        w *= 0x87C37B91114253D5ull;
+        w = (w << 31) | (w >> 33);
+        h ^= w * 0x4CF5AD432745937Full;
+        h = ((h << 27) | (h >> 37)) * 5 + 0x52DCE729;
+    };
+    size_t i = 0;
+    for (; i + 8 <= b.size(); i += 8) {
+        u64 w;
+        std::memcpy(&w, b.data() + i, 8);
+        mix(w);
+    }
+    u64 tail = 0;
+    if (i < b.size()) std::memcpy(&tail, b.data() + i, b.size() - i);
+    mix(tail);
     return h;
 }
 
 std::mutex g_mutex;
 
+struct Decoded {
+    std::shared_ptr<const ex::ProgramData> data;
+    std::string error;
+};
+
+Decoded decode_program(const Bytes& core) {
+    Decoded d;
+    try {
+        d.data = std::make_shared<const ex::ProgramData>(ex::ProgramData::load(CoreImage::decode(core)));
+        const RacePhysics how = race_physics(*d.data);
+        LOG_INFO("Race: %s physics%s", race_core_name(how.core), how.own ? "" : " (this disc's own physics isn't supported yet)");
+    } catch (const std::exception& e) {
+        d.error = e.what();
+    }
+    if (!d.data) LOG_WARN("Race: exact physics unavailable: %s", d.error.c_str());
+    return d;
+}
+
+// The open disc's program data (prepare_program_data), keyed by its volume. CORE.GT3 is read from the volume, never
+// from a mod (Vfs::read), so changing mods keeps it.
+const Volume* g_prepared_volume = nullptr;
+std::shared_future<Decoded> g_prepared;
+
 } // namespace
 
+void prepare_program_data(const Vfs& vfs) {
+    std::optional<Bytes> core = vfs.read(Vfs::kProgramFile);
+    if (!core || core->empty()) return; // exact_program_data says why
+    std::shared_future<Decoded> work;
+    try {
+        work = std::async(std::launch::async, [b = std::move(*core)]() mutable {
+                   Decoded d = decode_program(b);
+                   Bytes().swap(b); // (the result is kept as long as the disc: not the program)
+                   return d;
+               }).share();
+    } catch (const std::system_error&) {
+        return; // no thread: the first race works it out
+    }
+    std::lock_guard<std::mutex> lock(g_mutex);
+    g_prepared_volume = vfs.base();
+    g_prepared = std::move(work);
+}
+
+void forget_program_data() {
+    std::shared_future<Decoded> work;
+    {
+        std::lock_guard<std::mutex> lock(g_mutex);
+        work = std::move(g_prepared);
+        g_prepared_volume = nullptr;
+    }
+    if (work.valid()) work.wait();
+}
+
 std::shared_ptr<const ex::ProgramData> exact_program_data(const Vfs& vfs, std::string* error) {
+    std::shared_future<Decoded> prepared;
+    {
+        std::lock_guard<std::mutex> lock(g_mutex);
+        if (g_prepared.valid() && g_prepared_volume == vfs.base()) prepared = g_prepared;
+    }
+    if (prepared.valid()) {
+        const Decoded& d = prepared.get();
+        if (!d.data && error) *error = d.error;
+        return d.data;
+    }
+    // Without one (a Vfs of no opened disc: the tests), or with no thread: worked out here, once per program.
     static u64 key = 0;
     static std::shared_ptr<const ex::ProgramData> data;
     static std::string err;
@@ -40,25 +124,40 @@ std::shared_ptr<const ex::ProgramData> exact_program_data(const Vfs& vfs, std::s
     const u64 k = hash_bytes(*core);
     if (k != key) {
         key = k;
-        data.reset();
-        err.clear();
-        try {
-            data = std::make_shared<const ex::ProgramData>(ex::ProgramData::load(CoreImage::decode(*core)));
-            const RacePhysics how = race_physics(*data);
-            LOG_INFO("Race: %s physics%s", race_core_name(how.core), how.own ? "" : " (this disc's own physics isn't supported yet)");
-        } catch (const std::exception& e) {
-            err = e.what();
-        }
-        if (!data) LOG_WARN("Race: exact physics unavailable: %s", err.c_str());
+        Decoded d = decode_program(*core);
+        data = std::move(d.data);
+        err = std::move(d.error);
     }
     if (!data && error) *error = err;
     return data;
 }
 
+std::shared_ptr<const ex::ProgramData> record_program_data(const std::shared_ptr<const ex::ProgramData>& d, u64 program) {
+    if (!d) return nullptr;
+    if (program == d->fingerprint()) return d;
+    if (!d->changed()) return nullptr;
+    auto shared = std::make_shared<const ex::ProgramData>(d->gt3_tables());
+    return program == shared->fingerprint() ? shared : nullptr;
+}
+
 RacePhysics race_physics(const ex::ProgramData& d) {
-    // GT3's releases race on GT3's core; any other program (another build, another game on the engine) too, with GT3's
-    // tables and NTSC-U's rules where its own are not recognised, until it has a core of its own (chosen here).
+    // GT3's releases and builds of its code race on GT3's core; any other program (another game on the engine) too, with
+    // GT3's tables and its nearest release's rules where its own are not recognised, until it has a core of its own
+    // (chosen here).
     return {RaceCore::Gt3, d.known()};
+}
+
+std::optional<sim::Program> online_rules(const ex::ProgramData& d) {
+    if (sim::concept_program(d.program())) return std::nullopt;
+    return sim::Program::NtscU;
+}
+
+ex::ProgramData online_program_data(const ex::ProgramData& d) {
+    const std::optional<sim::Program> rules = online_rules(d);
+    if (!rules) return d;
+    ex::ProgramData out = d.gt3_tables();
+    out.set_behaviour({*rules, 60});
+    return out;
 }
 
 const char* race_core_name(RaceCore c) {
@@ -69,14 +168,16 @@ const char* race_core_name(RaceCore c) {
 }
 
 std::shared_ptr<const ex::RaceCourse> exact_course(ByteSpan file, const std::string& label, const ex::ProgramData& d) {
-    static u64 key = 0;
+    static u64 key = 0, key_program = 0;
     static const ex::ProgramData* key_data = nullptr;
     static std::shared_ptr<const ex::RaceCourse> course;
     std::lock_guard<std::mutex> lock(g_mutex);
-    const u64 k = hash_bytes(file) ^ hash_bytes(ByteSpan(reinterpret_cast<const u8*>(label.data()), label.size()));
-    if (k != key || key_data != &d || !course) {
+    const u64 k = quick_hash(file) ^ hash_bytes(ByteSpan(reinterpret_cast<const u8*>(label.data()), label.size()));
+    // (and the program by its fingerprint: another disc's program data may be made where a closed one's was)
+    const u64 program = d.fingerprint();
+    if (k != key || key_data != &d || key_program != program || !course) {
         course = ex::RaceCourse::load(file, d);
-        key = k, key_data = &d;
+        key = k, key_data = &d, key_program = program;
     }
     return course;
 }
@@ -94,35 +195,7 @@ std::string exact_base_car(const data::CarDatabase& db, const std::string& label
     return {};
 }
 
-namespace {
-
-// An electric mod car on the exact core: its donor car's engine (the exact core has no EV drive yet): the donor's stock
-// engine, engine parts, drivetrain and gearbox records, and their settings words (the gear ratios, final drive and slider,
-// the front torque split, the turbo's).
-ex::Equipment donor_powertrain(const data::CarDatabase& db, const data::ModCar& m, ex::Equipment eq) {
-    const data::Car* donor = db.car(m.donor);
-    if (!donor) return eq;
-    const ex::Equipment d = ex::stock_equipment(db, m.donor, donor->parts);
-    using T = data::TableId;
-    for (T t : {T::Engine, T::PortPolish, T::EngineBalance, T::Displacement, T::Computer, T::NaTune, T::TurbineKit, T::Drivetrain,
-                T::Flywheel, T::Clutch, T::PropellerShaft, T::Gear, T::Intercooler, T::Muffler})
-        eq.part[size_t(t)] = d.part[size_t(t)];
-    auto word = [&](u32 off) { eq.setting[(off - 0xF0) / 4] = d.setting[(off - 0xF0) / 4]; };
-    for (u32 off = 0xF0; off <= 0x118; off += 4) word(off); // the gears, final drive, slider and front torque
-    for (u32 off = 0x12C; off < 0x144; off += 4) word(off); // the turbo's
-    return eq;
-}
-
-} // namespace
-
 std::optional<ex::Equipment> exact_equipment(const data::CarDatabase& db, const ExactCarSource& src, std::string* error) {
-    std::optional<ex::Equipment> eq = exact_equipment_as_built(db, src, error);
-    if (eq)
-        if (const data::ModCar* m = db.mod_car(exact_base_car(db, src.label)); m && m->electric) eq = donor_powertrain(db, *m, *eq);
-    return eq;
-}
-
-std::optional<ex::Equipment> exact_equipment_as_built(const data::CarDatabase& db, const ExactCarSource& src, std::string* error) {
     const std::string& label = src.label;
     if (src.parts) { // a garage car / a recorded car: its own parts and settings
         const std::string base = exact_base_car(db, label);
@@ -130,11 +203,18 @@ std::optional<ex::Equipment> exact_equipment_as_built(const data::CarDatabase& d
             if (error) *error = "unknown car " + label;
             return std::nullopt;
         }
-        if (src.settings) return ex::make_equipment(db, base, *src.parts, *src.settings);
+        if (src.settings) {
+            ex::Equipment eq = ex::make_equipment(db, base, *src.parts, *src.settings);
+            // A garage car made from an arcade row (Gran Turismo Concept keeps one per class entry, concept §10) carries
+            // the row's engine output factor (the row's +0x10A, EQ +0x1B8: 0x2361D8), which the settings do not hold.
+            for (const data::CarVariant& a : db.arcade_cars())
+                if (a.label == label && a.bytes.size() >= 0x10C) eq.setting[(0x1B8 - 0xF0) / 4] = rd16(a.bytes, 0x10A);
+            return eq;
+        }
         return ex::stock_equipment(db, base, *src.parts);
     }
-    // As the race entries are built: an event's entry (table 31) from its record, as the race information builds it;
-    // else an arcade car (table 35, which the set-car looks up first); else the car (table 30) with its own parts.
+    // As the race entries are built: an event's entry (table 31) from its record, as the race information builds it (0x238550);
+    // else an arcade car (table 35, which the set-car looks up first: 0x231DB0); else the car (table 30) with its own parts.
     if (const data::CarVariant* v = db.variant(label)) return ex::variant_equipment(db, *v);
     for (const data::CarVariant& a : db.arcade_cars()) {
         if (a.label != label && a.label != "_" + label) continue;
@@ -163,7 +243,12 @@ ExactCarSource exact_online_source(const data::CarDatabase& db, const game::Onli
         return {c.car, c.parts, c.settings};
     }
     if (c.kind == K::Arcade)
-        if (std::optional<ArcadeCar> ac = arcade_car(db, c.arcade, 0, course)) return {ac->label, std::nullopt, std::nullopt, ac->stage};
+        if (std::optional<ArcadeCar> ac = arcade_car_on(db, c.arcade, c.tires >= 0 ? c.tires : 10, course))
+            return {ac->label, std::nullopt, std::nullopt, ac->stage};
+    // A disc or mod car with the lobby's tires or settings: its parts with those tires, and those settings.
+    if (c.tires >= 0 || c.tune)
+        if (std::optional<std::array<u64, 27>> parts = game::online_car_parts(db, c))
+            if (std::optional<sim::CarSettings> settings = game::online_car_settings(db, c)) return {c.car, parts, settings};
     ExactCarSource s;
     s.label = c.car;
     return s;
@@ -174,16 +259,34 @@ u8 exact_course_category(const data::CarDatabase& db, const std::string& course)
     return r && r->size() >= 9 ? ex::race_course_category(*r) : 0; // (the database's course records are 9 bytes or more)
 }
 
-u64 exact_data_fingerprint(const data::CarDatabase& db, std::span<const ex::StartEntry> entries, ByteSpan course_file) {
-    u64 h = hash_bytes(course_file);
+namespace {
+// Mixed into the fingerprint for an electric mod car on the electric drive. Change it when the drive changes how such a
+// car races, so replays recorded with the old drive are refused rather than played differently.
+constexpr u64 kElectricDriveVersion = 0xE1EC7D01;
+} // namespace
+
+u64 exact_data_fingerprint(const data::CarDatabase& db, std::span<const ex::StartEntry> entries, ByteSpan course_file,
+                           const std::shared_ptr<const ex::RaceCourse>& course) {
+    u64 h = course ? course->file_hash : hash_bytes(course_file);
+    std::map<const ByteSpan*, u64> hashed; // (cars share most of their parts' records)
     auto mix = [&](data::TableId t, u64 id) {
         const ByteSpan* r = id ? db.record(t, id) : nullptr;
-        const u64 v = r ? hash_bytes(*r) : 0;
+        u64 v = 0;
+        if (r) {
+            const auto [it, fresh] = hashed.try_emplace(r);
+            if (fresh) it->second = hash_bytes(*r);
+            v = it->second;
+        }
         h = (h ^ v) * 1099511628211ull;
         return r;
     };
     for (const ex::StartEntry& e : entries) {
         mix(data::TableId::Car, e.eq.car);
+        // An electric mod car's drive is not in its records: its regen and the drive's version, so a build without the
+        // drive, or with another one, refuses the race instead of running it differently.
+        if (const ex::ElectricDrive d = ex::electric_drive(&db, e.eq); d.on)
+            for (u64 v : {kElectricDriveVersion, u64(d.regen_torque.bits), u64(d.regen_power.bits)})
+                h = (h ^ v) * 1099511628211ull;
         for (size_t t = 0; t < e.eq.part.size(); ++t) {
             const ByteSpan* r = mix(data::TableId(t), e.eq.part[t]);
             if (r && (t == size_t(data::TableId::FrontTire) || t == size_t(data::TableId::RearTire)) && r->size() >= 0x58) {

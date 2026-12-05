@@ -20,6 +20,11 @@ checkout supplies both SDL's Java glue (`org.libsdl.app`) and the native
 library, so the two always match. The engine's root `CMakeLists.txt` builds
 `libmain.so`, which `GT3Activity` loads.
 
+It applies one change to SDL, `sdl-pipeline-cache.patch`: the Vulkan device
+keeps the pipelines it builds in a file in the user data folder
+(`vulkan_pipelines.cache`), so later starts skip building them again. A file
+from another GPU or driver version is not used.
+
 ## Using it
 
 1. Copy your GT3 `.iso` or `.chd` to the device (or keep it on an SD card or USB drive). Create the CHD from the ISO with `chdman createdvd`.
@@ -32,7 +37,7 @@ library, so the two always match. The engine's root `CMakeLists.txt` builds
 
 The Android back button acts as Triangle (back). Without a controller,
 on-screen touch controls appear: a D-pad and face buttons in menus, and a
-steering zone (drag, or tilt with `[touch] steering = tilt`), pressure
+Left / Right steering buttons (or drag / tilt with `[touch] steering`), pressure
 pedals and shift buttons while racing. They hide when a controller is used.
 See [docs/INPUT.md](../docs/INPUT.md#touch-controls-phones-and-tablets).
 **Settings → Controls → Phone vibration** (off by default) sends player 1's

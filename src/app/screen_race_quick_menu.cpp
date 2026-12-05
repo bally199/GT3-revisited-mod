@@ -32,15 +32,12 @@ void RaceScreen::start_free_run(App& app) {
     free_run_ = true;
     quick_ = prerace_ = false;
     race_mode_ = false;
-    int laps = race_laps_;
-    build_vehicle(app);
     race_laps_ = 0;
-    free_run_laps_ = laps;
     restart();
 }
 
 void RaceScreen::end_free_run(App& app) {
-    // The practice's end (GT race, championship): every car's best lap of it for the list; the grid by them
+    // The practice's end (GT race 0x133164, championship 0x133B00): every car's best lap of it for the list; the grid by them
     // when the player set one (else the grid stays); each entry's best lap carried into the next practice (race information
     // + entry 0x11D8, laps without a course-out: the min of what it had and this practice's).
     if (solo_field_) {
@@ -58,9 +55,6 @@ void RaceScreen::end_free_run(App& app) {
     }
     free_run_ = false;
     race_mode_ = true;
-    build_vehicle(app);
-    race_laps_ = free_run_laps_;
-    if (field_) field_->set_laps(race_laps_);
     restart();
     open_prerace_menu(app);
 }
@@ -72,6 +66,12 @@ void RaceScreen::end_free_run(App& app) {
 // free run); the arcade race and 2P battle run first.
 std::string RaceScreen::quick_menu_layout(bool before) const {
     const menu::flow::GameRequest& rq = launch_.request;
+    // A Concept disc's own menus (concept §9.1, §9.5): the course license's, with or without the pace car, and
+    // the single race's, which opens before the race too (its driver's loop starts with the menu).
+    if (concept_menus()) {
+        if (!license_event_.empty()) return rq.lead_car ? "concept_qm_license_lead1.pmb" : "concept_qm_license1.pmb";
+        if (rq.mode == "single_race") return "concept_qm_arc_single1.pmb";
+    }
     if (!license_event_.empty()) return "qm_gt_license1.pmb";
     if (two_player_) return "qm_arc_2p_result1.pmb";
     if (from_menu_ && rq.mode == "go_machine_test")
@@ -87,8 +87,14 @@ std::string RaceScreen::quick_menu_layout(bool before) const {
 // Whether this run opens with its quick menu (quick_menu_layout(true)).
 bool RaceScreen::menu_before_run() const {
     const std::string& m = launch_.request.mode;
+    if (m == "single_race" && concept_menus()) return true;
     return m == "go_race" || m == "go_machine_test" || m == "go_license" || m == "go_free_run" ||
            m == "time_trial" || m == "free_run";
+}
+
+// The race was asked for by a Gran Turismo Concept disc's menus: its drivers' quick menus.
+bool RaceScreen::concept_menus() const {
+    return from_menu_ && !launch_.request.practice && app_->vfs()->region().game == GameKind::Concept;
 }
 
 // Licence quick menu: the test's name, target times and description panel, and the
@@ -98,6 +104,8 @@ void RaceScreen::fill_license_menu(App& app) {
     quick_menu_.set_text("qm_license_name", license_title(license_event_));
     std::string page = license_event_;
     for (char& c : page) c = char(std::tolower(static_cast<unsigned char>(c)));
+    // Concept's briefing pages are lc000000 .. lc000009 in every release, by the test's number (the code's last digit).
+    if (concept_menus() && !page.empty()) page = std::string("lc00000") + page.back();
     quick_menu_.add_page_layout(*app.vfs(), app.renderer(), page, lang_); // the test's description panel
     static const char* const kW[] = {"qm_license_time_gold", "qm_license_time_silver", "qm_license_time_bronz"};
     for (int i = 0; i < 3; ++i)
@@ -223,10 +231,10 @@ void RaceScreen::fill_top3() {
     }
 }
 
-// Championship quick menus (qm_gt_event_champ, qm_gt_result_champ): qm_session_num =
+// Championship quick menus (qm_gt_event_champ, qm_gt_result_champ): qm_session_num (0x12D720) =
 // SHORTMENU_SESSION_BRFORE + the round number + SHORTMENU_SESSION_AFTER ("%s%d%s", US "#1 Race";
 // an empty value keeps the program's default), the same in the round's result menu. `rows` (the pre-race list):
-// each car's points so far, "%d %s" with POINT_SINGLE under 2, else POINT_PLURAL ("0 pt",
+// each car's points so far, "%d %s" with POINT_SINGLE under 2, else POINT_PLURAL (0x12D328: "0 pt",
 // "10 pts"); the result menu's list is the finishing order with times only.
 void RaceScreen::fill_championship(std::vector<ResultRow>* rows) {
     if (!championship()) return;
@@ -270,8 +278,8 @@ void RaceScreen::open_prerace_menu(App& app) {
         return;
     }
     // The entry list in grid order (the capture of GT3's RACE MENU): every car, no times before a free practice ("no time"),
-    // each car's best lap of the last one after it (a GT race's; a championship round's keeps none,
-    // the entrants by grid slot with their points).
+    // each car's best lap of the last one after it (a GT race's, fn_0012F160; a championship round's keeps none,
+    // fn_0012F290: the entrants by grid slot with their points).
     if (field_) {
         std::vector<ResultRow> rows = result_rows();
         for (ResultRow& r : rows) r.time = kNoTimeText;
@@ -283,7 +291,7 @@ void RaceScreen::open_prerace_menu(App& app) {
         prerace_rows_ = rows;
         quick_menu_.set_rows(std::move(rows));
     }
-    // "%d %s" with the realtime text's Lap (under 2) or Laps, in every qm_laps widget
+    // "%d %s" with the realtime text's Lap (under 2) or Laps (0x12D450), in every qm_laps widget
     // (the championship layout has a shadow copy).
     if (race_laps_ > 0)
         quick_menu_.set_class_text("qm_laps", std::to_string(race_laps_) + " " +
@@ -333,15 +341,20 @@ void RaceScreen::update_quick_menu(App& app, double dt) {
     if (ghost_ask_ && quick_menu_.on_root() && quick_menu_.open_page("ghost_dlg")) ghost_ask_ = false;
     QuickMenu::Choice choice = quick_menu_.update(menu_keys(app.input().pad(0)), dt);
     for (const std::string& se : quick_menu_.take_sounds()) quick_sounds_.play(app.audio().voices(), se);
-    if (!preset_.qm.empty() && quick_menu_.focus(preset_.qm)) { // scripted (screenshots)
-        if (quick_menu_.item_enabled(preset_.qm)) {
-            choice = {preset_.qm, "root", quick_menu_.action(preset_.qm)};
+    bool scripted_choice = false;
+    // Scripted (screenshots, tests): GT3R_RACE qm=<item>, or items joined by '+', one for each time the menu opens.
+    const size_t plus = preset_.qm.find('+');
+    const std::string qm = preset_.qm.substr(0, plus);
+    preset_.qm = plus == std::string::npos ? std::string() : preset_.qm.substr(plus + 1);
+    if (!qm.empty() && quick_menu_.focus(qm)) {
+        if (quick_menu_.item_enabled(qm)) {
+            choice = {qm, "root", quick_menu_.action(qm)};
+            scripted_choice = true;
         } else { // refused as a confirm on it would be (menus §11)
             quick_sounds_.play(app.audio().voices(), "disable");
-            LOG_INFO("Quick menu: %s is disabled", preset_.qm.c_str());
+            LOG_INFO("Quick menu: %s is disabled", qm.c_str());
         }
     }
-    preset_.qm.clear();
     if (choice.empty()) return;
     const std::string& a = choice.item;
     const QmAction act = quick_menu_action(choice.action);
@@ -363,7 +376,14 @@ void RaceScreen::update_quick_menu(App& app, double dt) {
     case QmAction::Start:
         quick_ = false;
         prerace_ = false;
+        if (scripted_choice && preset_.retry >= 0 && preset_.scripted_starts++ > 0) preset_.autodrive = false, preset_.script.clear();
         restart();
+        if (scripted_choice) { // (tests: the run the script started; GT3R_RACE retry= the runs after the first)
+            const double w = preset_.retry >= 0 && preset_.scripted_starts > 1 ? preset_.retry : preset_.warp;
+            if (w > 0) warp(app, w);
+            if (preset_.retry >= 0 && preset_.scripted_starts > 1 && preset_.cam >= 0) // (the replay left its own view)
+                camera_.set_mode(CameraMode(std::clamp(preset_.cam, 0, int(CameraMode::Count) - 1)));
+        }
         break;
     case QmAction::FreeRun: start_free_run(app); break;
     case QmAction::Replay:
@@ -422,6 +442,13 @@ void RaceScreen::update_quick_menu(App& app, double dt) {
             setting_pending_ = true;
             return;
         }
+        // A Concept disc's single race and free run (concept §10): its settings menu for the garage car in the race.
+        if (concept_menus() && launch_.request.car_parts) {
+            music_.stop(app.audio());
+            app.push(make_gt_setting_screen(launch_.request.race_code));
+            setting_pending_ = true;
+            return;
+        }
         panel_ = Panel::Settings;
         panel_sel_ = 0;
         break;
@@ -457,7 +484,10 @@ std::vector<OptionRow> RaceScreen::option_rows() const {
     std::vector<OptionRow> rows;
     rows.push_back({"Transmission", controls_.config().automatic ? "AT" : "MT"});
     if (panel_ == Panel::Settings) return rows;
-    rows.push_back({"Camera", camera_mode_name(drive_camera_)});
+    const CustomCamera* custom = drive_camera_ == CameraMode::Custom
+                                     ? find_custom_camera(camera_.custom_cameras(), camera_.custom_id())
+                                     : nullptr;
+    rows.push_back({"Camera", custom ? custom->name : camera_mode_name(drive_camera_)});
     rows.push_back({"Music", music_on_ ? "ON" : "OFF"});
     rows.push_back({"Vibration", rumble_on_ ? "ON" : "OFF"});
     rows.push_back({"Display", preset_.hud ? "ON" : "OFF"});
@@ -468,9 +498,16 @@ std::vector<OptionRow> RaceScreen::option_rows() const {
 void RaceScreen::change_option(App& app, int row, int dir) {
     switch (row) {
     case 0: controls_.config().automatic = !controls_.config().automatic; break;
-    case 1: {
-        int n = int(CameraMode::Tv); // drive cameras: Chase .. Orbit
-        drive_camera_ = CameraMode((int(drive_camera_) + dir + n) % n);
+    case 1: { // drive cameras: Chase .. Orbit, then the player's own
+        std::vector<std::pair<CameraMode, int>> views;
+        for (int m = 0; m < int(CameraMode::Tv); ++m) views.emplace_back(CameraMode(m), 0);
+        for (const CustomCamera& c : camera_.custom_cameras()) views.emplace_back(CameraMode::Custom, c.id);
+        const std::pair<CameraMode, int> now{drive_camera_, drive_camera_ == CameraMode::Custom ? camera_.custom_id() : 0};
+        const int n = int(views.size());
+        int i = int(std::find(views.begin(), views.end(), now) - views.begin());
+        i = i < n ? (i + dir + n) % n : 0;
+        drive_camera_ = views[size_t(i)].first;
+        if (drive_camera_ == CameraMode::Custom) camera_.set_custom_id(views[size_t(i)].second);
         if (!replaying_) camera_.set_mode(drive_camera_);
         break;
     }

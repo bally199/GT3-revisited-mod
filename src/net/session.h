@@ -24,6 +24,7 @@
 #include "net/rendezvous.h"
 #include "net/socket.h"
 
+#include <array>
 #include <atomic>
 #include <deque>
 #include <mutex>
@@ -43,6 +44,7 @@ struct Player {
     u8 paint = 0;
     bool ready = false, loaded = false;
     u16 ping_ms = 0;                    // the host's round trip to this player
+    u8 caps = 0;                        // host: what the player's game supports (kCap*, from its Hello; 0 for older games)
     std::vector<std::string> endpoints; // where peers can reach it: as the host sees it, then its LAN addresses
 };
 
@@ -58,6 +60,19 @@ struct Settings {
     // category (1 production, 2 race and rally), the drivetrain (1 FF, 2 FR, 3 4WD, 4 MR, 5 RR)
     // and the aspiration (1 NA, 2 turbo).
     u8 car_class = 0, category = 0, drive = 0, aspiration = 0;
+    u16 tires = 0x0FFF;     // the tire types allowed (game::CarRules::tires; bit n: type n)
+    bool tire_wear = false; // the race wears tires (the i.LINK battle's tyre wear setting)
+    bool stock_settings = false; // game::CarRules::stock_settings
+    // CPU cars on the grid's empty places (docs/dev/ONLINE.md "CPU cars"), pole first; car k races as id kCpuId + k, its car
+    // the host's CarInfo for that id. The host runs them. `cpu_place`: how many of them start ahead of the players.
+    struct CpuCar {
+        u8 paint = 0;
+        u8 skill = 1;                 // the lobby's skill (0 Easy .. 3 Professional), for the lobby's pages
+        std::array<u8, 16> driver{};  // the driver overrides the skill gives on the host's disc (sim::exact::DriverOverrides)
+        bool operator==(const CpuCar&) const = default;
+    };
+    std::vector<CpuCar> cpu;
+    u8 cpu_place = 0;
 };
 
 // How this player reaches another one.
@@ -89,6 +104,9 @@ std::string protocol_mismatch(u16 theirs);
 
 // The relay server refused us because this game is older than its min_online
 // (docs/dev/ONLINE.md "Versions and updates").
+// The host's refusal of a player whose disc does not match its own.
+std::string disc_mismatch(const OnlineDisc& host, const OnlineDisc& theirs);
+
 struct UpdateRequired {
     GameVersion latest; // 0.0.0: not told
     std::string url;    // the release page ("" if the server has none)
@@ -104,7 +122,7 @@ struct Event {
         CarInfo,      // player: their car descriptor changed (car_info(player))
         PackageDone,  // text = package hash: downloaded and verified (take_package)
         PackageFailed,// text = package hash, course = reason
-        Contact,      // player = who hit us: contact (point / impulse on our car)
+        Contact,      // player = who hit target (us; host: also one of our CPU cars): contact (point / impulse on target)
         Flag,         // host: player = suspect, flag (kind, value, reporter)
         Load,         // load the race: course, laps, grid (player ids, pole first)
         Go,           // the countdown starts at start_at_ms (now_ms() clock; race_start_ms() refines it)
@@ -117,6 +135,7 @@ struct Event {
     Kind kind = Kind::Roster;
     std::string text;
     u8 player = 0;
+    u8 target = 0; // Contact: the car hit
     double time = 0, best = -1;
     std::string course;
     int laps = 0;
@@ -154,8 +173,17 @@ public:
     // Set when the relay server answered UpdateRequired (the session then ends with Disconnected /
     // Rejected, or, at a race start, a Queue event); kept after it closed until the next start.
     const std::optional<UpdateRequired>& update_required() const { return update_required_; }
-    // Tests: play as another game version (default: this build's).
+    // Play as another game version (default: this build's): tests, and another app on the engine (with
+    // set_game_tag: its own version, which players then need the same of for direct-IP sessions).
     void set_game_version(const GameVersion& v) { version_ = v; }
+    // Another app on the engine that shares relay servers (docs/dev/ONLINE.md "Other games on one relay"): every
+    // request to the relay ends with this game tag, so the relay holds it to that game's versions. The requests'
+    // header then carries the engine's own version (this_game_version(): what a relay without games checks).
+    void set_game_tag(std::optional<GameTag> tag) { tag_ = std::move(tag); }
+    // This machine's disc (default: a Gran Turismo 3 release); set it before host / join.
+    void set_disc(OnlineDisc d) { disc_ = std::move(d); }
+    // Tests: play as a game that supports only `caps` (kCap*; 0 = a game from before them).
+    void set_caps(u8 caps) { caps_ = caps; }
     bool via_server() const { return server_.valid(); }
 
     void close(); // tells the others (best effort)
@@ -188,6 +216,10 @@ public:
     // Our car descriptor (game::OnlineCar, opaque here; at most 1 KB), sent to everyone.
     void set_car_info(const Bytes& info);
     const Bytes* car_info(u8 id) const; // nullptr until that player sent one
+    // What our car's descriptor does not carry (game::OnlineCarExtra, opaque here; at most 512 bytes): Msg::CarExtra,
+    // which older games ignore. Its arrival is a CarInfo event too.
+    void set_car_extra(const Bytes& extra);
+    const Bytes* car_extra(u8 id) const; // nullptr until that player sent one
     void set_car(const std::string& car, u8 paint);
     void set_ready(bool ready);
     void set_settings(const Settings& s); // host
@@ -216,8 +248,13 @@ public:
     const Download* download(const std::string& hash) const;
     std::optional<Bytes> take_package(const std::string& hash); // a finished download (once)
 
+    // Host: CPU car k's descriptor (game::OnlineCar), sent to everyone as id kCpuId + k (car_info gives it back).
+    void set_cpu_car_info(int k, const Bytes& info);
+
     // Race.
     void send_state(const CarSnapshot& s);
+    // Host: one of our CPU cars' states (s.player its id), to every client.
+    void send_cpu_state(const CarSnapshot& s);
     struct Remote {
         CarSnapshot snap;
         double recv_ms = 0;
@@ -225,9 +262,11 @@ public:
     };
     const Remote* remote(u8 id) const; // nullptr until a state arrived
     void send_finish(double race_time, double best_lap);
+    void send_cpu_finish(u8 id, double race_time, double best_lap); // host: a CPU car's
     void retire(); // leaving the race (the session stays)
-    // A hit our machine saw between our car and player `target`'s: the impulse their car felt.
-    void send_contact(u8 target, const Event::Hit& hit);
+    // A hit our machine saw between our car (host: or our CPU car `from`) and car `target` (a player's, or the host's CPU
+    // car): the impulse their car felt.
+    void send_contact(u8 target, const Event::Hit& hit, int from = -1);
     // A plausibility check our machine flagged about another player's car (sent to the host).
     void report_flag(u8 suspect, FlagKind kind, float value);
     // Host: removes a player from the session (they are told why).
@@ -268,7 +307,8 @@ private:
     bool alive(const Conn* c) const;
     void handle_server(Rv type, Reader& r);
     void server_tick(double now);
-    void send_server(Writer w) { // a request: padded (the server ignores short ones)
+    void send_server(Writer w) { // a request: the game tag, padded (the server ignores short ones)
+        if (tag_) put_game_tag(w, *tag_);
         rv_pad(w);
         sock_.send_to(server_, w.data);
     }
@@ -294,10 +334,15 @@ private:
     bool direct_pair(u8 a, u8 b) const; // host: both report a direct link
     Writer roster_msg() const;
     Writer settings_msg() const;
+    Writer hello_msg(const std::string& name, const std::string& car, u8 paint) const; // a joining client's Hello
     Player* player_mut(u8 id);
 
     UdpSocket sock_;
     GameVersion version_ = this_game_version();
+    std::optional<GameTag> tag_;
+    const GameVersion& relay_version() const { return tag_ ? this_game_version() : version_; } // requests' header
+    OnlineDisc disc_;
+    u8 caps_ = kCaps; // sent in Hello
     std::optional<UpdateRequired> update_required_;
     // Receive thread: datagrams are read and timestamped the moment they arrive (not when the
     // game loop next polls), so round trips and clock offsets measure the network only.
@@ -340,6 +385,7 @@ private:
     std::vector<Player> players_;
     std::map<u8, Remote> remotes_;
     std::map<u8, Bytes> car_info_; // per player (survives roster updates)
+    std::map<u8, Bytes> car_extra_; // per player, as car_info_
     std::vector<FlagRecord> flag_log_;
     void log_flag(const Event& e);
     struct Incoming {
@@ -356,6 +402,8 @@ private:
     void package_finished(const std::string& hash, bool ok, const std::string& why);
     void pump_transfers(Conn& c);
     Bytes my_car_info_;
+    Bytes my_car_extra_;
+    void send_car_extra(Conn* to, u8 id, const Bytes& extra);
     void send_car_info(Conn* to, u8 id, const Bytes& info); // host: to one client, or everyone (nullptr)
     std::map<u8, Punch> punches_;         // client: per other client
     std::set<std::pair<u8, u8>> links_;   // host: (reporter, peer) own links (direct or a relay server channel)

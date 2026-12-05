@@ -85,9 +85,11 @@ void draw_text_debug_font(SDL_Renderer* r, const TextDrawRequest& req) {
     SDL_GetRenderScale(r, &osx, &osy);
     SDL_SetRenderScale(r, gx * osx, gy * osy);
     SDL_SetRenderDrawColorFloat(r, req.color.r, req.color.g, req.color.b, req.color.a);
+    // (font_inset: the name's pixel size stands in for the game font's size byte.)
+    const float inset = req.font_inset && col != 1 ? fs.size * 0.5f * req.scale_x : 0.0f;
     for (size_t i = 0; i < lines.size(); ++i) {
         float w = lines[i].size() * 8 * gx;
-        float left = col == 0 ? b.x : col == 1 ? b.x + (b.w - w) / 2 : b.x + b.w - w;
+        float left = col == 0 ? b.x + inset : col == 1 ? b.x + (b.w - w) / 2 : b.x + b.w - w - inset;
         float y = top + i * line_h;
         SDL_RenderDebugText(r, left / gx, y / gy, lines[i].c_str());
     }
@@ -490,6 +492,14 @@ void MenuRenderer::draw_elements(const std::vector<ElementDraw>& list, const Ren
             if (!SDL_GetRectIntersection(&c, &base, &both)) continue;
             SDL_SetRenderClipRect(r_, &both);
         }
+        if (d.kind == ElementDraw::Kind::Blur) {
+            if (blur_ && d.level > 0) {
+                blur_(r_, d.level);
+                SDL_SetRenderClipRect(r_, &clip); // (the target may have changed)
+                SDL_SetRenderDrawBlendMode(r_, SDL_BLENDMODE_BLEND);
+            }
+            continue;
+        }
         if (!s) art_since = true;
         if (d.kind != ElementDraw::Kind::Element) draw_effect(d, to, s);
         else if (d.element) {
@@ -632,6 +642,7 @@ void MenuRenderer::draw_element(const Element& e, std::vector<SDL_Texture*>& tex
         req.box = {left + t.text_dx * sx, top, right - left, bottom - top};
         req.scale_x = sx * t.scale;
         req.scale_y = sy * t.scale;
+        req.font_inset = t.font_inset;
         SDL_FColor tc = text_fcolor(e.text->color);
         if (t.has_text_color) tc = {t.text_color.r, t.text_color.g, t.text_color.b, tc.a};
         req.color = modulate(tc);
@@ -653,8 +664,24 @@ void MenuRenderer::draw_element(const Element& e, std::vector<SDL_Texture*>& tex
 }
 
 void MenuRenderer::draw_effect(const ElementDraw& t, const SDL_FRect& dst, bool fine) {
-    if (!t.has_box && !t.element) return;
     const float sx = dst.w / kMenuWidth, sy = dst.h / kMenuHeight;
+    if (t.kind == ElementDraw::Kind::Quad) {
+        SDL_FColor col{t.fill.r, t.fill.g, t.fill.b, t.fill.a * t.alpha};
+        SDL_Vertex qv[4];
+        for (int i = 0; i < 4; ++i) {
+            qv[i].position = {dst.x + (t.points[i].x + t.dx) * sx, dst.y + (kMenuHeight - t.points[i].y - t.dy) * sy};
+            qv[i].color = col;
+            qv[i].tex_coord = {0, 0};
+        }
+        static const int qi[6] = {0, 1, 2, 0, 2, 3};
+        SDL_BlendMode old;
+        SDL_GetRenderDrawBlendMode(r_, &old);
+        SDL_SetRenderDrawBlendMode(r_, SDL_BLENDMODE_BLEND);
+        SDL_RenderGeometry(r_, nullptr, qv, 4, qi, 6);
+        SDL_SetRenderDrawBlendMode(r_, old);
+        return;
+    }
+    if (!t.has_box && !t.element) return;
     const float bx = t.has_box ? t.box.x : t.element->x, by = t.has_box ? t.box.y : t.element->y;
     const float bw = t.has_box ? t.box.w : t.element->w, bh = t.has_box ? t.box.h : t.element->h;
     const float cx = bx + bw * 0.5f + t.dx, cy = by + bh * 0.5f + t.dy;

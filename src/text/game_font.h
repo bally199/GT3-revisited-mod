@@ -85,7 +85,7 @@ public:
     // The Latin glyph atlas texture (owned by the font).
     SDL_Texture* atlas(FontVariant v) const { return atlas_[size_t(v)]; }
     // The atlas is a texture pack's larger copy (GameFonts::set_atlas_pack).
-    bool hd(FontVariant v) const { return atlas_scale_[size_t(v) % kFontVariants].x != 1.0f; }
+    bool hd(FontVariant v) const { return atlas_scale_[size_t(v) % kFontVariants][0] != 1.0f; }
 
 private:
     friend class GameFonts;
@@ -96,7 +96,7 @@ private:
     const LatinFont* data_;
     SDL_Texture* atlas_[kFontVariants] = {};
     // Atlas pixels per glyph-rect pixel (an HD atlas is larger than the disc's).
-    SDL_FPoint atlas_scale_[kFontVariants] = {{1, 1}, {1, 1}};
+    float atlas_scale_[kFontVariants][2] = {{1, 1}, {1, 1}}; // texels per glyph-table unit (texture packs)
 };
 
 class GameFonts {
@@ -106,8 +106,8 @@ public:
     GameFonts(const GameFonts&) = delete;
     GameFonts& operator=(const GameFonts&) = delete;
 
-    // Loads font/system.fnt, font/menu.fnt, font/system.kf and
-    // font/jis2uni.dat. Returns false if no font could be loaded; missing
+    // Loads font/system.fnt, font/menu.fnt, the language's cell font (font/system.kf;
+    // fnt.h kanji_font_path) and font/jis2uni.dat. Returns false if no font could be loaded; missing
     // optional parts (kanji, JIS table) are logged and tolerated.
     bool load(const Vfs& vfs, SDL_Renderer* renderer);
 

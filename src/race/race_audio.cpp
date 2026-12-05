@@ -228,23 +228,45 @@ void RaceMusic::ease_trim(AudioEngine& audio) {
     audio.set_stream_trim(trim_);
 }
 
-void RaceMusic::set_first_song(std::string_view text) {
-    same_song_ = true;
-    first_.reset();
+namespace {
+
+// "disc:<id>" / "yours:<id>" (hex): a race song as set_first_song takes it.
+std::optional<std::pair<bool, u64>> parse_song_text(std::string_view text) {
     const bool custom = text.substr(0, 6) == "yours:";
-    if (!custom && text.substr(0, 5) != "disc:") return;
+    if (!custom && text.substr(0, 5) != "disc:") return std::nullopt;
     const std::string hex(text.substr(custom ? 6 : 5));
     char* end = nullptr;
     const u64 id = std::strtoull(hex.c_str(), &end, 16);
-    if (!hex.empty() && end == hex.c_str() + hex.size()) first_ = Played{custom, id};
+    if (hex.empty() || end != hex.c_str() + hex.size()) return std::nullopt;
+    return std::pair{custom, id};
+}
+
+std::string song_text(bool custom, u64 id) {
+    char buf[40];
+    std::snprintf(buf, sizeof(buf), "%s:%llx", custom ? "yours" : "disc", static_cast<unsigned long long>(id));
+    return buf;
+}
+
+} // namespace
+
+void RaceMusic::set_first_song(std::string_view text) {
+    same_song_ = true;
+    first_.reset();
+    if (const auto s = parse_song_text(text)) first_ = Played{s->first, s->second};
+}
+
+void RaceMusic::play_first(std::string_view text) {
+    if (const auto s = parse_song_text(text)) first_ = Played{s->first, s->second};
+}
+
+std::optional<std::string> RaceMusic::current_song() const {
+    if (at_ >= history_.size()) return std::nullopt;
+    return song_text(history_[at_].custom, history_[at_].id);
 }
 
 std::optional<std::string> RaceMusic::take_song_change() {
     if (!std::exchange(song_changed_, false) || at_ >= history_.size()) return std::nullopt;
-    const Played& p = history_[at_];
-    char buf[40];
-    std::snprintf(buf, sizeof(buf), "%s:%llx", p.custom ? "yours" : "disc", static_cast<unsigned long long>(p.id));
-    return std::string(buf);
+    return song_text(history_[at_].custom, history_[at_].id);
 }
 
 bool RaceMusic::can_play(const Played& song) const {
@@ -300,6 +322,21 @@ std::optional<RaceMusic::SongInfo> RaceMusic::now_playing(const AudioEngine& aud
         info.title = t->title, info.artist = t->artist;
     }
     return info;
+}
+
+int SongSkipHold::update(int pressed, int held, double dt) {
+    if (pressed) {
+        dir_ = pressed, timer_ = 0;
+        return pressed;
+    }
+    if (dir_ == 0 || held != dir_) {
+        dir_ = 0, timer_ = 0;
+        return 0;
+    }
+    timer_ += dt;
+    if (timer_ < kRepeat) return 0;
+    timer_ = timer_ - kRepeat < kRepeat ? timer_ - kRepeat : 0; // one skip a frame: a stall doesn't queue more
+    return dir_;
 }
 
 bool RaceMusic::skip(AudioEngine& audio, Vfs& vfs, int dir) {
@@ -392,17 +429,17 @@ float OpponentEngines::doppler(const sim::Vec3& dir, const sim::Vec3& v_src, con
     return std::clamp((c + vl) / (c + vs), 0.25f, 3.99f);
 }
 
-void OpponentEngines::load(Vfs& vfs, const std::vector<Car>& cars) {
+void OpponentEngines::load(Vfs& vfs, const std::vector<Car>& cars, EngineBanks* banks) {
     engines_.clear();
     winds_.clear();
     cd_.clear();
     active_.assign(cars.size(), false);
     for (const Car& c : cars) {
         auto e = std::make_unique<EngineSound>();
-        if (c.sound_id) e->load(vfs, c.sound_id, c.variant);
+        if (c.sound_id) e->load(vfs, c.sound_id, c.variant, nullptr, c.sound_dir, banks);
         engines_.push_back(std::move(e));
         auto w = std::make_unique<EngineUnit>();
-        w->load(vfs, EngineUnit::kWindBank);
+        w->load(vfs, EngineUnit::kWindBank, nullptr, banks);
         winds_.push_back(std::move(w));
         cd_.push_back(c.cd);
     }
@@ -410,7 +447,7 @@ void OpponentEngines::load(Vfs& vfs, const std::vector<Car>& cars) {
 
 void OpponentEngines::update(VoiceMixer& mixer, const sim::Vec3& listener, const sim::Vec3& lv, const sim::Vec3& right,
                              const sim::Vec3& forward, const std::vector<const sim::VehicleState*>& states, double dt,
-                             const std::vector<float>* slipstream) {
+                             CameraSound kind, int target, const std::vector<float>* slipstream) {
     size_t n = std::min(states.size(), engines_.size());
     std::vector<std::pair<float, size_t>> by_distance;
     for (size_t i = 0; i < n; ++i) by_distance.push_back({(states[i]->position - listener).length(), i});
@@ -432,20 +469,21 @@ void OpponentEngines::update(VoiceMixer& mixer, const sim::Vec3& listener, const
         sim::Vec3 d = s.position - listener;
         float dist = d.length();
         sim::Vec3 dir = dist > 1e-3f ? d * (1.0f / dist) : sim::Vec3{0, 0, 1};
-        e.set_view(view);
-        e.set_position(d.dot(right), d.dot(forward)); // pan + front/back (surround cue)
-        e.set_volume(attenuation(std::hypot(d.x, d.z)));
+        const bool is_target = int(i) == target;
+        const SoundView sv = sound_view(kind, is_target);
+        // In the cockpit the target's units sit at the camera (sound §6.5).
+        const bool at_camera = is_target && kind == CameraSound::Cockpit;
+        const float x = at_camera ? 0.0f : d.dot(right), z = at_camera ? 0.0f : d.dot(forward);
+        e.set_view(engine_view(sv));
+        e.set_position(x, z); // pan + front/back (surround cue)
+        e.set_volume(distance_gain(x, z));
         float dop = doppler(dir, s.velocity, lv);
         e.update(mixer, s.engine_rpm, s.throttle, dt, dop);
         if (i < winds_.size() && !wind[i]) winds_[i]->stop(mixer);
         else if (i < winds_.size() && winds_[i]->loaded()) {
-            SoundView sv = view == EngineSound::View::OnboardOther ? SoundView::InCarOther
-                           : view == EngineSound::View::Replay      ? SoundView::Other
-                                                                    : SoundView::ChaseOther;
             float y = slipstream && i < slipstream->size() ? (*slipstream)[i] : 0.0f;
             car_sound::Wind w = car_sound::wind(s.speed_kmh / 3.6f, y, cd_[i]);
-            winds_[i]->update_at(mixer, float(w.rpm), sfx_gain(sv, kChWind) * attenuation(std::hypot(d.x, d.z)) * w.gain,
-                                 d.dot(right), d.dot(forward), dop);
+            winds_[i]->update_at(mixer, float(w.rpm), sfx_gain(sv, kChWind) * distance_gain(x, z) * w.gain, x, z, dop);
         }
         active_[i] = true;
     }

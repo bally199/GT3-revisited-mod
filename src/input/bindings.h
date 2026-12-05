@@ -3,6 +3,7 @@
 #include "input/virtual_pad.h"
 
 #include <array>
+#include <functional>
 #include <optional>
 #include <string>
 #include <vector>
@@ -24,6 +25,7 @@ struct InputSource {
         JoyHat,        // code = hat index, dir = hat direction mask
         Tilt,          // gamepad accelerometer roll (or device tilt on mobile)
         Mouse,         // code = SDL mouse button
+        MouseAxis,     // code = 0 (x) or 1 (y): the cursor's place in the window, -1..1 from its centre
     };
     enum class Half : u8 { Full, Positive, Negative };
 
@@ -36,7 +38,9 @@ struct InputSource {
     // connected reads nothing.
     std::string device = {};
 
-    bool is_analog() const { return kind == Kind::PadAxis || kind == Kind::JoyAxis || kind == Kind::Tilt; }
+    bool is_analog() const {
+        return kind == Kind::PadAxis || kind == Kind::JoyAxis || kind == Kind::Tilt || kind == Kind::MouseAxis;
+    }
     // A back paddle ("Right paddle", "Left paddle", "Right paddle 2", "Left paddle 2"); empty
     // for any other source. A paddle does one thing: binding it takes it off its old target.
     std::string_view paddle_name() const;
@@ -57,13 +61,14 @@ struct BindingOptions {
     float threshold = 0.0f;  // digital press threshold for analog -> button (0 = auto)
 };
 
-// Where a binding writes to.
+// Where a binding writes to. Extra: one of an app's own controls (input/extra_controls.h).
 struct PadTarget {
-    enum class Kind : u8 { None, Button, Axis };
+    enum class Kind : u8 { None, Button, Axis, Extra };
     Kind kind = Kind::None;
     PadButton button = PadButton::Cross;
     PadAxis axis = PadAxis::LX;
     InputSource::Half half = InputSource::Half::Full; // for axes: LX+ / LX-
+    u8 extra = 0;                                     // Extra: 0 .. kExtraControlCount - 1
 
     std::string to_string() const;
     static bool parse(std::string_view token, PadTarget& out);
@@ -113,9 +118,9 @@ struct Profile {
 // "pad" is the DualShock 2 layout 1:1 (triggers -> L2/R2, the back paddles too: right R2, left
 // L2, GT3's shift buttons); "wheel" is a typical USB wheel; "keyboard" is keyboard only. All of
 // them also include the keyboard bindings, so a pad is never required.
-// "quest" (VR builds' pad) is "pad" with B as back (Triangle) and Y as Circle.
+// "quest" (the VR controllers' pad) is "pad" with B as back (Triangle) and Y as Circle.
 Profile make_preset(std::string_view name);
-std::string_view pad_preset(); // "pad"; "quest" in VR builds
+std::string_view pad_preset(); // "pad"; "quest" in the Quest APK, where every pad has it
 
 // Race controls. While driving, the race reads a second virtual pad per player whose buttons
 // always mean what they meant in GT3 (Cross accelerate, Square brake, Triangle reverse, R2/L2
@@ -132,6 +137,14 @@ Profile make_race_preset(std::string_view layout, std::string_view device_preset
 const std::vector<std::string_view>& race_layout_names();
 // The race action a race-pad button / axis stands for ("Accelerate" for Cross); empty = unused.
 std::string_view race_action_name(const PadTarget& target);
+// Under "gt3" the race reads the menu pad, and an edit of a race control makes the custom race sets
+// from the menu's (PlayerBindings::begin_custom). Each menu binding becomes the race bindings this
+// gives, so every input keeps what it did in races. GT3's, the default: R3's go to L1 (R3 looks back
+// as L1 does, race::look_back_held), the others as they are. An app whose original race reads the
+// menu buttons otherwise sets its own; an empty function puts GT3's back.
+using MenuRaceCopy = std::function<std::vector<Binding>(const Binding& menu)>;
+void set_menu_race_copy(MenuRaceCopy copy);
+std::vector<Binding> menu_race_copy(const Binding& menu);
 
 // A connected device as tags know it: its name, and its serial number and USB port path when the
 // system reports them (empty otherwise).
@@ -167,18 +180,21 @@ std::string_view device_kind_preset(DeviceKind k);
 // also holds tilt (the phone's or the pad's own roll), so it is read whatever the controller.
 // Editing one never touches the other.
 enum class BindingSet : u8 { Controller, Keyboard };
-BindingSet binding_set(const InputSource& s); // Keyboard for keys, mouse buttons and tilt
+BindingSet binding_set(const InputSource& s); // Keyboard for keys, the mouse and tilt
 
 // Ours: things a player does that are none of the DualShock 2's buttons, each bound to chords
-// (Settings -> Controls, [playerN.actions]; none by default). The race's song controls.
-enum class PadAction : u8 { NextSong, PreviousSong, Count };
+// (Settings -> Controls, [playerN.actions]; none by default). The race's song controls; in a
+// headset, Recenter view.
+enum class PadAction : u8 { NextSong, PreviousSong, RecenterView, Count };
 constexpr size_t kPadActionCount = static_cast<size_t>(PadAction::Count);
-std::string_view pad_action_key(PadAction a);  // its config key: "next_song", "previous_song"
-std::string_view pad_action_name(PadAction a); // as Settings names it: "Next song", "Previous song"
+std::string_view pad_action_key(PadAction a);  // its config key: "next_song", "previous_song", ...
+std::string_view pad_action_name(PadAction a); // as Settings names it: "Next song", "Previous song", ...
 
 // Inputs held together: one to four of one set (keys, or one controller's buttons, triggers and
-// stick directions). It fires when the last of them goes down; a chord may share inputs with
-// other controls, which then also do their own thing. "pad.back+pad.rightshoulder".
+// stick directions). It fires when the last of them goes down. From then its inputs are taken from
+// the pads (InputManager), each until it is let go, so Back + D-pad Left skips a song without
+// steering; inputs pressed before the last one reach the pads until the chord is complete.
+// "pad.back+pad.rightshoulder".
 struct Chord {
     static constexpr size_t kMaxInputs = 4;
     std::vector<InputSource> inputs;
@@ -191,6 +207,12 @@ struct Chord {
 // Whether a source's value (InputManager's, normalised) holds it down as part of a chord:
 // buttons and keys pressed, a trigger or stick half past half way.
 bool chord_input_held(const InputSource& s, float value);
+// Whether a source's value is back at rest after a chord held it (within kStickDeadzone of it on
+// the chord's side): a chord's inputs stay off the pads until then.
+bool chord_input_released(const InputSource& s, float value);
+// Whether a binding's source reads the same input as a chord's: the same key, button or hat
+// direction, or the same axis whichever half (a stick a chord holds left steers neither way).
+bool same_physical_input(const InputSource& binding, const InputSource& chord);
 
 // A player's chords, per action ("next_song = pad.back+pad.rightshoulder | key.rightbracket").
 struct ActionBindings {
@@ -217,6 +239,7 @@ struct PlayerBindings {
     std::string race_layout = "modern";
     bool race_custom_on = true, menu_custom_on = true; // [playerN] race_custom / menu_custom
     bool player2 = false; // the keyboard's layout around I / J / K / L, apart from player 1's
+    bool vr_pad = false;  // the pad is the VR controllers: its menu layout is "quest"
 
     const Profile& set(DeviceKind kind, bool race, BindingSet s) const;
     bool has_custom(DeviceKind kind, bool race) const; // custom sets kept (either set)

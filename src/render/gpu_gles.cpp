@@ -15,6 +15,7 @@
 #if GT3R_GLES
 
 #include "base/file.h"
+#include "base/app_identity.h"
 #include "base/log.h"
 
 #define GL_GLES_PROTOTYPES 0 // the functions come from the context (load_gl)
@@ -75,6 +76,7 @@ namespace {
     X(PFNGLDELETESHADERPROC, glDeleteShader) \
     X(PFNGLDELETETEXTURESPROC, glDeleteTextures) \
     X(PFNGLDEPTHFUNCPROC, glDepthFunc) \
+    X(PFNGLPOLYGONOFFSETPROC, glPolygonOffset) \
     X(PFNGLDEPTHMASKPROC, glDepthMask) \
     X(PFNGLDISABLEPROC, glDisable) \
     X(PFNGLDISABLEVERTEXATTRIBARRAYPROC, glDisableVertexAttribArray) \
@@ -188,6 +190,7 @@ struct TexFormat {
 bool tex_format(SDL_GPUTextureFormat f, TexFormat* out) {
     switch (f) {
     case SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM: *out = {GL_RGBA8, GL_RGBA, GL_UNSIGNED_BYTE}; return true;
+    case SDL_GPU_TEXTUREFORMAT_R16G16B16A16_FLOAT: *out = {GL_RGBA16F, GL_RGBA, GL_HALF_FLOAT}; return true;
     case SDL_GPU_TEXTUREFORMAT_D16_UNORM: *out = {GL_DEPTH_COMPONENT16, 0, 0, true}; return true;
     case SDL_GPU_TEXTUREFORMAT_D24_UNORM: *out = {GL_DEPTH_COMPONENT24, 0, 0, true}; return true;
     case SDL_GPU_TEXTUREFORMAT_D32_FLOAT: *out = {GL_DEPTH_COMPONENT32F, 0, 0, true}; return true;
@@ -333,6 +336,8 @@ struct SDL_GPUGraphicsPipeline {
     GLenum cull_face = GL_BACK, front_face = GL_CW;
     bool depth_test = false, depth_write = false;
     GLenum depth_func = GL_LESS;
+    bool offset = false; // polygon offset (SDL_GPURasterizerState::enable_depth_bias)
+    float offset_factor = 0, offset_units = 0;
     bool blend = false;
     GLenum src_rgb = GL_ONE, dst_rgb = GL_ZERO, src_a = GL_ONE, dst_a = GL_ZERO;
     GLenum eq_rgb = GL_FUNC_ADD, eq_a = GL_FUNC_ADD;
@@ -393,6 +398,7 @@ struct SDL_GPUDevice {
     std::string description;          // gles::description()
     GLint ubo_align = 256;
     bool aniso = false;
+    bool half_float_target = false; // RGBA16F renders and blends (EXT_color_buffer_half_float / _float)
     float max_aniso = 1;
     // glDrawElementsInstancedBaseVertex (OpenGL ES 3.2, or OES / EXT_draw_elements_base_vertex):
     // draws keep their attribute pointers. Without it (OpenGL ES 3.0) they move the attribute
@@ -600,6 +606,8 @@ struct ReplayState {
     GLenum cull_face = 0, front_face = 0;
     int depth_test = -1, depth_write = -1;
     GLenum depth_func = 0;
+    int offset = -1;
+    float offset_factor = 0, offset_units = 0;
     int blend = -1;
     GLenum blend_f[4] = {}, blend_eq[2] = {};
     int mask = -1;
@@ -642,6 +650,9 @@ void replay(SDL_GPUDevice* dev, const std::vector<DrawRec>& draws, const std::ve
         set_cap(GL_DEPTH_TEST, p->depth_test, s.depth_test);
         if (p->depth_test && s.depth_func != p->depth_func) glDepthFunc(s.depth_func = p->depth_func);
         if (s.depth_write != int(p->depth_write)) glDepthMask((s.depth_write = int(p->depth_write)) ? GL_TRUE : GL_FALSE);
+        set_cap(GL_POLYGON_OFFSET_FILL, p->offset, s.offset);
+        if (p->offset && (s.offset_factor != p->offset_factor || s.offset_units != p->offset_units))
+            glPolygonOffset(s.offset_factor = p->offset_factor, s.offset_units = p->offset_units);
         set_cap(GL_BLEND, p->blend, s.blend);
         if (p->blend) {
             if (s.blend_f[0] != p->src_rgb || s.blend_f[1] != p->dst_rgb || s.blend_f[2] != p->src_a ||
@@ -990,6 +1001,8 @@ void disable_base_vertex() {
     LOG_INFO("OpenGL ES: base vertex draws off ([video] gles_base_vertex)");
 }
 
+float max_anisotropy() { return g_device && g_device->aniso ? std::max(g_device->max_aniso, 1.0f) : 1.0f; }
+
 const char* description() { return g_device ? g_device->description.c_str() : ""; }
 
 } // namespace gt3r::render::gles
@@ -1114,6 +1127,7 @@ SDL_Renderer* gt3r_gl_CreateGPURenderer(SDL_GPUDevice* device, SDL_Window* windo
     SDL_FlushRenderer(r);
     glGetIntegerv(GL_UNIFORM_BUFFER_OFFSET_ALIGNMENT, &device->ubo_align);
     device->aniso = has_extension("GL_EXT_texture_filter_anisotropic");
+    device->half_float_target = has_extension("GL_EXT_color_buffer_half_float") || has_extension("GL_EXT_color_buffer_float");
     GLint major = 0, minor = 0;
     glGetIntegerv(GL_MAJOR_VERSION, &major);
     glGetIntegerv(GL_MINOR_VERSION, &minor);
@@ -1149,7 +1163,7 @@ namespace gt3r::render::gles {
 bool probe(bool angle) {
     if (!SDL_Init(SDL_INIT_VIDEO)) return false;
     bool ok = false;
-    if (SDL_Window* window = SDL_CreateWindow("GT3 Revisited", 64, 64, SDL_WINDOW_HIDDEN)) {
+    if (SDL_Window* window = SDL_CreateWindow(app_identity().name.c_str(), 64, 64, SDL_WINDOW_HIDDEN)) {
         SDL_GPUDevice* device = create_device(false, angle);
         if (SDL_Renderer* r = gt3r_gl_CreateGPURenderer(device, window)) {
             ok = (device->description.find("(ANGLE") != std::string::npos) == angle;
@@ -1168,6 +1182,10 @@ bool gt3r_gl_GPUTextureSupportsFormat(SDL_GPUDevice* device, SDL_GPUTextureForma
                                       SDL_GPUTextureUsageFlags usage) {
     if (!g_device) return SDL_GPUTextureSupportsFormat(device, format, type, usage);
     TexFormat f;
+    // Half floats are sampled by any OpenGL ES 3.0, drawn into only with an extension.
+    if (format == SDL_GPU_TEXTUREFORMAT_R16G16B16A16_FLOAT && (usage & SDL_GPU_TEXTUREUSAGE_COLOR_TARGET) &&
+        !(device && device->half_float_target))
+        return false;
     return tex_format(format, &f) && (type == SDL_GPU_TEXTURETYPE_2D || type == SDL_GPU_TEXTURETYPE_CUBE);
 }
 
@@ -1358,6 +1376,8 @@ SDL_GPUGraphicsPipeline* gt3r_gl_CreateGPUGraphicsPipeline(SDL_GPUDevice* device
     p->cull_face = rs.cull_mode == SDL_GPU_CULLMODE_FRONT ? GL_FRONT : GL_BACK;
     // The shaders flip y (see gpu_gles.h), which reverses the winding GL sees.
     p->front_face = rs.front_face == SDL_GPU_FRONTFACE_COUNTER_CLOCKWISE ? GL_CW : GL_CCW;
+    p->offset = rs.enable_depth_bias;
+    p->offset_factor = rs.depth_bias_slope_factor, p->offset_units = rs.depth_bias_constant_factor;
     const SDL_GPUDepthStencilState& ds = info->depth_stencil_state;
     p->depth_test = ds.enable_depth_test;
     p->depth_write = ds.enable_depth_test && ds.enable_depth_write;

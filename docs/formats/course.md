@@ -49,9 +49,10 @@ present offset. Slot 0 is always 0, and slot 1 always starts at 0xC0.
 | Slot | Tag | Present | Contents |
 |---|---|---|---|
 | 1 | `GTM1` | 320 | Main scenery model |
-| 2–4 | `Vls0` | 320 | Visibility lists for slot 1, see "Vls0" below. The race's main view uses slot 2 (also for the GTFX lamp lists); slot 3 holds smaller lists, slot 4 omits some nodes (e.g. Route 11's stand lights, nodes 1213–1220) |
+| 2–4 | `Vls0` | 320 | Visibility lists for slot 1, see "Vls0" below: slot 2 the one-player view (also the GTFX lamp lists), slot 3 the rear-view mirror (smaller lists), slot 4 the two-player halves (it omits some nodes, e.g. Route 11's stand lights, nodes 1213–1220) |
 | 5 | `GTM1` | 320 | Second scenery model: ~100 nodes covering the same area, drawn into the cars' reflection map (with slot 23), not in the main view |
-| 6, 7 | `Vls0` | 320, 112 | Visibility for slot 5 |
+| 6 | `Vls0` | 320 | Visibility for slot 5 (the reflection map). Seattle's and the Tahiti courses' (13 US files with their reverse and licence layouts) name slot 1's nodes instead, mostly past slot 5's count: those draw nothing |
+| 7 | `Vls0` | 112 | Visibility for slot 1 in a two-player half's rear-view mirror (slot 3 where absent) |
 | 9, 13 | `GTM1` | 36, 40 | Wet-road reflection: slot 9 the scenery pre-mirrored below the road (drawn into a small buffer), slot 13 its alpha-only mask (`Vls0` in 10 and 14). US: route5 / route11 families, the L_circle tests; see docs/dev/RACE.md "Wet-road reflection" |
 | 21 | `GTM1` | 320 | Sky dome (centred on the camera, view rotation only, no fog). The only sky the race's main view draws |
 | 22 | `GTM1` | 304 | Distant backdrop (mountains, skyline) |
@@ -112,8 +113,8 @@ facts follow.
 - **Node programs** are byte code, run when a node is drawn. Arguments follow the op byte. Multi-byte values are unaligned.
   - 00: end.
   - 01: no-op.
-  - 02 `u8` / 03 `u16`: call node.
-  - 04 `u8` / 05 `u16`: draw chunk.
+  - 02 `u8` / 03 `u16`: call node (a node the model lacks: nothing).
+  - 04 `u8` / 05 `u16`: draw chunk (a chunk the model lacks: nothing).
   - 06: `s16`, then `u8 n`, then `s16 rel[n]`. A switch on an engine-supplied selector. If the selector ≥ n, the program skips the table; otherwise it jumps by `rel[sel]`, relative to that field.
   - 07: 16-byte sphere, then `u8 n`, then `s16 rel[n]`. A distance LOD switch: branch `min(lod, n-1)`.
   - 08 `s8` / 09 `s16`: relative jump (from the operand).
@@ -265,6 +266,28 @@ line: u32 n, n × 40-byte control points
 - Lines 0–2 and 5 cover the whole lap and are near-identical variants of the racing line. Lines 3 and 4 cover part of a lap (pit lane?). Line 6 is optional.
 - Points are sparse: 4–90 per lap, denser in corners. The line is a chain of **straights and circular arcs**: a point with flags bit 0 set starts an arc to the next point whose signed radius (in metres, > 0 turning left in the world frame) is the `radius` word; otherwise a straight follows. Of the two arcs of that radius joining the points, the one that continues the previous segment's direction is meant (hairpins on the slalom courses exceed 180°). `AiLine::sample_arcs()` rebuilds it: 100% of the samples lie on the road in trialmt, 99.6% over all 80 US courses, and driving it laps every lap course (78/78; the two 60 m circle tests have a 3-point line).
 - Line 0 is empty on some courses (several licence files, seattle, slalom80r, r_smtsouth); use the first non-empty of 0, 1, 2, 5, 6. The first and last point can be far apart (a long straight without points), so "closed" is better decided from coverage of the lap.
+- The second header word is the section's version. Every course has 8. Version 7 (one leftover file on Gran Turismo Concept discs, below) has no build stamp: the offsets are the same seven and the first line starts at 0x28. `AiLines::parse` reads both.
+
+### Course folders of other games on the engine (Gran Turismo Concept)
+
+The course files of the Concept discs are GT3's format and load with the same code
+(`gt3tool course-survey`, `track-survey`). Two kinds of file in their course folders are not
+finished courses, and the surveys tell them apart from the data:
+
+- **A file with the offset table but no scenery model** (`tahitiroad`, 91,008 bytes, on three
+  of the four discs): slots 2, 3, 4, 10 and 14 (`Vls0`), 31 (AI lines, version 7), 32 (`Env0`),
+  33 (`GTCM`) and 34 (`GTRC`) only. There is no slot 1 model and no `GTRW` road, so it is the
+  data sections of an early course build and nothing can be driven or drawn.
+  `CourseFile::looks_like_course` is false for it; the surveys list it as "not a course".
+- **Courses carrying another road's AI lines.** Development courses (`test`, `test4`, `n_seattle`,
+  `tahitimaze_rec`, `ss_*`, a short `L_tahitimaze1`) have a complete road and scenery, but
+  their slot 31 is a copy of another course's: under half of its control points lie over the
+  file's own road (0 to 17 of up to 205), and several share one section byte for byte (the same
+  build stamp and point counts). Driving the line cannot lap such a road, and the grid can face
+  against it. `track-survey` prints "AI lines of another road" with the point counts and totals
+  them apart; nothing is wrong with the reader. Some of these files also keep a stale lap
+  length in the road header (three different roads report 4895.4 m).
+- `courses/.list` (the Japanese releases) is a text list of the folder's names, not a course.
 
 ## Driver parameter sets (slots 37–40)
 
@@ -396,6 +419,22 @@ distance; the first point on ties), and uses its node list. Route 11 slot 2:
 16 × 16 cells over x −600..650, z −250..350, 66 points; from the start grid
 111 of the 1344 nodes are visible.
 
+The race draws the model node by node from the list of its view's camera, in
+the list's order, and nothing else of it: slot 1 from slot 2 (one-player view,
+the licence menu's preview), slot 4 (two-player halves), slot 3 (rear-view
+mirror) or slot 7 (a two-player half's mirror; slot 3 without it), then the
+BLBd billboard lists of the same nodes in the same order; slot 5 from slot 6
+(the reflection map's camera); the wet road's slots 9 and 13 from slots 10 and
+14. Without the list's slot the whole model is drawn. A node index at or past
+the model's node count draws nothing. The lists are not sorted: a list runs
+through the nodes in blocks of 100 (0–99, 100–199, ...), each block in the same
+order of its own (Grand Valley: 47, 46, 45, 6, 5, 44, ..., then 147, 146, 145,
+...). A node a list leaves out is not drawn even where nothing in front of it
+would hide it: the backdrop (slot 22), whose depth is cleared before slot 1,
+shows there. From Grand Valley's hairpin before the lake, 127 of the 1300
+nodes are listed; the hill about 450 m ahead with the tunnel and the bridge
+(nodes 265, 289 and others) is not, and the backdrop's hills fill the view.
+
 ### Lighting
 
 The course's lit packets are coloured per vertex with OpenGL-style
@@ -447,7 +486,8 @@ fixed-function maths and these inputs, all from the course file:
   viewer), D = vertex - E, R = D - 2 (D.N) N with N from the UV slot, R_eye = the view rotation x
   R / |D|, m = |R_eye + (0, 0, 1)|, UV = (0.5 + 0.5 Rx / m, 0.5 - 0.5 Ry / m); colour = vertex
   colour x (C0 + C1 min(D.N / |D|, 0)) (node ops 0x36 / 0x37 and 0x32 / 0x33; on courses C0 = 1
-  and C1 = 0 except where op 0x33 sets it before a draw), not clamped, alpha too. The texture is
+  and C1 = 0 except where op 0x33 sets it before a draw), not clamped, alpha too. Fogged to black
+  (the program sets fog colour 0 around the pass, as for the sheen). The texture is
   the packet's own (mat low 9 bits - 1, its CLAMP from the texture record). Packets with the
   runtime slot 0x1FF (apricot, midfield: chunks 0x102) bind nothing while the course is drawn,
   so the texture the packet before bound stays. On the backdrop the 0.01 modelview scale squeezes
@@ -529,11 +569,24 @@ list.
 Header: +0x10 u16 list count, +0x12 u16 count of 0x50-byte records (+0x20,
 always 0), +0x14 u16 sprite-type count, +0x16 u16 mesh count (always 0),
 +0x18 offset of the list offsets, +0x1C offset of an embedded Tex1, +0x24
-offset of the sprite types {f32 width, f32 height, offset of 4 UVs, offset of
-4 RGBA colours (0x80 = 1.0)}. A list (one per visibility cell): u32 count,
-then 16-byte instances {u16 type, u16 texture + 1, f32 x, y, z} (bottom
-centre). Corner order bottom-left, bottom-right, top-left, top-right; some
-types store the image rotated in the texture. Tahiti dirt 596 sprites
+offset of the sprite types {f32 half-width, f32 height, offset of 4 UVs,
+offset of 4 RGBA colours (0x80 = 1.0)}. A list (one per visibility cell): u32
+count, then 16-byte instances {u16 type, u16 texture + 1, f32 x, y, z} (bottom
+centre). The sprite spans x ± half-width (Super Speedway's poplars, 3.5: 7 m
+by 15 m, as wide as in the original's frame). Types list their 4 corners in
+either order (by column, e.g. top-left, bottom-left, top-right, bottom-right:
+14,206 US types; by row, bottom-left, bottom-right, top-left, top-right: 3,198,
+most of them Tahiti's; 534 with slightly turned UVs on Smokey Mountain South);
+the pictures are all upright in their textures, so each corner stands where its
+UV lies in the picture: on the left when on corner 0's side (a type listing the
+right side first is mirrored), on top when its t is the smaller
+(`race::sprite_corners`). The UVs are fractions of the
+texture's full power-of-two size (TEX0 TW / TH), also where `REGION_CLAMP` keeps
+only part of it: Super Speedway's poplars (types 4..9, 12..17) use 96 of 128
+texels, the tree on its side, u 0.010 .. 0.736 (`Tex1::region_uv` maps them to
+the cropped picture; read as fractions of the 96 texels, the tree tops were cut
+off, issue 278). 22 US course files crop a billboard texture so (Midfield,
+Rome, Seattle, the Tahiti courses, Apricot Hill, Monte Carlo). Tahiti dirt 596 sprites
 (trees), Seattle 307, Rome 1073 (spectators), Laguna 12.
 
 ## Rigid bodies: pylons, cones, small boards (GTRW +0x50, slot 36; from the race workstream)
@@ -562,10 +615,31 @@ types store the image rotated in the texture. Tahiti dirt 596 sprites
 
 ## Other files
 
-- `cameras/attach.cam`, `start.cam`: `GTRC`, the layout of slot 34 (docs/dev/RACE.md "Replay (TV) cameras"); the race's pre-race shot plays `start.cam`'s record 0.
+- `cameras/attach.cam`, `start.cam`: `GTRC`, the layout of slot 34 (docs/dev/RACE.md "Replay (TV) cameras"); the race's pre-race shot plays `start.cam`'s record 0. Gran Turismo Concept adds `cameras/replay.cam`: the same format, one record of kind 0x420, byte for byte its `start.cam`.
 - `replay/*.dat`: 3 files of 87,128 bytes. Start `u32 7200, u32 7200` (frames?), with a flag at 0x0C.
 - `demo/*`: 67 files in the game's save envelope (docs/FORMATS.md "Demo runs"): `u32 0x40`, `u32` body size, `u32 0x40000/0x30000/0x10000`, `u32` CRC-32, then `"Base"` at 0x10. The licence and arcade time-trial demonstrations are decoded (`src/race/demo_replay.*`).
 - `demo/thumbnail/*`: 68 files of 96 bytes.
+
+`gt3tool misc-survey` reads these and the other small files (the paint lists, `race/particle.img`,
+the camera scripts, the demo runs and every `.prm` scene) with the engine's loaders and prints what
+each holds. On the Gran Turismo Concept discs:
+
+| File | Read by the GT3 loader | Difference |
+|---|---|---|
+| `database/carcolor.db`, `.sdb` | yes | more models and colours (288 models / 612 definitions on GT3; 348 / 683 to 428 / 928); every listed colour has a definition and every name word is inside the string table |
+| `race/particle.img` | yes (texture 0, the 16 x 16 spark glow, is the same) | a `Tex1` of 9 textures: 8 more of 32 x 32, 4-bit, on two palettes: leaves (the particles' leaf classes are in the program, not read here) |
+| `cameras/replay.cam` | yes | new file, `GTRC`, equal to `start.cam` |
+| `menu/prem_00..09.prm` | yes | new prize scenes: 1 view key, 302 model keys, the licence card's model (2,866 triangles, 11 textures) |
+| `race/test.prm` | yes | a different small scene |
+| `demo/*` | all but 8 of 140 (2001 Tokyo, Tokyo-Seoul), all but 11 of 176 (Tokyo-Geneva) | the seven old-version saves GT3 also has are skipped as there; new: saves whose recorder block has **mode 1** (`c_replay01`; Tokyo-Geneva also `gtc_eu_demo_0`, `gtc_eu_demo_0_p`, `gtc_tw_demo_0`), below |
+| `replay/*.dat` | no (as on GT3) | the same three files |
+
+A mode 1 recorder block is not GT3's input stream and is not decoded: after `u32 1` come
+`u16 0, u8, u8`, two zero words, an `f32`, a `u32`, four zero words, four words that look like
+memory addresses of the recording program, nine `f32` (1.2 to 2.7), then a bit stream to the end
+of the save. Both car records of these saves name the same car. `DemoReplay::parse` refuses them
+("recorder mode is not a single input stream"). Saves with two mode 0 blocks (two cars' inputs)
+exist on GT3 too; the parser reads the first.
 
 ## Tools
 
@@ -616,6 +690,13 @@ sampling, alpha test) for checking decodes offline.
 - ALPHA 0x58 only applies to packets with PRIM.ABE. Some road base passes (Laguna, Rome,
   Tahiti dirt walls) are opaque packets (PRIM 0x3C) drawn while the register still holds
   0x58; they are ordinary opaque geometry, not sheen passes.
+- Some opaque packets lie on an earlier packet's face from other vertices, within a millimetre
+  of its plane, and rely on GT3's Z buffer (PSMZ24, GEQUAL) to draw them over it: Midfield's
+  start-straight grandstand (slot 1 node 595, chunk 689) draws its window glass, then the
+  window frames 0.1 mm behind it over a 28 m band, then 0x58 passes (chunks 692 / 693, runtime
+  texture slot) over each one's vertices. The race draws such packets with a small depth bias
+  (docs/dev/RENDERING.md, coordinate conventions; issue 349). Midfield marks 105 primitives,
+  Seattle about 300, Deep Forest about 440.
 - State histogram per slot: `gt3tool course-states <iso> courses/US/<name> [slot] [tex | cover x z r]`.
 
 ## Course line (slot 27)

@@ -2,8 +2,10 @@
 #include "game/data/weight_class.h"
 
 #include "base/config.h"
+#include "base/file.h"
 #include "base/log.h"
 #include "formats/db/gt_db.h"
+#include "formats/model/gltf.h"
 #include "formats/text/charset.h"
 #include "vfs/vfs.h"
 
@@ -168,6 +170,31 @@ void stock_arcade_settings(Bytes& a, Part&& part) {
 
 } // namespace
 
+std::array<std::string, kCarScenes> resolve_model_files(const ModCarDef& d) {
+    auto first = [](std::initializer_list<const std::string*> keys) {
+        for (const std::string* k : keys)
+            if (!k->empty()) return *k;
+        return std::string();
+    };
+    const auto& t = d.model_time;
+    std::array<std::string, kCarScenes> out;
+    out[size_t(CarScene::Menu)] = first({&d.model_menu, &d.model_file, &d.model_race, &t[0], &t[1], &t[2]});
+    for (size_t i = 0; i < 3; ++i) {
+        std::string& o = out[size_t(CarScene::Day) + i];
+        o = first({&t[i], &d.model_race, &d.model_file});
+        for (size_t j = 0; j < 3 && o.empty(); ++j) o = t[j];
+        if (o.empty()) o = d.model_menu;
+    }
+    return out;
+}
+
+std::vector<std::string> model_files_of(const ModCarDef& d) {
+    std::vector<std::string> out;
+    for (const std::string* k : {&d.model_file, &d.model_menu, &d.model_race, &d.model_time[0], &d.model_time[1], &d.model_time[2]})
+        if (!k->empty() && std::find(out.begin(), out.end(), *k) == out.end()) out.push_back(*k);
+    return out;
+}
+
 std::optional<ModCarDef::TireSize> parse_tire_size(std::string_view s) {
     // "255/35R21", "255/35 R21", "255/35ZR21"
     std::string t;
@@ -262,6 +289,7 @@ std::optional<ModCarDef> parse_mod_car(std::string_view text, std::string* error
                 else if (key == "maker") d.maker = v;
                 else if (key == "donor") d.donor = v;
                 else if (key == "model") d.model = v;
+                else if (key == "records") d.records = v;
                 else if (key == "year") set_u16(d.year);
                 else if (key == "price") {
                     if (auto n = num()) d.price = u32(std::max(0.0, *n));
@@ -269,6 +297,11 @@ std::optional<ModCarDef> parse_mod_car(std::string_view text, std::string* error
                     std::string c = to_lower(v);
                     d.category = u8(c == "race" ? 1 : c == "rally" ? 2 : 0);
                 } else if (key == "fit_body") d.fit_body = to_lower(v) != "no" && v != "0" && to_lower(v) != "off";
+                else if (key == "driver_side") {
+                    const std::string side = to_lower(v);
+                    if (side != "left" && side != "right") return fail("[car] driver_side is left or right, not '" + v + "'");
+                    d.driver_side = side == "right" ? DriverSide::Right : DriverSide::Left;
+                }
                 else known = false;
             } else if (sn == "body") {
                 if (key == "weight_kg") set_u16(d.weight_kg);
@@ -350,6 +383,11 @@ std::optional<ModCarDef> parse_mod_car(std::string_view text, std::string* error
                 else known = false;
             } else if (sn == "model") {
                 if (key == "file") d.model_file = v;
+                else if (key == "menu") d.model_menu = v;
+                else if (key == "race") d.model_race = v;
+                else if (key == "day") d.model_time[0] = v;
+                else if (key == "eve") d.model_time[1] = v;
+                else if (key == "night") d.model_time[2] = v;
                 else if (key == "wheel") d.wheel = v;
                 else if (key == "lower_mm") {
                     if (auto n = num()) d.model_lower_mm = float(*n);
@@ -388,6 +426,7 @@ std::optional<ModCarDef> parse_mod_car(std::string_view text, std::string* error
                 if (key == "whine_order") set_f(d.whine_order);
                 else if (key == "whine_level") set_f(d.whine_level);
                 else if (key == "inverter_level") set_f(d.inverter_level);
+                else if (key == "bank") d.sound_bank = v;
                 else known = false;
             } else {
                 known = false;
@@ -397,16 +436,290 @@ std::optional<ModCarDef> parse_mod_car(std::string_view text, std::string* error
     }
     if (!valid_label(d.label)) return fail("[car] label must be 1-40 characters of a-z, 0-9 and _");
     if (d.name.empty()) return fail("[car] name is required");
-    if (d.donor.empty()) return fail("[car] donor is required (a car on the disc to borrow unlisted parts from)");
+    if (d.donor.empty() && d.records.empty())
+        return fail("[car] donor is required (a car on the disc to borrow unlisted parts from)");
     if (d.electric) {
         if (d.curve.empty() && (!d.torque_nm || !d.power_kw || !d.max_rpm))
             return fail("[powertrain] electric: give torque_nm, power_kw and max_rpm (or a curve and max_rpm)");
         if (!d.max_rpm) return fail("[powertrain] electric: max_rpm is required");
         if (d.gears.size() > 1) return fail("[drivetrain] electric: one reduction ratio (gears = <ratio> or final_drive)");
+        for (const std::optional<float>& v : {d.regen_g, d.regen_kw, d.regen_torque_nm})
+            if (v && !(*v >= 0)) return fail("[powertrain] regen_g, regen_kw and regen_torque_nm: 0 or more");
     }
     if (d.max_rpm && *d.max_rpm > 25500) return fail("[powertrain] max_rpm: at most 25500");
     return d;
 }
+
+// --- exported cars ------------------------------------------------------------------------------------
+
+namespace {
+
+constexpr char kRecordsMagic[8] = {'G', 'T', '3', 'R', 'C', 'A', 'R', '1'};
+
+// The arcade class a mod car takes (ModCarDef::arcade_class / arcade_variant): "auto" by its power-to-weight, as the
+// game ranks garage cars (weight_class.h).
+void choose_arcade_class(const ModCarDef& def, float weight_kg, float ps, ModCar& m) {
+    const WeightClass w = class_by_weight(weight_kg / std::max(ps, 1.0f));
+    const std::string by_weight(1, "?cbas"[w.cls]);
+    std::string cls = def.arcade_class;
+    int variant = def.arcade_variant;
+    if (cls == "auto") cls = by_weight;
+    if (variant < 0) variant = by_weight == cls ? w.next : 0;
+    if (cls != "none" && cls != "auto") m.arcade_class = "CLASS_" + to_upper_ascii(cls);
+    m.arcade_variant = std::max(variant, 0);
+    m.arcade_level = def.arcade_level;
+}
+
+// A car part table: its records name the car they belong to at +8.
+bool part_table(TableId t) {
+    int i = int(t);
+    return (i <= 21 && i != 2) || i == 28 || i == 29;
+}
+
+} // namespace
+
+std::vector<std::pair<u16, bool>> record_text_fields(TableId t) {
+    if (t == TableId::Engine) return {{0x10, true}, {0x12, true}, {0x14, true}, {0x38, false}, {0x3C, true}, {0x40, true}};
+    return {};
+}
+
+Bytes serialize_car_records(const CarRecordFile& f) {
+    Bytes out(kRecordsMagic, kRecordsMagic + 8);
+    auto u8_ = [&](u32 v) { out.push_back(u8(v)); };
+    auto u16_ = [&](u32 v) { u8_(v & 0xFF), u8_(v >> 8 & 0xFF); };
+    auto u32_ = [&](u32 v) { u16_(v & 0xFFFF), u16_(v >> 16); };
+    auto str = [&](const std::string& s) {
+        u16_(u32(s.size()));
+        out.insert(out.end(), s.begin(), s.end());
+    };
+    u32_(u32(f.records.size()));
+    for (const CarRecordFile::Record& r : f.records) {
+        u8_(u32(r.table));
+        str(r.label);
+        u16_(u32(r.bytes.size()));
+        out.insert(out.end(), r.bytes.begin(), r.bytes.end());
+        u8_(u32(r.texts.size()));
+        for (const CarRecordFile::Text& t : r.texts) {
+            u16_(t.offset);
+            u8_(t.kind);
+            str(t.text);
+        }
+    }
+    return out;
+}
+
+std::optional<CarRecordFile> parse_car_records(ByteSpan d, std::string* error) {
+    auto fail = [&](const std::string& m) -> std::optional<CarRecordFile> {
+        if (error) *error = m;
+        return std::nullopt;
+    };
+    if (d.size() < 12 || std::memcmp(d.data(), kRecordsMagic, 8) != 0) return fail("not a car records file");
+    size_t p = 8;
+    bool ok = true;
+    auto take = [&](size_t n) -> ByteSpan {
+        if (!ok || p + n > d.size()) {
+            ok = false;
+            return {};
+        }
+        ByteSpan s = d.subspan(p, n);
+        p += n;
+        return s;
+    };
+    auto u8_ = [&]() -> u32 { ByteSpan s = take(1); return ok ? s[0] : 0; };
+    auto u16_ = [&]() -> u32 { ByteSpan s = take(2); return ok ? u32(s[0] | s[1] << 8) : 0; };
+    auto u32_ = [&]() -> u32 { u32 lo = u16_(); return lo | u16_() << 16; };
+    auto str = [&]() {
+        ByteSpan s = take(u16_());
+        return std::string(s.begin(), s.end());
+    };
+    CarRecordFile f;
+    u32 n = u32_();
+    if (n > 4096) return fail("too many records");
+    for (u32 i = 0; i < n && ok; ++i) {
+        CarRecordFile::Record r;
+        u32 t = u8_();
+        if (t > u32(TableId::ArcadeCar)) return fail("unknown table " + std::to_string(t));
+        r.table = TableId(t);
+        r.label = str();
+        ByteSpan b = take(u16_());
+        r.bytes.assign(b.begin(), b.end());
+        u32 nt = u8_();
+        for (u32 k = 0; k < nt && ok; ++k) {
+            CarRecordFile::Text x;
+            x.offset = u16(u16_());
+            const u32 kind = u8_();
+            if (kind > CarRecordFile::Text::Label) return fail("unknown text kind");
+            x.kind = CarRecordFile::Text::Kind(kind);
+            x.text = str();
+            r.texts.push_back(std::move(x));
+        }
+        if (ok && (r.bytes.size() < 16 || r.label.empty())) return fail("record " + std::to_string(i) + " is too short");
+        f.records.push_back(std::move(r));
+    }
+    if (!ok) return fail("the file ends early");
+    if (p != d.size()) return fail("trailing data");
+    return f;
+}
+
+namespace {
+
+// A car exported from a disc (ModCarDef::records): its own records go in as they are; the shared records they refer to
+// (steering, aids, tyre sizes and compounds) are the disc's when this disc holds the same record, else added under a
+// label of the car's own. The names, maker, price and the mod's extras come from the definition, as for any mod car.
+bool add_exported_car(CarDatabase& db, const ModCarDef& def, std::string* error, const text::JisTable* jis) {
+    auto fail = [&](const std::string& m) {
+        if (error) *error = m;
+        return false;
+    };
+    auto game = [jis](const std::string& utf8) { return text::encode_game_text(text::utf8_decode(utf8), jis); };
+    const std::string path = mod_path(def.file, def.records);
+    std::optional<Bytes> data = read_host_file(path);
+    if (!data) return fail("cannot read its records file " + def.records);
+    std::string err;
+    std::optional<CarRecordFile> file = parse_car_records(*data, &err);
+    if (!file) return fail(def.records + ": " + err);
+    const u64 car_code = db::id_hash(def.label);
+
+    // Shared records: the disc's same record, or a copy under a label of this car's.
+    std::map<u64, u64> remap;
+    std::vector<CarRecordFile::Record*> own;
+    CarRecordFile::Record* car_rec = nullptr;
+    for (CarRecordFile::Record& r : file->records) {
+        if (db::id_hash(r.label) != rd64(r.bytes, 0)) return fail(def.records + ": record " + r.label + " has another id");
+        if (r.table == TableId::Car) {
+            if (car_rec || r.label != def.label) return fail(def.records + ": its car record is not " + def.label);
+            car_rec = &r;
+            continue;
+        }
+        if (part_table(r.table) && rd64(r.bytes, 8) == car_code) {
+            const ByteSpan* have = db.record(r.table, rd64(r.bytes, 0));
+            if (have && rd64(*have, 8) != car_code) return fail("its part " + r.label + " is a record of another car on this disc");
+            own.push_back(&r);
+            continue;
+        }
+        const u64 id = rd64(r.bytes, 0);
+        if (const ByteSpan* have = db.record(r.table, id)) {
+            const size_t n = std::min(have->size(), r.bytes.size());
+            if (std::equal(r.bytes.begin(), r.bytes.begin() + std::ptrdiff_t(n), have->begin())) continue;
+            const std::string l = r.label + "_" + def.label;
+            put64(r.bytes, 0, db::id_hash(l));
+            remap[id] = db::id_hash(l);
+            r.label = l;
+        }
+        db.add_label(r.label);
+        db.put_record(r.table, r.bytes);
+    }
+    if (!car_rec) return fail(def.records + ": no car record");
+    // References to the renamed shared records: every id word of the car's records (ids are 64-bit label hashes).
+    auto apply_remap = [&](Bytes& b, size_t from) {
+        for (size_t o = from; o + 8 <= b.size(); o += 8)
+            if (auto it = remap.find(rd64(b, o)); it != remap.end()) put64(b, o, it->second);
+    };
+    apply_remap(car_rec->bytes, 8);
+    for (CarRecordFile::Record* r : own) apply_remap(r->bytes, 0x10);
+    for (CarRecordFile::Record* r : own) {
+        for (const CarRecordFile::Text& t : r->texts) {
+            if (t.kind == CarRecordFile::Text::Label) {
+                if (t.offset + 8u > r->bytes.size()) continue;
+                db.add_label(t.text);
+                put64(r->bytes, t.offset, db::id_hash(t.text));
+            } else if (t.offset + 2u <= r->bytes.size()) {
+                put16(r->bytes, t.offset, t.kind == CarRecordFile::Text::Unistring ? db.add_unistring(t.text) : db.add_string(t.text));
+            }
+        }
+        db.add_label(r->label);
+    }
+
+    // Raw pokes on its stock records, as for a donor car.
+    Bytes& car = car_rec->bytes;
+    if (car.size() < kCarRecordSize) car.resize(kCarRecordSize, 0);
+    auto stock = [&](int slot) -> Bytes* {
+        const u64 id = rd64(car, 8 + size_t(slot) * 8);
+        for (CarRecordFile::Record* r : own)
+            if (int(r->table) == kCarPartTables[size_t(slot)] && rd64(r->bytes, 0) == id) return &r->bytes;
+        return nullptr;
+    };
+    for (const ModCarDef::Poke& p : def.pokes) {
+        Bytes* b = nullptr;
+        for (size_t i = 0; i < kCarPartTables.size() && !b; ++i)
+            if (kCarPartTables[i] == int(p.table)) b = stock(int(i));
+        if (!b) return fail(std::string("[raw.") + table_name(p.table) + "]: the car has no own record in that table");
+        size_t w = p.type == 'b' ? 1 : p.type == 'h' ? 2 : 4;
+        if (p.offset < 0x10 || p.offset + w > b->size()) return fail(std::string("[raw.") + table_name(p.table) + "]: offset out of range");
+        if (p.type == 'b') put8(*b, p.offset, clamp8(p.value));
+        else if (p.type == 'h') put16(*b, p.offset, u16(std::lround(p.value)));
+        else if (p.type == 'i') put32(*b, p.offset, u32(std::llround(p.value)));
+        else putf(*b, p.offset, float(p.value));
+    }
+    for (int slot : {3, 5, 6, 13, 18})
+        if (!stock(slot)) return fail(def.records + ": no stock chassis, body, engine, drivetrain and gearbox of its own");
+
+    // The car record: its maker by name when this disc has it, the names in every language.
+    std::string maker = game(def.maker);
+    u16 maker_id = 0xFFFF;
+    for (const Car& c : db.cars())
+        if (!db.mod_car(c.label) && to_lower(c.maker) == to_lower(maker)) {
+            maker_id = c.maker_id;
+            break;
+        }
+    if (maker_id == 0xFFFF) maker_id = 0; // (no dealer of its maker here: listed with the makerless cars)
+    put16(car, 0xE0, maker_id);
+    put16(car, 0xE2, maker_id);
+    const u16 name = db.add_unistring(game(def.name)), second = db.add_unistring(" ");
+    for (size_t o : {0xE4, 0xF2, 0x100}) put16(car, o, name);
+    for (size_t o : {0xE6, 0xF4, 0x102}) put16(car, o, second);
+    put16(car, 0xE8, db.add_string(def.label));
+    if (def.year) put16(car, 0xEA, *def.year);
+    if (def.price) put32(car, 0xEC, *def.price);
+    put8(car, 0xF0, 0);
+    if (def.category) put8(car, 0xF1, *def.category);
+    put8(car, 0xF7, 0);
+    put16(car, 0x104, db.add_unistring(maker));
+    db.add_label(def.label);
+
+    // Its arcade record: the car with its own parts and stock settings (as add_mod_car makes one).
+    Bytes arcade;
+    if (const db::Table& at = db.table(TableId::ArcadeCar); !at.records.empty()) {
+        arcade.assign(at.records[0].begin(), at.records[0].end());
+        put64(arcade, 0, car_code);
+        put64(arcade, 8, car_code);
+        for (size_t i = 0; i < kCarPartTables.size(); ++i) put64(arcade, 0x10 + i * 8, rd64(car, 8 + i * 8));
+        stock_arcade_settings(arcade, [&](int slot) -> ByteSpan {
+            if (const Bytes* b = stock(slot)) return *b;
+            const u64 id = rd64(car, 8 + size_t(slot) * 8);
+            const ByteSpan* r = id ? db.record(TableId(kCarPartTables[size_t(slot)]), id) : nullptr;
+            return r ? *r : ByteSpan{};
+        });
+    }
+    const u16 weight = get16(*stock(3), 0x1A);
+    for (CarRecordFile::Record* r : own) db.put_record(r->table, std::move(r->bytes));
+    const u64 engine_id = rd64(car, 8 + 6 * 8);
+    db.put_record(TableId::Car, std::move(car));
+    if (!arcade.empty()) db.put_record(TableId::ArcadeCar, std::move(arcade));
+
+    ModCar m;
+    m.label = def.label;
+    m.mod = def.mod;
+    m.file = def.file;
+    m.exported = true;
+    if (!def.sound_bank.empty()) m.sound_dir = mod_path(def.file, def.sound_bank);
+    m.paints = def.paints;
+    for (auto& p : m.paints) p.first = game(p.first);
+    m.for_sale = def.for_sale;
+    m.description = game(def.description);
+    float ps = 0;
+    if (auto e = db.engine(engine_id)) ps = e->curve_peak_ps() * float(e->torque_scale_pct) / 100.0f;
+    choose_arcade_class(def, float(weight), ps, m);
+    m.driver_side = def.driver_side;
+    m.wheel = def.wheel;
+    m.picture = mod_path(def.file, def.picture);
+    m.thumb = mod_path(def.file, def.thumb);
+    m.logo = mod_path(def.file, def.logo);
+    db.add_mod_car(std::move(m));
+    return true;
+}
+
+} // namespace
 
 bool add_mod_car(CarDatabase& db, const ModCarDef& def, std::string* error, const text::JisTable* jis) {
     auto fail = [&](const std::string& m) {
@@ -415,6 +728,7 @@ bool add_mod_car(CarDatabase& db, const ModCarDef& def, std::string* error, cons
     };
     auto game = [jis](const std::string& utf8) { return text::encode_game_text(text::utf8_decode(utf8), jis); };
     if (db.car(def.label) && !db.mod_car(def.label)) return fail("label '" + def.label + "' is already a disc car");
+    if (!def.records.empty()) return add_exported_car(db, def, error, jis);
     const Car* donor = db.car(def.donor);
     if (!donor) return fail("donor '" + def.donor + "' is not a car on this disc");
     if (db.mod_car(def.donor)) return fail("donor '" + def.donor + "' is a mod car; use a disc car");
@@ -739,9 +1053,13 @@ bool add_mod_car(CarDatabase& db, const ModCarDef& def, std::string* error, cons
         }
     put16(car, 0xE0, maker_id);
     put16(car, 0xE2, maker_id);
+    // Each language's name and second name (car_name_fields). The second ("SUZUKI SPORTS
+    // LIMITED(J)" after "ALTO WORKS") is blank, as on most disc cars: the results and records
+    // show the two together.
     u16 name = db.add_unistring(game(def.name));
+    u16 second = db.add_unistring(" ");
     put16(car, 0xE4, name);
-    put16(car, 0xE6, name);
+    put16(car, 0xE6, second);
     put16(car, 0xE8, db.add_string(def.label));
     put16(car, 0xEA, def.year.value_or(donor->year));
     // The price as the disc stores its own cars' (docs/MODDING.md): credits in the US and
@@ -749,9 +1067,9 @@ bool add_mod_car(CarDatabase& db, const ModCarDef& def, std::string* error, cons
     put32(car, 0xEC, def.price.value_or(donor->price));
     put8(car, 0xF0, 0);
     if (def.category) put8(car, 0xF1, *def.category);
-    // The same names in every language (car_name_fields), and offered in every language
-    // (region byte +0xF7 = 0).
-    for (size_t o : {0xF2, 0xF4, 0x100, 0x102}) put16(car, o, name);
+    // The same names in every language, and offered in every language (region byte +0xF7 = 0).
+    for (size_t o : {0xF2, 0x100}) put16(car, o, name);
+    for (size_t o : {0xF4, 0x102}) put16(car, o, second);
     put8(car, 0xF7, 0);
     put16(car, 0x104, db.add_unistring(maker));
     db.add_label(def.label);
@@ -797,20 +1115,15 @@ bool add_mod_car(CarDatabase& db, const ModCarDef& def, std::string* error, cons
     {
         // Arcade class by weight / power, the game's garage-car table (weight_class.h).
         // Power: the curve's peak with the hidden output factor.
-        float ps = peak_kw * 1.35962f * float(output_pct) / 100.0f;
-        const WeightClass w = class_by_weight(float(weight) / std::max(ps, 1.0f));
-        const std::string by_weight(1, "?cbas"[w.cls]);
-        std::string cls = def.arcade_class;
-        int variant = def.arcade_variant;
-        if (cls == "auto") cls = by_weight;
-        if (variant < 0) variant = by_weight == cls ? w.next : 0;
-        if (cls != "none" && cls != "auto") m.arcade_class = "CLASS_" + to_upper_ascii(cls);
-        m.arcade_variant = std::max(variant, 0);
-        m.arcade_level = def.arcade_level;
+        choose_arcade_class(def, float(weight), peak_kw * 1.35962f * float(output_pct) / 100.0f, m);
     }
     m.wheel = def.wheel;
+    m.driver_side = def.driver_side;
     m.model_lower = def.model_lower_mm * 0.001f;
-    m.model_file = mod_path(def.file, def.model_file);
+    {
+        const std::array<std::string, kCarScenes> files = resolve_model_files(def);
+        for (size_t i = 0; i < kCarScenes; ++i) m.model_files[i] = mod_path(def.file, files[i]);
+    }
     m.picture = mod_path(def.file, def.picture);
     m.thumb = mod_path(def.file, def.thumb);
     m.logo = mod_path(def.file, def.logo);
@@ -818,8 +1131,13 @@ bool add_mod_car(CarDatabase& db, const ModCarDef& def, std::string* error, cons
         // Regen: lift-off deceleration regen_g (default 0.2 g, typical one-pedal driving) turned
         // into motor torque through the driven tyre and the reduction; power-limited at speed.
         float r = 0.33f; // driven tyre radius, m
-        if (auto ts = drive == 1 ? def.front_tire : def.rear_tire)
-            r = ts->rim_in * 0.0127f + ts->width_mm_5 * 5 * 0.001f * ts->aspect_5 * 5 * 0.01f;
+        // (Host floats: a compiler may fuse the sum below into a multiply-add, Clang only within one statement, GCC on
+        // arm64 across them, so the last bit can differ between builds. electric_drive rounds the result.)
+        if (auto ts = drive == 1 ? def.front_tire : def.rear_tire) {
+            const float rim = ts->rim_in * 0.0127f;
+            const float sidewall = ts->width_mm_5 * 5 * 0.001f * ts->aspect_5 * 5 * 0.01f;
+            r = rim + sidewall;
+        }
         float mass = float(weight) + 120.0f; // as the spec builder counts it
         float g = def.regen_g.value_or(0.2f);
         m.regen_torque_nm = def.regen_torque_nm.value_or(overall_ratio > 0 ? g * 9.81f * mass * r / overall_ratio
@@ -861,6 +1179,13 @@ void load_mod_car_files(CarDatabase& db, const std::vector<std::string>& files, 
             continue;
         }
         LOG_INFO("Mod car '%s' (%s) from %s", def->label.c_str(), def->name.c_str(), mod.empty() ? f.c_str() : mod.c_str());
+        // Body textures the game draws white (JPEG, or a file beside the .glb): said here, not left to be found in a race.
+        if (!def->model_file.empty())
+            if (std::optional<Bytes> glb = read_host_file(mod_path(f, def->model_file)))
+                for (const std::string& w : glb_image_warnings(*glb)) {
+                    LOG_WARN("Mod car %s: %s: %s", f.c_str(), def->model_file.c_str(), w.c_str());
+                    db.add_mod_car_warning(f + ": " + w);
+                }
         any = true;
     }
     if (any) db.rebuild();

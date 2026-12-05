@@ -4,7 +4,9 @@
 // (Race screen code map: docs/dev/RACE.md.)
 
 #include "app/screen_race_impl.h"
+#include "game/data/mod_event_def.h"
 #include "game/language_rules.h"
+#include "race/pool_draw.h"
 
 namespace gt3r::race_screen {
 
@@ -29,9 +31,12 @@ DebugPreset read_preset() {
         else if (k == "auto") p.autodrive = v != "0";
         else if (k == "mt") p.manual = v != "0";
         else if (k == "warp") p.warp = std::atof(v.c_str());
+        else if (k == "retry") p.retry = std::atof(v.c_str());
         else if (k == "quit") p.quit = std::atof(v.c_str());
         else if (k == "leave") p.leave = std::atof(v.c_str());
+        else if (k == "place") p.place = std::atoi(v.c_str());
         else if (k == "demo_drive") p.demo_drive = v != "0";
+        else if (k == "line") p.line_pace = float(std::atof(v.c_str()));
         else if (k == "paint") p.paint = std::atoi(v.c_str());
         else if (k == "hud") p.hud = v != "0";
         else if (k == "perf") p.perf = v != "0";
@@ -54,6 +59,9 @@ DebugPreset read_preset() {
         else if (k == "exit_laps") p.exit_laps = std::atoi(v.c_str());
         else if (k == "pause_at") p.pause_at = std::atof(v.c_str());
         else if (k == "skip_at") p.skip_at = std::atof(v.c_str());
+        else if (k == "pod_prompt") p.pod_prompt = std::atoi(v.c_str());
+        else if (k == "pod_stops") p.pod_stops = std::atoi(v.c_str());
+        else if (k == "pod_stops2") p.pod_stops2 = std::atoi(v.c_str());
         else if (k == "split") p.split = v;
         else if (k == "car2") p.car2 = v;
         else if (k == "qm") p.qm = v;
@@ -83,7 +91,7 @@ void RaceScreen::resolve_online() {
     std::optional<game::OnlineCar> oc = game::decode_online_car(net_.car_info);
     if (!oc) return;
     preset_.car = oc->car;
-    preset_.paint = oc->paint;
+    preset_.paint = game::online_car_local_paint(db_, *oc); // (a custom colour: its index here)
     // The exact core's car: its parts and settings, its arcade tyres, its engine condition.
     launch_source_ = exact_online_source(db_, *oc, preset_.course, &run_condition_);
     start_condition_ = run_condition_;
@@ -99,6 +107,15 @@ void RaceScreen::resolve_online() {
 // course = course label (or taken from the race code's event), car = car
 // label or an arcade/opponent variant label (-> its base car).
 void RaceScreen::resolve_launch() {
+    // The camera editor's race: the arcade's Normal race on the course's surface (S class, the
+    // dirt race on dirt), with its field, as Quick race's custom race runs.
+    if (editor_ && launch_.request.event.empty()) {
+        bool dirt = false;
+        for (const data::Course& c : db_.courses())
+            if (c.label == launch_.request.course) dirt = c.surface == 2;
+        const std::string code = dirt ? "ANAD0001" : "ANST0001";
+        if (db_.event(code)) launch_.request.event = launch_.request.race_code = code;
+    }
     // Arcade time trial ("compulsory"): course ids tt01..tt10 are the
     // time-attack events AT010001..AT100001 (course + a fixed car variant).
     const menu::flow::GameRequest& rq = launch_.request;
@@ -138,19 +155,43 @@ void RaceScreen::resolve_launch() {
         race_opponent_paints_ = rq.opponent_paints;
         race_opponent_skills_ = rq.opponent_skills;
         race_no_rubber_band_ = rq.no_rubber_band;
+        race_grid_by_power_ = rq.grid_by_power;
+        race_listed_grid_ = rq.listed_grid;
         race_chosen_laps_ = rq.laps;
         race_player_slot_ = rq.player_slot;
+        race_big_field_ = rq.big_field;
     }
     // Arcade Single Race: the field is drawn from the event's pool with the race module's
-    // generator (gt_mode §20.4), slots 1 .. cars-1.
-    else if (rq.mode == "single_race" && ev && !online_)
-        race_opponents_ = race::draw_opponents(db_, *ev, std::max(int(ev->cars_in_race), 1) - 1, race_info_random());
+    // generator (gt_mode §20.4), slots 1 .. cars-1. A mod event race (Quick race lists them with GT mode's) on its own
+    // grid as GT mode runs it: as listed, or by weight per power, the player on its place.
+    else if (rq.mode == "single_race" && ev && !online_) {
+        const data::ModEvent* me = db_.mod_event(code);
+        const data::ModEventRace* mr = me ? me->race_of(code) : nullptr;
+        const int draws = std::max(int(ev->cars_in_race), 1) - 1;
+        race_opponents_ = mr && mr->grid == 1
+                              ? race::listed_opponents(db_, *ev, draws, &race_opponent_color_ids_)
+                              : race::draw_opponents(db_, *ev, draws, race_info_random(), &race_opponent_color_ids_);
+        if (mr) {
+            race_grid_by_power_ = mr->grid != 1;
+            race_player_slot_ = mr->place > 0 ? std::min(mr->place - 1, int(race_opponents_.size())) : -1;
+        }
+    }
     // The arcade time trial: one timed lap, whatever the event's lap count (presentation §B7).
     if (rq.mode == "time_trial" && ev) race_laps_ = race::kTimeTrialLaps;
     // Time attack / licence tests: a flying start when the event gives one.
     if (ev && (rq.mode == "time_trial" || rq.mode == "go_license" || rq.mode == "go_machine_test"))
         tt_start_ = event_start(*ev);
     if (ev && rq.mode == "go_license") license_event_ = code;
+    // Concept's test with the pace car (RaceTrainingInformation::vf11): entry 1 is the event pool's third car in its pool
+    // paint (the car's first paint when the pool names none).
+    pace_car_ = ev && rq.mode == "go_license" && rq.lead_car && ev->entries.size() >= 3 && !online_;
+    if (pace_car_) {
+        race_opponents_ = {ev->entries[2]};
+        const u32 id = race::pool_color_id(*ev, 2);
+        race_opponent_color_ids_.clear();
+        race_opponent_paints_ = {id == 0xFFFFFFFFu ? 0 : -1};
+        if (id != 0xFFFFFFFFu) race_opponent_color_ids_ = {id};
+    }
     // The solo modes' event on the exact core (its configuration, start and judging times).
     if (ev && (rq.mode == "time_trial" || rq.mode == "go_license" || rq.mode == "go_machine_test" || rq.mode == "free_run" ||
                rq.mode == "go_free_run"))
@@ -175,14 +216,19 @@ void RaceScreen::resolve_launch() {
         // race information has no player car (gcf section 12 word +8 is "", whose label
         // hash is 0), so every slot 0 .. cars-1 is drawn (gt_mode §15)
         // on the race module's state; slot 0 is the car the demo follows.
-        // (A demo with its own car keeps it in slot 0 and draws slots 1 .. cars-1.)
+        // (A demo with its own car keeps it in slot 0 and draws slots 1 .. cars-1.) Each drawn car has its pool entry's
+        // paint when the event gives one (the F1 and some course demos).
         const bool own = !rq.car.empty();
+        std::vector<u32> ids;
         std::vector<std::string> field =
-            race::draw_opponents(db_, *ev, std::max(int(ev->cars_in_race), 1) - (own ? 1 : 0), race_info_random());
-        if (own) field.insert(field.begin(), rq.car);
+            race::draw_opponents(db_, *ev, std::max(int(ev->cars_in_race), 1) - (own ? 1 : 0), race_info_random(), &ids);
+        if (own) field.insert(field.begin(), rq.car), ids.insert(ids.begin(), 0xFFFFFFFFu);
         if (!field.empty()) {
             attract_slot0 = field[0];
             race_opponents_.assign(field.begin() + 1, field.end());
+            race_opponent_color_ids_.assign(ids.begin() + 1, ids.end());
+            event_paint_id_ = ids[0];
+            draw_player_paint_ = !own && ids[0] == 0xFFFFFFFFu; // (drawn with the others, entry 0 first)
             if (std::string c = base_car(field[0]); !c.empty()) preset_.car = car = c;
         }
     }
@@ -251,6 +297,9 @@ void RaceScreen::resolve_launch() {
     aids_options_apply_ = rq.mode == "single_race" || rq.mode == "free_run" || rq.mode == "two_player_battle";
     asm_on_ = menu::flow::option_value(&app_->config(), "assist_asm") != "off";
     tcs_on_ = menu::flow::option_value(&app_->config(), "assist_tcs") != "off";
+    // Concept's car page: the driving assist chosen there (its buttons: ASM and TCS, TCS only, neither).
+    if (rq.assist >= 0) asm_on_ = rq.assist == 0, tcs_on_ = rq.assist <= 1;
+    assist2_ = rq.assist2; // (player 2's own choice on Concept's 2 player car page)
     // Arcade car page: AUTOMATIC / MANUAL (-1 = not chosen: keep the setting).
     if constexpr (requires { rq.transmission; })
         if (rq.transmission >= 0) preset_.manual = rq.transmission == 1;
@@ -278,6 +327,7 @@ void RaceScreen::resolve_launch() {
     }
     LOG_INFO("Race: menu request %s (code %s, course '%s', car '%s') -> %s / %s", launch_.request.mode.c_str(),
              launch_.request.race_code.c_str(), launch_.request.course.c_str(), launch_.request.car.c_str(), course.c_str(), car.c_str());
+    if (!editor_ && !attract_ && !theater_) remember_editor_scene(*app_);
 }
 
 } // namespace gt3r::race_screen

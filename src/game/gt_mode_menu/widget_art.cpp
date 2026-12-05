@@ -6,8 +6,11 @@
 
 #include "game/gt_mode_menu/internal.h"
 
+#include "game/concept_menu.h"
+
 #include "game/gt_setting.h"
 #include "menu/menu_renderer.h"
+#include "sim/exact/params_build.h"
 
 #include <algorithm>
 #include <cctype>
@@ -165,9 +168,7 @@ void widget_draws(const MenuController& ctl, const Element& w, std::vector<menu:
         for (int k = first; k < 100; ++k) {
             char two[4];
             std::snprintf(two, sizeof two, "%02d", k);
-            if (std::find(gt.data().race_codes.begin(), gt.data().race_codes.end(), prefix + two) ==
-                gt.data().race_codes.end())
-                break;
+            if (!gt.data().result_code(prefix + two)) break;
             codes.push_back(prefix + two);
         }
         if (codes.empty()) return;
@@ -240,38 +241,52 @@ void widget_draws(const MenuController& ctl, const Element& w, std::vector<menu:
         return;
     }
     if (cls == "gear_chart") {
-        // Gear chart: engine speed (up) against road speed (right) for each gear, a
-        // sawtooth from the rpm after each upshift to the rev limit; dotted lines.
+        // The settings menu's gear chart (gt_mode §14): each forward gear's line (sim::exact::gear_chart) from its low rpm at
+        // that speed to its high rpm at that speed, road speed to the right on a fixed 0 .. 97.22 m/s (350 km/h) scale
+        // (0x350078), engine speed up to the highest line end, clipped to the box; light green, dark orange for one
+        // frame where the gear's ratio x final changed since the frame before.
         GarageCar* work = setting_work();
         if (!work) return;
-        std::optional<sim::CarSpec> spec = gt.car_spec(*work);
-        if (!spec || spec->gearbox.ratios.empty()) return;
-        const auto& g = spec->gearbox.ratios;
-        const float rev = spec->engine.rev_limit_rpm, fd = spec->gearbox.final_drive;
-        const float radius = spec->axle[1].tire_radius;
-        auto kmh = [&](float rpm, float ratio) { return rpm * 0.10472f * radius / (ratio * fd) * 3.6f; };
-        const float vmax = kmh(rev, g.back()) * 1.05f;
-        if (vmax <= 0 || rev <= 0) return;
-        auto dot = [&](float v, float rpm, SDL_FColor c, float size) {
+        const sim::exact::GearChart g =
+            sim::exact::gear_chart(gt.db(), sim::exact::make_equipment(gt.db(), work->car, work->parts, work->settings));
+        // Every frame the ratio x final words are compared with the last frame's (the chart's construction takes them
+        // without a mark: here, a chart not drawn the frame before).
+        static u32 last_frame = 0;
+        static std::array<float, 8> last{};
+        static std::array<bool, 8> changed{};
+        const u32 frame = ctl.frame();
+        if (frame != last_frame) {
+            const bool fresh = frame != last_frame + 1;
+            for (size_t i = 0; i < 8; ++i) {
+                const float v = float(u16(work->settings.gears[i])) / 1000.0f * (float(work->settings.final_drive) / 1000.0f);
+                changed[i] = !fresh && v != last[i];
+                last[i] = v;
+            }
+            last_frame = frame;
+        }
+        float top = 0;
+        for (int i = 1; i <= g.n && i < 8; ++i) top = std::max(top, float(g.rpm_hi[size_t(i)]));
+        if (top <= 0) return;
+        const float sx = w.w / sim::exact::F::raw(0x42C271C7).host(), sy = w.h / top;
+        for (int i = 1; i <= g.n && i < 8; ++i) {
+            const size_t k = size_t(i);
+            const float xa = w.x + g.speed_lo[k].host() * sx, ya = w.y + float(g.rpm_lo[k]) * sy;
+            const float xb = w.x + g.speed_hi[k].host() * sx, yb = w.y + float(g.rpm_hi[k]) * sy;
+            // 0x23BEF0: a strip 4 wide, its ends shifted across by 2 x (screen) dy / length and up / down by 0.5.
+            const float dy = ya - yb, len = std::hypot(xb - xa, dy);
+            if (!(len > 0)) continue;
+            const float o = 2.0f * dy / len;
             menu::ElementDraw d;
-            d.kind = menu::ElementDraw::Kind::Fill;
-            d.has_box = true;
-            float x = w.x + 4 + (w.w - 8) * std::clamp(v / vmax, 0.0f, 1.0f);
-            float y = w.y + 4 + (w.h - 8) * std::clamp(rpm / (rev * 1.05f), 0.0f, 1.0f);
-            d.box = {x - size / 2, y - size / 2, size, size};
-            d.fill = c;
+            d.kind = menu::ElementDraw::Kind::Quad;
+            d.points[0] = {xa + o, ya + 0.5f};
+            d.points[1] = {xb + o, yb + 0.5f};
+            d.points[2] = {xb - o, yb - 0.5f};
+            d.points[3] = {xa - o, ya - 0.5f};
+            d.fill = changed[k] ? SDL_FColor{128 / 255.0f, 64 / 255.0f, 0, 1} : SDL_FColor{128 / 255.0f, 1, 128 / 255.0f, 1};
+            d.has_clip = true;
+            d.clip = {w.x, w.y, w.w, w.h};
             d.z = w.z;
             out.push_back(d);
-        };
-        // Rev limit line.
-        for (int k = 0; k <= 60; ++k) dot(vmax * float(k) / 60, rev, {0.6f, 0.15f, 0.1f, 0.8f}, 1.2f);
-        for (size_t i = 0; i < g.size(); ++i) {
-            float r0 = i == 0 ? 0.0f : rev * g[i] / g[i - 1];
-            float v0 = kmh(r0, g[i]), v1 = kmh(rev, g[i]);
-            for (int k = 0; k <= 40; ++k) {
-                float t = float(k) / 40;
-                dot(v0 + (v1 - v0) * t, r0 + (rev - r0) * t, {1.0f, 0.68f, 0.0f, 1}, 2.0f);
-            }
         }
         return;
     }
@@ -291,7 +306,7 @@ bool hide_art(const std::string& page, const Element& el) {
     if (!el.widget_class) return false;
     const std::string& c = *el.widget_class;
     // The prize screen's "render_model" marker: its place shows the 3D car instead.
-    if ((page == "car_get" || page == "license_get" || page == "trophy_get" || is_mini_prize(page)) &&
+    if ((page == "car_get" || page == "concept_car_get" || page == "license_get" || page == "trophy_get" || is_mini_prize(page)) &&
         c == "render_model")
         return true;
     // The car renders' own image is the showroom's reflection map (car_select_env), not
@@ -473,10 +488,10 @@ bool car_get_scene(CarGetScene& out) {
     const Show& sh = *ms.show;
     const CarGetRoulette& rl = sh.car_get.roulette;
     if (rl.n <= 0) return false;
-    // The cars item: the carousel until the others have dropped below the
-    // tallest car, then the car won alone. Each car: Translate(place) RotY(heading),
+    // CarsItem::vf3 (0x13D750): the carousel (0x13D938) until the others have dropped below the
+    // tallest car, then the car won alone (0x13DF30). Each car: Translate(place) RotY(heading),
     // the others then Translate(0, drop, 0); its floor light Translate(0, -0.005, 0)
-    // RotY(-heading) Scale(side / 2, 1, side / 2) over the unit square.
+    // RotY(-heading) Scale(side / 2, 1, side / 2) over the unit square (0x13D798, 0x13C2D8).
     for (int i = 0; i < rl.n && size_t(i) < sh.candidates.size(); ++i) {
         const bool lit = rl.current[size_t(i)];
         if (rl.alone() && !lit) continue;
@@ -494,7 +509,7 @@ bool car_get_scene(CarGetScene& out) {
     out.shade = rl.shade();
     out.light_half = rl.side.host() * 0.5f;
     out.light_y = CarGetRoulette::kSpotDrop;
-    // The car get menu camera: eye and look-at from the springs; the up vector
+    // CarGetMenuCamera::vf3 (0x13C668): eye and look-at from the springs; the up vector
     // (0, -dz, dy) / max(|(dy, dz)|, 0.01) of the view direction.
     for (int k = 0; k < 3; ++k) out.eye[k] = rl.eye[size_t(k)].x.host(), out.look[k] = rl.look[size_t(k)].x.host();
     const float dy = out.look[1] - out.eye[1], dz = out.look[2] - out.eye[2];
@@ -516,6 +531,7 @@ bool car_for_widget(const std::string& page, const std::string& cls, std::string
     if (!s) return false;
     if (wheel) wheel->clear();
     if (dirt) *dirt = 0;
+    if (concept_car_for_widget(page, cls, car, paint)) return true; // Concept's prize car page
     if (cls == "render_model" && page == "car_get" && ms.show && ms.show->page == "car_get") {
         // The candidate the roulette is on, in its own paint (the car won once it has stopped).
         const auto& c = ms.show->candidates;

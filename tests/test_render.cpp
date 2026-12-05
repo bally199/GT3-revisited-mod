@@ -361,6 +361,22 @@ TEST(render_post_grade_formula) {
     CHECK(o[0] > 100 && o[0] < o[1] && o[1] < o[2]);
 }
 
+TEST(render_post_grade_own_table) {
+    using G = DrawOptions::PostGrade;
+    // An app's own tables replace the levels and curve; the saturation mix is the same.
+    G g;
+    g.on = true, g.own_table = true;
+    g.black = 0.5f, g.curve[0] = 0; // (ignored with a table)
+    for (int i = 0; i < 256; ++i) g.table[size_t(i)] = {u8(255 - i), u8(i / 2), u8(i)};
+    std::array<u8, 3> o = post_grade_pixel(g, 10, 100, 200);
+    CHECK(o[0] == 245 && o[1] == 50 && o[2] == 200);
+    // Saturation 0: every output channel is the weighted sum over the input channels of its table.
+    g.saturation = 0;
+    o = post_grade_pixel(g, 0, 0, 0);
+    // channel 0's table at 0 is 255 for all three inputs: (trunc(255 x 38 / 128) + trunc(255 x 75 / 128) + trunc(255 x 14 / 128))
+    CHECK(o[0] == 75 + 149 + 27);
+}
+
 TEST(render_gs_pixel_truncates) {
     auto px = [](float t, float c, u8 fog, float f) {
         const float tt[3] = {t, t, t}, cc[3] = {c, c, c};
@@ -387,6 +403,48 @@ TEST(render_gs_pixel_truncates) {
     std::array<u8, 3> b = gs_pixel(tex, base, fog, 255), s = gs_pixel(tex, sheen, none, 255);
     CHECK(b[0] == 46 && b[1] == 45 && b[2] == 46 && s[0] == 25 && s[1] == 23 && s[2] == 20);
     CHECK(b[0] + s[0] == 71 && b[1] + s[1] == 68 && b[2] + s[2] == 66);
+}
+
+TEST(render_picture_multiply_as_the_gs_blend) {
+    // A frame drawn at half strength and multiplied by 2: FIX = min(255, 128 x 2) = 255,
+    // (Cd x 255) >> 7, so each level but 0 comes out one below twice itself, and 128 on saturates.
+    const int half[] = {0, 1, 2, 5, 64, 127, 128, 255}, out[] = {0, 1, 3, 9, 127, 253, 255, 255};
+    for (size_t i = 0; i < 8; ++i) CHECK(int(std::lround(picture_multiply_level(u8(half[i]), 2.0f, false))) == out[i]);
+    for (int v = 0; v < 256; ++v) CHECK(int(std::lround(picture_multiply_level(u8(v), 2.0f, false))) == std::min((v * 255) >> 7, 255));
+    // Scale 1 (FIX 128) or below leaves a level as it is.
+    for (int v = 0; v < 256; ++v)
+        CHECK(picture_multiply_level(u8(v), 1.0f, false) == float(v) && picture_multiply_level(u8(v), 0.5f, true) == float(v));
+    // A pass adding to the frame adds its share at the multiply's slope: over a drawn pixel the
+    // blend's rounded sum is the multiply of the two half-strength levels' sum, for shares below 64.
+    for (int d = 1; d < 128; d += 7)
+        for (int s = 0; s < 64; s += 3) {
+            if (d + s > 127) continue;
+            const float sum = picture_multiply_level(u8(d), 2.0f, false) + picture_multiply_level(u8(s), 2.0f, true);
+            CHECK(int(std::lround(sum)) == (((d + s) * 255) >> 7));
+        }
+}
+
+TEST(render_item_multiply_before_the_picture_scale) {
+    // An item's own full-frame multiply before the picture's scale (DrawItem::pre_fix): at FIX 127
+    // then 255, ((c x 127) >> 7) x 255) >> 7, the GS's two blends, on every level a half-strength
+    // frame holds; 127 alone, (c x 127) >> 7.
+    for (int v = 0; v <= 128; ++v) {
+        CHECK(int(std::lround(picture_multiply_level(u8(v), 2.0f, false, 127))) == ((((v * 127) >> 7) * 255) >> 7));
+        CHECK(int(std::lround(picture_multiply_level(u8(v), 1.0f, false, 127))) == ((v * 127) >> 7));
+    }
+    // 128 (none) changes nothing: the picture's scale alone.
+    for (int v = 0; v < 256; ++v)
+        for (float scale : {1.0f, 2.0f})
+            for (bool adds : {false, true})
+                CHECK(picture_multiply_level(u8(v), scale, adds, 128) == picture_multiply_level(u8(v), scale, adds));
+    // A pass adding to the frame adds its share at the two multiplies' slope: over a drawn pixel the
+    // rounded sum is the GS's result for the half-strength levels' sum, for shares below 64.
+    for (int d = 2; d < 128; d += 5)
+        for (int s = 0; s < 64; s += 3) {
+            if (d + s > 128) continue;
+            const float sum = picture_multiply_level(u8(d), 2.0f, false, 127) + picture_multiply_level(u8(s), 2.0f, true, 127);
+            CHECK(int(std::lround(sum)) == (((((d + s) * 127) >> 7) * 255) >> 7));
+        }
 }
 
 TEST(render_depth_of_field_layers) {
@@ -599,6 +657,44 @@ TEST(render_guard_band_clip_matches_the_original) {
     CHECK(guard_clip(right, near_w, 0, out) == 0);
 }
 
+TEST(render_guard_band_clip_order_by_position) {
+    // A base pass and the lit layer over it list one triangle in different orders (A B C and
+    // B C A, or C B A): clipped in the order of the positions, both are cut into the same
+    // pieces, so the layer's corners lie exactly on the base's.
+    const float A[3] = {-1.0f, -1.2f, 0.05f}, B[3] = {2.0f, -1.2f, 6.0f}, C[3] = {-3.0f, -1.2f, 5.0f};
+    const float* const lists[3][3] = {{A, B, C}, {B, C, A}, {C, B, A}};
+    const auto clip_of = [](const float* p) { return ClipPos{p[0], p[1], p[2]}; }; // (z as the depth)
+    float first[kMaxClipCorners][3]{};
+    int first_n = 0;
+    for (int l = 0; l < 3; ++l) {
+        int order[3];
+        clip_order(lists[l], order);
+        const float* const pos[3] = {lists[l][order[0]], lists[l][order[1]], lists[l][order[2]]};
+        CHECK(pos[0] == C && pos[1] == A && pos[2] == B); // x ascending
+        const ClipPos v[3] = {clip_of(pos[0]), clip_of(pos[1]), clip_of(pos[2])};
+        ClipCorner out[kMaxClipCorners];
+        const int n = guard_clip(v, 0.1f, 0, out);
+        CHECK(n >= 3); // (A lies nearer than the near plane)
+        for (int i = 0; i < n; ++i) {
+            float c[3] = {0, 0, 0};
+            for (int k = 0; k < 3; ++k)
+                for (int j = 0; j < 3; ++j) c[j] += out[i].b[k] * pos[k][j];
+            if (l == 0)
+                for (int j = 0; j < 3; ++j) first[i][j] = c[j];
+            else
+                for (int j = 0; j < 3; ++j) CHECK(c[j] == first[i][j]); // the very same corners
+        }
+        if (l == 0) first_n = n;
+        else CHECK(n == first_n);
+    }
+    // Ties keep the given order.
+    const float D[3] = {0, 0, 1}, E[3] = {0, 0, 1};
+    const float* const tie[3] = {E, D, A};
+    int order[3];
+    clip_order(tie, order);
+    CHECK(order[0] == 2 && order[1] == 0 && order[2] == 1);
+}
+
 TEST(render_guard_band_far_plane) {
     // GT3's far plane (Env0 +0x20, e.g. Super Speedway's 1000 m): the VU's +z flag past it, and
     // the plane cut after the near one, before the sides.
@@ -658,4 +754,21 @@ TEST(render_gamma_setting) {
     CHECK(parse_gamma("9") == kGammaMax);
     CHECK(!gamma_changes(parse_gamma("1.00")));
     CHECK(gamma_changes(1.05f) && gamma_changes(0.95f));
+}
+
+TEST(render_item_depth_scale) {
+    // The far plane as an item's depth: the backdrop's 0.01 modelview scale puts it 100 times as far,
+    // and so does a depth scale of 0.01 (with both, 10,000 times); none without a far plane.
+    render::DrawOptions o;
+    o.far_clip = 1000;
+    render::DrawItem it{};
+    CHECK(render::item_far(it, o) == 1000);
+    it.modelview_scale = 0.01f;
+    CHECK(std::abs(render::item_far(it, o) - 100000) < 1);
+    it.modelview_scale = 1, it.depth_scale = 0.01f;
+    CHECK(std::abs(render::item_far(it, o) - 100000) < 1);
+    it.modelview_scale = 0.01f;
+    CHECK(std::abs(render::item_far(it, o) - 1e7f) < 1e3f);
+    o.far_clip = 0;
+    CHECK(render::item_far(it, o) == 0);
 }

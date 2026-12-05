@@ -15,9 +15,11 @@
 #include "audio/bgm.h"
 #include "audio/engine_sound.h"
 #include "base/bytes.h"
+#include "base/frame_clock.h"
 #include "race/custom_music.h"
 #include "race/music_markers.h"
 #include "race/race_playlist.h"
+#include "race/sound_view.h"
 #include "sim/sim_types.h"
 
 #include <memory>
@@ -88,6 +90,21 @@ private:
 // L1 / R1, the Next / Previous song controls). The songs played are remembered in order, so
 // Previous goes back through them and Next, and a song's end, then forward again before new
 // songs are taken from the playlists.
+// Ours (issue 185): a song control held down keeps skipping, one song every kRepeat seconds after
+// the press's own skip, so a long list can be run through without a press per song.
+class SongSkipHold {
+public:
+    static constexpr double kRepeat = 0.3;
+    // `pressed`: the direction pressed this frame (1 next, -1 previous, 0 none); `held`: the one
+    // held down. Returns the direction to skip now (0 none): the press at once, then every kRepeat
+    // while that direction stays held. A hold with no press seen (held into the race) skips nothing.
+    int update(int pressed, int held, double dt);
+
+private:
+    int dir_ = 0;
+    double timer_ = 0;
+};
+
 class RaceMusic {
 public:
     // Race: every one-player race and solo run; TwoPlayer: 2P battle (the
@@ -157,6 +174,11 @@ public:
     // The race song that started, once, as text ("disc:<id>" / "yours:<id>", hex); the caller
     // saves it for the next run.
     std::optional<std::string> take_song_change();
+    // Ours (the video export): the race song now_playing() shows, as set_first_song's text; and
+    // the next run starting with it from its start, once, without [music] next_race = same's
+    // lasting rule (call after stop(); a song that can't play is passed over).
+    std::optional<std::string> current_song() const;
+    void play_first(std::string_view text);
 
     // A race song as the pause screen shows it.
     struct SongInfo {
@@ -226,33 +248,38 @@ private:
     bool song_changed_ = false;   // a race song started (take_song_change)
     sound::MadsMarkers fallback_; // the markers of a race song without its own (follow_piece)
     Cues last_;
-    std::mt19937 rng_{std::random_device{}()};
+    std::mt19937 rng_{frame_clock::random_seed()}; // (--shot: the same songs on every run)
 };
 
 // Engine notes of the other cars, placed like GT3 does: volume
-// min(1, 32 / d) (d = horizontal distance to the camera, >= 0.25 m), Doppler
-// (c + v_listener) / (c + v_source) along the camera->car direction
-// (c = 331.45 m/s), per-view channel gains ("other car" columns). GT3 sounds
-// every car and lets the voice allocator drop quiet voices; we give the
-// nearest `max_voiced` cars a note (4 voices each) to stay inside 46 voices.
+// min(1, 32 / d) (d = horizontal distance to the camera in its frame, >= 0.25 m),
+// Doppler (c + v_listener) / (c + v_source) along the camera->car direction
+// (c = 331.45 m/s), the listener moving with the camera, and each car's view
+// (race::sound_view). GT3 sounds every car and lets the voice allocator drop
+// quiet voices; we give the nearest `max_voiced` cars a note (4 voices each) to
+// stay inside 46 voices.
 class OpponentEngines {
 public:
     struct Car {
         u16 sound_id = 0;
         u8 variant = 0;
+        std::string sound_dir; // an exported mod car's own banks
         float cd = 0.35f; // drag coefficient for the wind unit
     };
-    void load(Vfs& vfs, const std::vector<Car>& cars);
-    // `listener`/`listener_velocity`: camera position and the followed car's velocity.
-    // `right`/`forward`: the listener's (camera's) unit axes, for GT3's stereo pan.
+    void load(Vfs& vfs, const std::vector<Car>& cars, EngineBanks* banks = nullptr); // (banks: EngineSound::load)
+    // `listener`/`listener_velocity`: the camera's position and velocity (CameraRig::eye_velocity).
+    // `right`/`forward`: the listener's (camera's) unit axes, for GT3's stereo pan. `kind`: the
+    // camera's sound kind; `target`: the car the camera follows (-1 none), heard with the target's
+    // view and, in the cockpit, at the camera.
     void update(VoiceMixer& mixer, const sim::Vec3& listener, const sim::Vec3& listener_velocity,
                 const sim::Vec3& right, const sim::Vec3& forward, const std::vector<const sim::VehicleState*>& states,
-                double dt, const std::vector<float>* slipstream = nullptr);
+                double dt, CameraSound kind, int target, const std::vector<float>* slipstream = nullptr);
     void stop(VoiceMixer& mixer);
+    // Car i has its engine note now (one of the nearest max_voiced).
+    bool voiced(int i) const { return i >= 0 && size_t(i) < active_.size() && active_[size_t(i)]; }
 
     int max_voiced = 5;    // cars with an engine note at once
     int max_wind = 2;      // of those, the nearest with their wind unit (voice budget)
-    EngineSound::View view = EngineSound::View::ChaseOther;
     // GT3: full volume within 32 m, then 32 / d.
     static float attenuation(float horizontal_distance);
     // Doppler factor for a source moving with v_src and a listener with v_lis

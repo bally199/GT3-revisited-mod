@@ -33,6 +33,7 @@
 
 #include <SDL3/SDL_render.h>
 
+#include <algorithm>
 #include <map>
 #include <memory>
 #include <optional>
@@ -71,15 +72,80 @@ std::string result_car_name(const data::CarDatabase& db, const std::string& labe
 // "+N lap(s)" when lapped, "Running..." when not finished. Times in seconds.
 std::string result_time_text(bool winner, bool finished, double time, double winner_time, int laps_behind);
 
+// The pages of the results panel (result1.pmb's title bars): RACE RESULTS after every race, then
+// in a championship round POINTS and TOTAL POINT.
+enum class ResultPage { Results, Points, TotalPoints };
+
+// What the panel shows of a page: its window's clock (`t`, seconds since it started: the race
+// results' since the player finished, the points pages' since they opened), when its bars start
+// (`delay`: the race results' title bar 5 s after the finish, the points pages' at once) and the
+// fade-out of a page being closed (`alpha`).
+struct ResultPanelView {
+    ResultPage page = ResultPage::Results;
+    double t = 0;
+    double delay = 5.0;
+    float alpha = 1;
+};
+
+// Championship points for a finishing place (0-based): the program's signed bytes 0x352D78 read by
+// place (0x238A80; after them the program's data holds zeros, so places 7 and 8 score none).
+// PAL 0x354710, NTSC-J 0x34CEF0: the same table. `table`: a mod event's own points by place (ours,
+// game::GtMode::points_table: past its end none), empty = the program's.
+int championship_points(int place, std::span<const int> table = {});
+// A points cell of the panel ("%c%d" + "pt" under 2, else "pts"; NTSC-J "%c%d pt", 0x1B1830):
+// `sign` '+' on the POINTS page, ' ' on TOTAL POINT. `lang` the game's language (JP: the NTSC-J text).
+std::string result_points_text(char sign, int points, std::string_view lang = "US");
+// TOTAL POINT's order (fn_00175790): the rows in finishing order, each with its points before the
+// round (`before`, same order) plus its place's; sorted by that total, highest first, a tie in
+// finishing order. Returns the row indices in panel order and fills `totals` by row.
+std::vector<size_t> total_points_order(std::span<const int> before, std::vector<int>& totals, std::span<const int> table = {});
+
+// When the results panel turns its pages and when the race ends (ResultArcade::vf9 0x174EF8,
+// ResultChampionship::vf4 0x1753F8). Each page waits until its window is fully shown
+// (ResultsOverlay::fully_shown_time); from then a timer runs while every car has finished (10 s on a
+// championship round's RACE RESULTS and POINTS, 15 s otherwise and on TOTAL POINT, which always runs
+// it), and confirm (Circle / Cross) or the timer's end moves on: in a championship round the page
+// fades out over 0.5 s and the next one opens at once; after the last page the race ends.
+class ResultPanelFlow {
+public:
+    static constexpr double kResultsDelay = 5.0, kFadeOut = 0.5;
+    void reset(bool championship);
+    // `now`: seconds since the player finished (60 Hz steps); `rows`: the panel's rows. True when
+    // the race ends.
+    bool update(double now, size_t rows, bool all_done, bool confirm);
+    ResultPage page() const { return page_; }
+    ResultPanelView view(double now) const;
+
+private:
+    bool championship_ = false;
+    ResultPage page_ = ResultPage::Results;
+    double page_start_ = 0;   // the page's window start (the race results': the finish)
+    double close_start_ = -1; // the page's fade-out started (-1: not closing)
+    double timer_ = 15.0;
+    double last_ = 0;
+    bool all_done_ = false; // every car has finished (kept once seen; TOTAL POINT sets it)
+};
+
 class ResultsOverlay {
 public:
     bool load(const Vfs& vfs, SDL_Renderer* r, const std::string& lang = "US");
-    // t = seconds since the player finished.
+    // `view`: the page, its clock and fade (ResultPanelView); the rows' time column holds the
+    // page's text (times, "+10pts", "10pts").
     // `icons`: when set, filled with each row's car-icon rectangle (UI units; empty while the row
     // is not shown) and the names move right to make room (the 2P panel's car pictures).
+    void draw(SDL_Renderer* r, text::GameFonts& fonts, const std::vector<ResultRow>& rows, const ResultPanelView& view,
+              const SDL_FRect& dst, std::vector<SDL_FRect>* icons = nullptr);
+    // The race results at `t` seconds since the player finished.
     void draw(SDL_Renderer* r, text::GameFonts& fonts, const std::vector<ResultRow>& rows, double t, const SDL_FRect& dst,
-              std::vector<SDL_FRect>* icons = nullptr);
-    static double fully_shown_time(size_t rows) { return 7.0 + 0.12 * double(rows); }
+              std::vector<SDL_FRect>* icons = nullptr) {
+        draw(r, fonts, rows, ResultPanelView{ResultPage::Results, t}, dst, icons);
+    }
+    // The most rows the panel shows (a bigger field than GT3's: the first 7 and the player's, draw()).
+    static constexpr size_t kShownRows = 8;
+    // The window is fully shown (its last bar's fade done; fn_001B1DF0's ready time) at this clock.
+    static double fully_shown_time(size_t rows, double delay = ResultPanelFlow::kResultsDelay) {
+        return delay + 2.0 + 0.12 * double(std::min(rows, kShownRows));
+    }
 
 private:
     std::optional<menu::MenuScene> scene_;
@@ -152,8 +218,9 @@ public:
 //   frames, 2 s fly-in then the loop), the word (GOLD / SILVER / BRONZE, sw_20 x 1.25 at
 //   (320, 336), alpha over ~31 frames, shadowed) and the time ((320, 112), over 60 frames);
 //   a 300-frame hold, then 300 frames that confirm (Circle / Cross) can skip.
-//   No medal (slower than bronze / FAIL): after 60 frames a bluish wash (alpha 0 -> 0.5
-//   over 30 frames) and the text in two copies 30 px above / below y 224 that merge over
+//   No medal (slower than bronze / FAIL): after 60 frames a wash of (160, 160, 255) subtracted
+//   from the frame (blend 0x42; alpha 0 -> 0x40 of 0x80 over 30 frames: darker, the blue gone
+//   first) and the text in two copies 30 px above / below y 224 that merge over
 //   ~31 frames (the time at y 140 for TIME EXPIRED); a 300-frame hold, then 48 frames
 //   (licence) or 240 confirm-skippable frames (time trial).
 class LicenseResultOverlay {
@@ -172,9 +239,65 @@ public:
     // Medal: the dim (drawn before the model) and the word + time (after it).
     void draw_dim(SDL_Renderer* r, int frame, const SDL_FRect& dst);
     void draw_medal(SDL_Renderer* r, text::GameFonts& fonts, int frame, int medal, double time, const SDL_FRect& dst);
-    // No medal: `text` ("FAIL", "TIME EXPIRED"); `time` < 0 = no time line.
+    // No medal: `text` ("FAIL", "TIME EXPIRED": game text, the realtime text's own bytes); `time` < 0 = no time line.
     void draw_fail(SDL_Renderer* r, text::GameFonts& fonts, int frame, const std::string& text, double time,
                    const SDL_FRect& dst);
+};
+
+// Gran Turismo Concept's examination message: the pod race's disqualification (concept §9.2: SimpleExamDisplay with
+// its SimpleExamMessages, GT3's time-trial fail display with a byte that keeps the message up). Steps count at 60 a
+// second from the display's stage 1 (step 1: the fail jingle, our first step after the disqualification); the 60 Hz
+// builds' values (2002 Tokyo-Geneva Europe's 50 Hz program holds the same times: 50 steps, a fade of 0.02, 150, 200).
+//   SimpleExamDisplay::vf23: sub 0 sets a 60-step timer; the message starts once it has run out (step 61, its fade 0).
+//   SimpleExamMessages::vf2 (one call a step, then SimpleExamMessages::vf3 counts its timer down): state 1 adds the
+//   fade step to the fade (EE singles) until it is 1 or more (61 steps: the last one about 1.0167), then a 180-step
+//   hold; at its end the fade is set to 1 and, with the byte (+0x1C: the two-player halves) set, the message stays,
+//   flagged held (+0x1D); else state 3 takes the step off until the fade is below 0 (61 steps: the EE's subtraction
+//   drops the step's low bits in the alignment), and the message is done (+1, no longer drawn).
+//   SimpleExamDisplay::vf23 sub 3: then 240 steps or a confirm (pad bit 0x40) and the display's stage 3, the next
+//   step event 1: the race ends. So the message is up for 302 steps (5 s) and the race ends 4 s after it has gone.
+//   SimpleExamMessages::vf5 draws, while the message is up, the wash (160, 160, 255) with alpha
+//   (int(fade x 128) & 0xFF) >> 1 in the GS's 0x80 units (half at most), subtracted from the screen (blend 0x42), and the text in `sw_20` at
+//   1.5 x 1.5, (160, 192, 64) with alpha int(fade x 128) & 0xFF, in two copies at y 224 + s and 224 - s,
+//   s = int((1 - fade) x 30) (in doubles, toward zero), centred on x 320: the copies meet as it fades in and part again
+//   as it fades out. In the game's wide mode (16:9) the text's x scale is 0.75 (it keeps its 4:3 shape on the
+//   stretched picture) and the wash runs from x = 320 - (320 x 4 / 3 + 1) for int(2 x (320 x 4 / 3 + 1)): -107 for
+//   855, the frame widened to the 16:9 screen as the HUD's pushed rows (106 a side). Ours: `wide` (a screen wider than
+//   4:3, the HUD's 16:9 rules) draws the text in the 640 x 448 frame kept 4:3 in the middle of the rectangle (as
+//   race::Hud lays out its frame) and the wash over the whole rectangle.
+class ConceptExamMessage {
+public:
+    static constexpr int kDelay = 60; // SimpleExamDisplay::vf23 sub 0 (Geneva Europe 50)
+    static constexpr int kHold = 180; // SimpleExamMessages::vf2 state 1 -> 2 (Geneva Europe 150)
+    static constexpr int kWait = 240; // SimpleExamDisplay::vf23 sub 3 (Geneva Europe 200)
+    // The fade's step, 1/60 (Geneva Europe 0.02; the Asian Tokyo-Geneva's one bit lower, as many steps).
+    static constexpr u32 kFadeStepBits = 0x3C888889;
+
+    struct Look {
+        bool shown = false; // the message is drawn (started and not done)
+        bool held = false;  // a staying message's hold has ended (the two-player half is flagged)
+        float fade = 0;     // the message's fade (+0x10, the same as +0x14)
+    };
+    // The message at display step `step` (1 = stage 1); `stay`: the two-player halves' (never fades out).
+    static Look at(int step, bool stay);
+    static int start_step() { return kDelay + 1; }
+    static int fade_in_steps();  // 61
+    static int fade_out_steps(); // 61
+    // The step a staying message is flagged held (302), the step the message is done (363), the first step a confirm
+    // ends the wait (364) and the step event 1 is posted without one (604).
+    static int held_step() { return start_step() + fade_in_steps() + kHold; }
+    static int done_step() { return held_step() + fade_out_steps(); }
+    static int confirm_from() { return done_step() + 1; }
+    static int event_step() { return done_step() + kWait + 1; }
+
+    // Draws the message as `look` (nothing when it is not shown); `text` is game text, `wide` the game's wide mode.
+    static void draw(SDL_Renderer* r, text::GameFonts& fonts, const Look& look, const std::string& text,
+                     const SDL_FRect& dst, bool wide = false);
+    // The frame the text is drawn in: `dst`, or with `wide` the 4:3 box of its height in its middle.
+    static SDL_FRect text_frame(const SDL_FRect& dst, bool wide);
+    // The draw's values: alpha in the GS's 0x80 units (int(fade x 128) & 0xFF; the wash half) and the copies' split.
+    static int alpha128(float fade);
+    static int split(float fade);
 };
 
 // What a quick-menu item does: the item's .mbl action string, as the original's quick-menu
@@ -202,16 +325,16 @@ enum class QmAction {
 QmAction quick_menu_action(std::string_view action);
 
 // The list column a quick-menu widget shows and its row (0-based), by the widget's game-code
-// class, as the list setters read list entry n - 1: qm_list_car_name<n> the car
-// name, qm_list_time<n> the time, qm_pt<n> the points; else by
+// class, as the list setters read list entry n - 1 (fn_0012D8C0): qm_list_car_name<n> the car
+// name (0x12D040), qm_list_time<n> the time (0x12D240), qm_pt<n> the points (0x12D328); else by
 // the names rank<n>_name / rank<n>_time; None for any other widget.
 enum class QmColumn { None, Name, Time, Points };
 QmColumn quick_menu_column(const menu::Element& e, int& row);
 
-// The result menu's list after a race: the finishing order `finish` (only when the
+// The result menu's list after a race: the finishing order `finish` (fn_0012F070, only when the
 // player finished). Left by pause EXIT (not finished): a championship round's list is not
-// refilled, the list of its pre-round menu, `grid` (the grid order, no times, the
-// player's row marked), when there is one; a GT race's is cleared, every row "---"
+// refilled (0x1338EC), the list of its pre-round menu, `grid` (the grid order, no times, the
+// player's row marked), when there is one; a GT race's is cleared (0x13306C), every row "---"
 // with no time and no player mark; other runs keep `finish`.
 enum class ResultList { Other, GtRace, Championship };
 std::vector<ResultRow> result_menu_list(ResultList kind, bool finished, std::vector<ResultRow> finish,
@@ -221,16 +344,17 @@ std::vector<ResultRow> result_menu_list(ResultList kind, bool finished, std::vec
 // car of the field runs it, and each keeps its best lap of that practice (ms; kPracticeNoTime for none). `best` is by
 // entry: 0 the player, k opponent k - 1.
 constexpr u32 kPracticeNoTime = 0x157529FF; // GT3's "no time" (359,999,999 ms)
-// Whether the practice re-grids the field (and its own test): the player set a lap.
+constexpr int kQuickMenuRows = 6; // the places the quick menus' layouts list
+// Whether the practice re-grids the field (0x133B38, and fn_0012E920's own test): the player set a lap.
 bool practice_regrids(std::span<const u32> best);
-// The grid after it (GT race, championship): each pair of entries with different best laps counts
+// The grid after it (GT race fn_0012E920, championship fn_0018DFA8): each pair of entries with different best laps counts
 // one place against the slower (an unsigned compare, so no time is the slowest; equal times count nothing), then each
 // entry in entry order takes the slot of its count, or the next one not yet taken (equal times in entry order). Entry k's
 // new grid slot.
 std::vector<int> practice_grid(std::span<const u32> best);
-// The GT race pre-race menu's list after a free practice (with its flag 0; before the first, flag 1:
+// The GT race pre-race menu's list after a free practice (fn_0012F160 with its flag 0, 0x133174; before the first, flag 1:
 // every time none): the rows in grid order (`rows`, by grid slot), each with its car's best lap of the practice. A
-// championship round's list is the grid with the points: its layout has no time column, and its
+// championship round's list (fn_0012F290, 0x133B84) is the grid with the points: its layout has no time column, and its
 // entries keep no time.
 void practice_list_times(std::vector<ResultRow>& rows, std::span<const u32> best);
 
@@ -316,6 +440,8 @@ private:
     std::string set_name_;
     std::optional<menu::MenuScene> inset_;
     std::unique_ptr<menu::MenuRenderer> inset_renderer_;
+    u32 inset_age_ = 0;                  // frames since the inset page was added
+    text::GameFonts* fonts_ = nullptr;   // the fonts the menu was loaded with (the inset's text)
     u16 ignore_ = 0xFFFF; // keys held since the menu opened
     double acc_ = 0;
     std::vector<std::string> sounds_;

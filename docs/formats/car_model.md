@@ -31,7 +31,7 @@ model.
 0x08 u32                "GTM1" body model
 0x0C u32                "GTTR" tyre
 0x10 u32                "GTTW" wheel
-0x14 u32                end of data (file size - 64)
+0x14 u32                end of data (file size - 64; a modified game's files may leave it 0: the reader then takes the file's end)
 0x18..0x3F 0
 end: 64 bytes, "dummy" + zeros
 ```
@@ -81,7 +81,13 @@ wl0001, wl0002 / wl0003 (F094/H, F094/S), wl1001 (F686/M), pd0001, pd0010,
 ma0095 (787B), ni0062 (R390 GT1), ty0056, ty0141 / ty2056 (GT-One), mb0010,
 op0003 / op0011, va0003 / va0011, tf0001, cv0024, la0007 / la0008 (Stratos, one
 point). `cars/eve/` has them on the same 24, `cars/night/` on the same but
-ml0001 and pd0001.
+ml0001 and pd0001 (NTSC-U and NTSC-J; PAL's night models keep them all). Where a time of
+day's model has them they are the day model's, value for value, on every GT3 disc and every
+later (Concept) disc, whose eve and night models all keep the day models' points
+(`car_spark_points_disc`, `concept_disc_car_spark_points`). The race sparks from the model it
+draws (the race car model loaded from `cars/day/`, `cars/night/` or `cars/eve/` by the course's
+Env0 flags, presentation §T1), so the only difference the time of day makes is that the night
+F688/S and pd0001 of NTSC-U and NTSC-J make no sparks.
 
 ### GTTR (tyre)
 
@@ -94,8 +100,11 @@ ml0001 and pd0001.
 Flags: bit 0 the race's tread blur (the texture redrawn as shifted copies while
 the wheel turns, see "Wheel spin blur"), bit 1 a symmetric tyre (below). On the disc
 (repeats, flags) are (2, 0) on 227 cars, (1, 1) on 52 and (1, 3) on 7. The
-`tire/n1..n49` files have the same structure; the embedded one equals
-`tire/n1`. There is no tyre geometry: the game builds it (see "Tyres" below,
+`tire/n1..n49` files have the same structure, and `menu/tire/n1..n49` hold the
+same pictures at the menus' size. On NTSC-U 1.10 each car's two embedded
+textures are those of one number (`tire/n1` on most), but for `fo0007` and
+`fo0030`, whose pair is in neither folder. A texture pack's picture for one of
+a car's two shows on both (ours; `CarModelOptions::other_tyre`). There is no tyre geometry: the game builds it (see "Tyres" below,
 `tyre_model.*`).
 
 ### GTTW (wheel) — also `wheel/<id>`
@@ -168,8 +177,8 @@ the node is drawn. Operand sizes (bytes after the opcode); all
 |---|---|---|
 | 00 | 0 | end |
 | 01 | 0 | no-op |
-| 02 / 03 | u8 / u16 | call node |
-| 04 / 05 | u8 / u16 | draw chunk |
+| 02 / 03 | u8 / u16 | call node (a node the model lacks: nothing) |
+| 04 / 05 | u8 / u16 | draw chunk (a chunk the model lacks: nothing) |
 | 06 | u16 id, u8 n, s16 rel[n] | switch on the model's callback value `id` (out of range = skip). Cars: id 0 = the brake pedal (branch 1: lit lenses); ids 1-5 set the phase of the next op 0x35 (below) and give 0 |
 | 07 | 16 B sphere, u8 n, s16 rel[n] | LOD switch, branch = min(lod, n-1) |
 | 08 / 09 | s8 / s16 | relative jump |
@@ -191,6 +200,8 @@ the node is drawn. Operand sizes (bytes after the opcode); all
 | 2B / 2C | u8 / u16 | select texture set (index into 0x2C, or the 0x34 table of the active texture LOD) |
 | 34 | f32 | phase (clamped 0..1) of the next op 0x35 |
 | 35 | u16 base, u16 count | draw an animated chunk range: chunk base + min(phase x count, count - 1), morphed by the fraction (course.md "+0x3C") |
+
+An op none of these (no disc's model has one; a modified game's may) ends the node's program there.
 
 Render-state ops that matter for cars (each sets GS drawing state):
 
@@ -241,20 +252,58 @@ in their alpha (texel alpha 0 = hole, otherwise 0x21..0x80). The opaque body
 passes run with the alpha test (alpha > 0x20), which cuts the wheel arches,
 grilles and so on out of flat side panels; without it the wheels are hidden
 behind dark panels (the R34 front wheels, for example). The decoder applies the test as a binary-alpha copy of
-the texture plus `kAlphaTest` (`Options::program_alpha_test`). The opaque
+the texture plus `kAlphaTest` (`Options::program_alpha_test`). Many of these
+textures are sampled point-filtered (their Tex1 record's TEX1 has MMAG NEAREST, and
+the game sends it to the GS as stored), so the colour of a cut texel never shows, and
+some are keyed in a loud colour there (the Astra Touring Car's headlamp surrounds:
+pure red). We filter bilinearly, so the copy of such a texture gives its cut texels
+the colour of their nearest kept ones (`gtm1::colour_cut_texels`), across the
+texture's edge only where some face repeats it there. Faces whose UVs stay inside
+their texture on an axis (within a float step) sample it clamped on that axis
+(`gtm1::mark_inside_uvs`, `scene::kClampU` / `kClampV`, on every GTM1 model): the
+Astra's grille is two mirrored halves meeting on the texture's right edge, and
+repeating it there brought in the left edge's chrome as a white line down the
+middle (issue 409). The opaque
 passes also write the texel alpha to the frame buffer, and the
 reflection passes (normal in the UV slot, env map from a runtime slot) are
 blended Cs·Ad + Cd: reflection weighted by that alpha.
 `Options::weighted_reflection` turns these into `kAdditive | kEnvironmentMap |
-kUnlit | kNoDepthWrite` primitives. Reflection triangles whose three corners
-come from the same textured pass get that pass's texture and UVs, and the renderer
-weights the reflection per pixel by the texel alpha (0 in the cut-outs, so the
-reflection doesn't haze over the wheels in the arches). The remaining triangles
-are untextured with a per-vertex weight. Glass is a nearly uniform dark texture
+kUnlit | kNoDepthWrite` primitives. A reflection triangle that an earlier pass drew
+exactly (the same three corners) gets the texture and UVs of the last such pass, and
+the renderer weights the reflection per pixel by its texel alpha. Where that pass
+is alpha-tested, its failing texels write nothing on the GS, so the alpha that lay
+there before stays: the primitive carries the test's reference and that earlier
+alpha (`scene::Primitive::under_ref` / `under_alpha`; the triangle's own under it,
+else, where the triangle's texels include cut-out ones, the alpha of the nearest
+triangle an earlier pass wrote within 60 cm behind it (looking into the car), else
+the mean of its corners', in five steps), and the renderer weights texels at or
+below the reference with it. In the wheel arches that is
+usually 0, so the reflection doesn't haze over the wheels; in the windows the roof
+and pillar passes cut out, it is the alpha-only shell's 0x80 (the Alto Works,
+`sz0004`: issue 278) or the cabin's (the Celica GT-FOUR's rear window, `ty0028`:
+issue 378, where most of the frame's corners had nothing written and the glass went
+dark). Otherwise, triangles whose three corners come from the same
+textured pass get that pass's texture and UVs; the remaining triangles are
+untextured with a per-vertex weight. Matching corners alone took a triangle that
+spans two overlapping packets (the MR2 G-Limited's hood, `ty0076`) or a window cut
+into a pass as that pass's own, which left flat patches and unreflecting glass.
+Checked in a GS dump of the original's garage (Alto Works): the reflection over
+its windows draws on the frame alpha the shell wrote. Glass is a nearly uniform dark texture
 with GS alpha ≈ 0x73, drawn with normal blending and the alpha channel
 write-masked, so it is ~90 % dark plus the reflection on top. The glass's own
 texture is used as its reflectivity because the real Ad (whatever lies
-behind it) is unknown, unless an alpha-only pass sets it.
+behind it) is unknown, unless an alpha-only pass sets it or an earlier reflection
+pass drew within 1 cm of it. Where two write-masked passes cover the same triangle (a
+windshield's tint and its glass), neither writes Ad, so the more reflective of the two
+estimates stands: the cabin behind is at about full alpha, and the first-drawn tint (alpha 0
+over the Pagani Zonda's glass) left patches of the windshield without a reflection. Each reflection pass leaves Ad = 0x80 where it draws
+(its vertex alpha), so a later one over it adds at full weight. Checked in a GS dump
+of the original's race (Celica GT-FOUR, Super Speedway): after the window frame the
+alpha in its cut-out is the cabin's 0x80, the first reflection pass (DATE) draws
+nothing there, and the second one, over the glass 5 mm inside the first's triangles,
+adds at full weight. The Lancer Evolution VII's rear window (`mi0093`) shows the
+same rule the other way: with only the first pass over it, the glass shows the
+cabin with no reflection.
 
 Alpha-only passes (FBMSK 0x00FFFFFF; 69 draws on 62 models in `cars/day/`) are
 drawn over the glass before its reflection: the frame alpha they write (texel ×
@@ -265,6 +314,14 @@ decoder takes them as the weight and draws nothing for them. Depth-only passes
 a part drawn without depth writes, after its reflection (`nm0006`'s windows);
 they are `scene::kDepthOnly` primitives, drawn in model order with the blended
 passes.
+
+Behind the glass of most closed bodies sits an alpha-tested panel: either a flat
+black pane that blacks the window out from outside, or a simple interior (dash,
+seats, steering wheel) painted in shades of grey. `mark_car_glass` flags the
+glass, the reflection, alpha-only and depth-only passes on its corners and the
+flat black panes within 15 cm of it `scene::kGlass`, so VR's in-car view can leave
+them out (`[vr] car_windows = clear`); painted interiors stay. US 1.10 finds glass on
+239 of 244 bodies (not the F1 car and a few rally, race and sample bodies).
 
 Offsets in `06`/`07`/`08`/`09`/`0A` are relative to the address of the operand
 field that holds them. Ops 0x0C and 0x10 (matrices) appear in a few cars only
@@ -396,6 +453,36 @@ counter-clockwise when seen from the side the vertex normals point to
 (1825 of 1842 triangles agree on `am0006`; the rest are degenerate stitches).
 Each VIF packet stays under about 0x80 vertices, so that it fits in double-buffered VU1 memory.
 
+### Skinned models (`bike/man*.mdl`, Gran Turismo Concept 2002 Tokyo-Geneva)
+
+The `bike/` folder of the later Concept discs holds plain GTM1 models (a bike, tyres, a rider
+shadow, an older rider in rigid parts) and four **skinned** riders (`man`, `man2`, `man3`,
+`man4`). A skinned model has two things GT3's models do not:
+
+- Header `+0x40`: offset of the skeleton, one 4 x 4 matrix (row vectors, like op 0x0C) per
+  bone, 24 or 25 of them, up to the texture set table. Each maps model space to the bone's
+  space in the stored pose (the inverse bind matrix: a bone's joint is at `-t * R^T`).
+- Its packets unpack only the GIF tag, the strip table and S,T. The vertices follow the
+  packet's VIF data inside the chunk (the next packet starts after them):
+
+```
+u16 vertex count        the strip table's total
+u16 0x80 | 0x40         where the normals go: 0x80 lit chunks, 0x40 reflection chunks (kind 2)
+groups until the count is reached:
+  u16 vertices | 0x8000 when another group follows
+  u16 4
+  u8  bone[4]
+  per vertex, 40 bytes: f32 position[3], f32 normal[3], f32 weight[4]
+```
+
+Groups collect the vertices that share a set of four bones. Weights sum to 1, or to 0.9 and up
+where a vertex with more influences kept its four largest. Positions and normals are in model
+space in the stored pose (standing, arms out, Y up), so a packet decodes to that pose as it is:
+`Gtm1::decode_packet` reads the block when a packet has strips and no positions, and returns
+the weights in `DecodedPacket::skin`; `Gtm1::inverse_bind` holds the skeleton. The riding pose
+is not in the model file (the program computes it; `bike/bikeman_e3.bin`, 48 bytes of
+parameters, is not decoded), and nothing here animates the bones.
+
 ## Textures
 
 Texture sets are ordinary Tex1 sets (see FORMATS.md). Car body sets use 4-bit
@@ -405,6 +492,15 @@ y = (i >> 3) + (CSA >> 1)·2 of the 32-bit CLUT rect at CBP (width 1).
 `GsMemory::decode_rgba` ignores CSA, which made painted panels decode grey.
 `gtm1::decode_texture_set` has its own CSA-aware path for indexed textures with
 32-bit CLUTs.
+
+Every texture of every car (the bodies of `cars/day/`, `eve/`, `night/` and
+`menu/cars/`, and the rims of `wheel/`) has MXL 0 in its Tex1 record's TEX1: the
+GS samples the full-size image only. The car bodies are drawn that way
+(`gtm1::Options::gs_mip_levels`, `scene::Texture::no_mips`): mips would blend a
+packed picture with its neighbours far away (the 787B's windshield went the
+orange of the paint around it). Texture pack and livery pictures keep
+their mips, and so do the rims: our spin blur reads one (presentation §S). Courses differ: about 1,100 of their textures
+have MXL 1-3.
 
 **Paint.** Tex1 +0x20 is an offset (from the Tex1 start, 0 = none) to
 `u32 V; u32 variant_offsets[V]`, each variant `u32 n` (entry count in the low
@@ -431,7 +527,10 @@ paint (glass, lamps) have the same entry in every variant. `carcolor.db`
 takes a colour *index* (`CarModelOptions::paint`, `gt3tool model --paint=N`).
 
 The decoder always decodes the full power-of-two size because the UVs address
-the whole texture, not the REGION_CLAMP rectangle.
+the whole texture, not the REGION_CLAMP rectangle. Outside that rectangle the
+texels take its edge texel, as the GS clamps the coordinate there: past it in
+GS memory lies another picture, which a UV a texel past the edge would show
+(the white Alto Works Sports Limited's roof: black stripes).
 
 ## Coordinate system
 
@@ -532,13 +631,47 @@ takes the menus' wheel in place of the race's: the `menu/cars` file's rim
 `menu/wheel/<label>` (its race `wheel/<label>` when there is none), with the
 menus' tyre detail. Levels 1 and 2 keep the race's. Placement is the same for
 both, so the menus' wheel sits where the race's would
-(`CarModelOptions::showroom_car`, `showroom_wheel`). Across the 286 cars of
+(`CarModelOptions::showroom_car`, `showroom_wheel`). Whatever the setting, a rim
+that draws nothing at its full detail (a modified game's wheel that only the
+other kind of model has) has the other stand in at its full detail at every
+level: the menus' in races, the race's in the menus
+(`CarModelOptions::stand_in_rim`, `race_rim`, `menu_rim`). GT3's own race rims
+draw nothing at the lowest level; those stay empty. Across the 286 cars of
 NTSC-U 1.10 the menus' rims have a median of 1,413 triangles against 112 for
 race level 0: about 5,200 more triangles a car with four wheels. GT3's rim
 blur (wheel spin blur, below) is made for a flat rim's image: the races blur a
 modelled rim with turned copies of it instead (docs/dev/RACE.md). The menus' and the race files' GTTR repeats,
 flags and shininess are the same on every car, so the tread blur reads the
 menus' tyre as it does the race's.
+
+The race's brake parts ("Brake parts") stay with a menus' rim, but GTCI places them
+for the race rim, and a menus' rim can reach further in: the GT40 race car's
+(`fo0007`) hub and spokes by up to 4 cm, through the rotor and caliper. Races (ours,
+`brake_record_behind_rim`) move the parts in by as much as the menus' rim's faces
+across the axle, over the rotor's disc and the caliper's square, need them (3 mm
+behind) further in than LOD 0's race rim's do, no further than 1 cm short of the
+tyre's inner face. Barrels (faces along the axle) don't count; GT3's own rims meet
+their calipers there out of sight. On NTSC-U 1.10, 117 of the 484 front menu rims
+move them.
+
+The menus' rims carry their light in the image: they are drawn with ambient 1,
+diffuse 1 and no specular on nearly flat faces, and most stock rims have one side
+of the spokes painted brighter. The menus never turn a rim, so that light stays
+put; in races the rim turns and the painted light would turn with it. Races
+(ours, `CarModelOptions::even_menu_rim_light`, `formats/model/rim_light.h`) take a
+menus' rim with its images evened out round the axis: each texel's place on the
+rim comes from the triangles drawing it (its position in their UVs carried to
+their corners, so the axis's place in the image is wherever the layout puts it,
+usually the image's centre), and on each ring of texels one texel wide the first
+angular harmonic of each channel (one bright side) is divided out, fitted with
+the rings two either side and alpha-weighted, keeping the ring's mean, the spokes
+and the alpha. Texels a triangle samples as a single spot (a spoke's side or the
+barrel in one flat colour), texels two triangles put at different places, rings
+within 2 texels of the axis and rings covered on one side only are left as they
+are. Measured as the first harmonic of luminance against each ring's mean, over
+the mean luminance, NTSC-U 1.10's 287 stock rims go from 0.044 to 0.003 on
+average (277 at or under 0.015) and the wheel shop's 181 from 0.015 to 0.002. A
+rim standing still in a race looks a little flatter than in the menus.
 
 ## Brake parts (menus)
 
@@ -627,7 +760,7 @@ their turn over part of the last frame:
   0x20, so a ring the spokes cover a quarter of turns solid). The other cars' rims show the
   wheel's spinning image (texture-LOD table entry 2) when |d| passes 3 degrees.
 
-## Callback morphs (mud flaps, aerials, steering)
+## Callback morphs (mud flaps, aerials, steering; the later builds' wings and pods)
 
 Seven cars draw parts with op 0x06 ids 1-5 followed by op 0x35 `base, count`: that id's value,
 clamped to 0..1, is the phase: chunk base + min(phase x count, count - 1), morphed towards its
@@ -653,10 +786,29 @@ second key frame by the fraction. The game's car code sets the values every fram
 
 Car models' +0x3C animators (type 7, mostly without targets) are never advanced by the game.
 
-Ours: `gtm1::RunParams::callback` (op 0x06 ids 1-5), `gtm1::MorphDraws` (`Options::morphs`,
-`CarModelOptions::morphs`: the draws left out of the body), the race's flap pendulums
-(physics §8.8) as `sim::WheelState::flap` / `VehicleState::steer`, `race::car_callback_values` and
-`race::CarVisual`'s morph models (one per drawing of the car, rebuilt when the values change).
+Gran Turismo Concept's car model callback (11 ids in every build) adds ids 6-10, each read with a
+branch (ids 1-6 always take branch 0):
+
+| id | value (the callback's field) | branch | phase |
+|---|---|---|---|
+| 6 | the active wing (+0x24) | 0 | the wing, 0 in .. 1 out |
+| 7 | the pod's tail: lean (+0x28), nod (+0x2C) | 0, or 1 while the lean is exactly 0.5 | the lean, or the nod in branch 1 |
+| 8 | the pod's lamps (+0x30 class, +0x34 fade) | the class | the fade's weight |
+| 9 | the pod's mood (+0x38) | the mood | - |
+| 10 | the pod's mood (+0x3C) | the mood | - (a new value restarts the model's CLUT animations of that group) |
+
+Before a race sets them: wing 0, lean and nod 0.5, class 0, ids 9 and 10 0 (the menus set id 10 to 1, then 0).
+The pod (ty0150) uses ids 0, 7, 8 and 10: its tail (chunks morphed by id 7, one per lamp class under id 8), the lamps'
+colour chunks (additive, ALPHA 0x48) under id 8 and its faces under id 10 (nothing for mood 0); every switch of these ids
+ends where its out-of-range jump goes, so all branches meet there. Its texture set 4 (drawn only under these branches)
+has 27 CLUT animations in groups 1-10.
+
+Ours: `gtm1::RunParams::callback` (`gtm1::CarCallback`, op 0x06 ids 1-10) and `every_branch` (each draw under ids
+7-10's branches tagged with them, `Draw::when`), `gtm1::MorphDraws` (`Options::morphs`, `CarModelOptions::morphs`: the
+draws left out of the body), `CarModelOptions::clut_sets`, the race's flap pendulums (physics §8.8) as
+`sim::WheelState::flap` / `VehicleState::steer` and the special cars' look as `VehicleState::special`,
+`race::car_callback_values` and `race::CarVisual`'s morph models (one per drawing of each car of the race, rebuilt when
+the values change, with their own copies of the animated textures: `CarVisual::step_look`).
 
 ## Open questions
 

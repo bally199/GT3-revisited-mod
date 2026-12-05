@@ -40,8 +40,9 @@ public:
         u8 part = 0; // which of the set's volumes holds it (add_part)
     };
 
-    // `base_offset` is the byte offset of GT3.VOL within the disc Reader `file`.
-    Volume(Reader& file, u64 base_offset, u64 length);
+    // `base_offset` is the byte offset of GT3.VOL within the disc Reader `file`. `name` is what its log lines and
+    // errors call it.
+    Volume(Reader& file, u64 base_offset, u64 length, std::string name = "GT3.VOL");
     // Another volume of the set in the same disc Reader (whose files are spread over several *.VOL files): its entries
     // join this one's, a path already here staying this one's.
     void add_part(u64 base_offset, u64 length);
@@ -64,17 +65,27 @@ public:
     void set_program_reader(std::function<Bytes()> f) { program_reader_ = std::move(f); }
     std::optional<Bytes> read_program() const;
     // The release's data set (disc/region.h), set by the owner (Disc: from its program).
-    void set_region(Region r) { region_ = r; }
-    Region region() const { return region_; }
+    void set_region(Region r) { data_ = RegionData{r}; }
+    Region region() const { return data_.region; }
+    // The same with the files the disc's program names (RegionData::of_program).
+    void set_region_data(RegionData d) { data_ = std::move(d); }
+    const RegionData& region_data() const { return data_; }
+    // The disc's serial ("PBPX_955.03") and where it keeps its saves, replays and mod choices
+    // (DiscInfo::key), set by the owner (Disc); without one, the region's key.
+    void set_identity(std::string key, std::string serial) { disc_key_ = std::move(key), serial_ = std::move(serial); }
+    std::string disc_key() const { return disc_key_.empty() ? region_key(data_.region) : disc_key_; }
+    const std::string& serial() const { return serial_; }
 
 private:
     void walk(ByteSpan toc, u32 node, const std::string& prefix, int depth, u8 part);
     void read_toc(u8 part);
     std::function<Bytes()> program_reader_;
-    Region region_ = Region::America;
+    RegionData data_;
+    std::string disc_key_, serial_;
     static std::string node_name(ByteSpan toc, u32 offset);
 
     Reader& file_;
+    std::string name_;
     struct Part {
         u64 base, length;
     };

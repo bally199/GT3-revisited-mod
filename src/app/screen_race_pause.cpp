@@ -13,16 +13,28 @@ constexpr float kMoreLeft = 100, kMoreTop = 110, kMoreStep = 16;
 
 std::vector<std::string> RaceScreen::pause_items() const {
     const char* exit = from_menu_ ? "Exit to menu" : "Exit to selection";
-    if (replaying_) return {"Resume replay", "Restart replay", "Camera", "Save replay", "Stop replay (drive)", exit};
+    // A Replay Theater replay only plays: no saving (it is a saved file already), no driving,
+    // and its exit goes back to the theater.
+    if (replaying_) {
+        std::vector<std::string> v{"Resume replay", "Restart replay", "Camera"};
+        if (photo_allowed()) v.insert(v.end(), {"Photo mode", "Video export"});
+        if (ss_offered_ && photo_allowed()) v.push_back(ss_item());
+        if (theater_) v.push_back("Exit to theater");
+        else v.insert(v.end(), {"Save replay", "Stop replay (drive)", exit});
+        return v;
+    }
     // Online the race goes on behind the menu: nothing that restarts, replays or leaves the
     // race's time (retiring returns to the lobby).
     if (online_) return {"Resume", "Camera", "Gearbox", "Retire (back to lobby)"};
-    return {"Resume", "Restart", "Watch replay", "Save replay", "Camera", "Gearbox", exit};
+    std::vector<std::string> v{"Resume", "Restart", "Watch replay", "Save replay", "Camera"};
+    if (photo_allowed()) v.push_back("Photo mode");
+    v.insert(v.end(), {"Gearbox", exit});
+    return v;
 }
 
 // GT3's pause window for this run (presentation §E): time trials,
-// licence tests and machine tests have RETRY (race pause with retry), races / free runs /
-// 2P do not (race pause), replays have REPLAY OPTIONS (replay pause).
+// licence tests and machine tests have RETRY (RacePauseWithRetry), races / free runs /
+// 2P do not (RacePause), replays have REPLAY OPTIONS (ReplayPause).
 PauseMenu::Kind RaceScreen::pause_kind() const {
     if (replaying_ || demo_replay()) return PauseMenu::Kind::Replay;
     bool machine = from_menu_ && launch_.request.mode == "go_machine_test";
@@ -34,6 +46,7 @@ void RaceScreen::open_pause(App& app) {
     paused_ = true;
     pause_sel_ = 0;
     pause_more_ = false;
+    pause_song_hold_ = {}; // L1 / R1 repeat only after a press on this pause screen
     if (!pause_loaded_) pause_loaded_ = true, pause_menu_.load(*app.vfs(), app.renderer(), hud_.fonts(), lang_);
     // A run that set a record keeps RETRY greyed out until the next run (presentation §E3).
     pause_menu_.set_retry_enabled(!retry_locked_);
@@ -46,9 +59,13 @@ void RaceScreen::update_pause(App& app, double dt) {
     const MenuInput& m = app.menu();
     // Ours: L1 / R1 skip the race song shown at the bottom (draw_song); the paused music stays
     // silent until the race goes on.
+    // Held, they keep skipping (SongSkipHold).
     if (!replay_opts_open_ && app.show_song()) {
-        if (m.pressed(PadButton::R1)) skip_song(app, 1);
-        else if (m.pressed(PadButton::L1)) skip_song(app, -1);
+        const int pressed = m.pressed(PadButton::R1) ? 1 : m.pressed(PadButton::L1) ? -1 : 0;
+        const int held = pressed ? pressed : m.held(PadButton::R1) ? 1 : m.held(PadButton::L1) ? -1 : 0;
+        if (int dir = pause_song_hold_.update(pressed, held, dt)) skip_song(app, dir);
+    } else {
+        pause_song_hold_ = {};
     }
     if (replay_opts_open_) {
         // REPLAY OPTIONS: 60 Hz ticks; each applied change takes effect (and is stored) at once.
@@ -66,10 +83,15 @@ void RaceScreen::update_pause(App& app, double dt) {
         return;
     }
     if (!pause_more_) {
-        // Select: our longer list (restart, replays, camera, gearbox, save); not in the
-        // theater (its replays only play) nor in a demonstration.
-        if (m.pressed(PadButton::Select) && !theater_ && !demo_) {
+        // Select: our longer list (restart, replays, camera, gearbox, save); a theater replay
+        // has its own shorter one (pause_items). Not in a demonstration nor the Analyzer.
+        if (m.pressed(PadButton::Select) && pause_more_allowed()) {
             pause_more_ = true, pause_sel_ = 0;
+            return;
+        }
+        // R3 (ours): photo mode straight from GT3's window; Circle there comes back to it.
+        if (m.pressed(PadButton::R3) && photo_allowed()) {
+            open_photo(app);
             return;
         }
         if (!quick_sounds_tried_) {
@@ -140,11 +162,18 @@ void RaceScreen::pause_more_choose(App& app) {
         save_current_replay();
     } else if (it == "Camera") {
         next_view(camera_, 0);
+    } else if (it == "Photo mode") {
+        open_photo(app);
+    } else if (it == "Video export") {
+        open_export_setup(app);
+    } else if (it.rfind("Replay picture", 0) == 0) {
+        set_super_sampled(app, ss_size() + 1 >= kSsSizeCount ? -1 : ss_size() + 1); // (Standard, Film 448p, Film 720p, Standard ...)
     } else if (it == "Gearbox") {
         controls_.config().automatic = !controls_.config().automatic;
     } else if (it == "Stop replay (drive)") {
         stop_playback();
-    } else if (it == "Exit to selection" || it == "Exit to menu" || it == "Retire (back to lobby)") {
+    } else if (it == "Exit to selection" || it == "Exit to menu" || it == "Exit to theater" ||
+               it == "Retire (back to lobby)") {
         leave(app);
     }
 }
@@ -169,6 +198,7 @@ bool RaceScreen::menu_pointer(App& app) {
         if ((a.kind != K::Hover && a.kind != K::Click) || f.w <= 0 || f.h <= 0) continue;
         const bool tap = a.kind == K::Click;
         const float mx = (a.x - f.x) * 640.0f / f.w, my = 448.0f - (a.y - f.y) * 448.0f / f.h; // menu units, y up
+        if (paused_ && photo_) return false; // (the pad only)
         if (paused_ && replay_opts_open_) {
             const bool vertical = !split_horizontal(app);
             if (tap) replay_opts_.tap(mx, my, vertical);
@@ -244,6 +274,13 @@ void RaceScreen::render_pause(Ui& ui) {
             hud_.draw_pause(ui.renderer(), pause_menu_.cursor(), original_res_ ? &frame_rect_ : nullptr, original_res_);
             online_pause_note(ui);
         }
+        if (pause_more_allowed() || photo_allowed()) { // (ours) our list and photo mode: top right, clear of the window and the song
+            std::string hint = pause_more_allowed() ? "{Select} more options" : "";
+            if (photo_allowed()) hint += hint.empty() ? "{R3} photo mode" : "   {R3} photo mode";
+            const float w = std::ceil(Ui::text_width(hint)) + 16;
+            ui.fill(W - w - 8, 8, w, 18, Color{0, 0, 0, 150});
+            ui.text(W - w, 13, hint, colors::kText);
+        }
         draw_song(ui, true);
         return;
     }
@@ -258,32 +295,14 @@ void RaceScreen::render_pause(Ui& ui) {
     for (int i = 0; i < n; ++i) {
         if (i == pause_sel_) ui.fill(x - 4, y + float(i) * kMoreStep - 3, 208, 14, colors::kHighlight);
         std::string s = items[size_t(i)];
-        if (s == "Camera") s += std::string(": ") + camera_mode_name(camera_.mode());
+        if (s == "Camera") s += ": " + camera_.view_name();
         if (s == "Gearbox") s += controls_.config().automatic ? ": AT" : ": MT";
         ui.text(x, y + float(i) * kMoreStep, s, colors::kText);
     }
-    draw_song(ui, true);
+    draw_song(ui, true, y + float(n) * kMoreStep + 18); // (below the list, which grows past the song's own place)
 }
 
 namespace {
-
-// What the player presses for menu button `b` (the pause screen's hints): the touch control's
-// label while the touch controls show, else the first input their menu buttons bind to it, the
-// keyboard's when no controller is in use.
-std::string button_hint(App& app, PadButton b) {
-    if (app.touch().controls().visible()) return std::string(pad_button_name(b));
-    InputManager& in = app.input();
-    for (BindingSet set : {BindingSet::Controller, BindingSet::Keyboard}) {
-        if (set == BindingSet::Controller && in.kind(0) == DeviceKind::Keyboard) continue;
-        for (const Binding& bd : in.bindings(0, false, set).bindings)
-            if (bd.target.kind == PadTarget::Kind::Button && bd.target.button == b) {
-                std::string name = in.describe(0, bd.source);
-                if (name.rfind("Key ", 0) == 0) name.erase(0, 4); // "Q", not "Key Q"
-                return name;
-            }
-    }
-    return std::string(pad_button_name(b));
-}
 
 // |<< or >>| (Previous / Next), `h` units high, centred on (cx, cy).
 void skip_icon(Ui& ui, float cx, float cy, float h, bool next, Color c) {
@@ -301,12 +320,13 @@ void skip_icon(Ui& ui, float cx, float cy, float h, bool next, Color c) {
 
 } // namespace
 
-void RaceScreen::draw_song(Ui& ui, bool controls) {
-    if (!app_ || !app_->show_song()) return;
+void RaceScreen::draw_song(Ui& ui, bool controls, float min_top, bool always) {
+    song_panel_ = {};
+    if (!app_ || (!app_->show_song() && !always)) return;
     const std::optional<RaceMusic::SongInfo> song = music_.now_playing(app_->audio());
     if (!song) return;
     const float W = ui.width(), H = ui.height();
-    const std::string prev = controls ? button_hint(*app_, PadButton::L1) : "", next = controls ? button_hint(*app_, PadButton::R1) : "";
+    const std::string prev = controls ? Ui::expand_prompts("{L1}") : "", next = controls ? Ui::expand_prompts("{R1}") : "";
     // The hints' width beside the song: "<button>  |<<  Previous" each side.
     const float side = controls ? std::ceil(std::max(Ui::text_width(prev + "  Previous"), Ui::text_width("Next  " + next))) + 22 : 0;
     const float text_w = std::max(Ui::text_width(song->title), Ui::text_width(song->artist));
@@ -314,7 +334,8 @@ void RaceScreen::draw_song(Ui& ui, bool controls) {
     // Under the pause window (GT3's sit around the middle), clear of the HUD's gauges; after a
     // skip while driving, at the top, under the rear-view mirror's place.
     const float ph = song->artist.empty() ? 22.0f : 32.0f, px = std::floor((W - pw) / 2);
-    const float py = std::floor(controls ? H * 0.58f : H * 0.2f);
+    const float py = std::floor(std::min(std::max(controls ? H * 0.58f : H * 0.2f, min_top), H - ph - 4));
+    if (controls) song_panel_ = {px, py, pw, ph, side};
     ui.fill_round(px, py, pw, ph, 6, Color{12, 14, 20, 215});
     ui.frame_round(px, py, pw, ph, 6, 1, Color{255, 255, 255, 40});
     const float mid = py + ph / 2, ty = std::floor(mid - Ui::kChar / 2.0f);

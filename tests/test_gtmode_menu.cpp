@@ -8,6 +8,7 @@
 #include "formats/text/mltx.h"
 #include "game/gt_mode_menu.h"
 #include "game/gt_save.h"
+#include "game/gt_setting.h"
 #include "game/net_car.h"
 #include "menu/flow/game_flow.h"
 #include "menu/flow/gt_mode_hooks.h"
@@ -135,13 +136,24 @@ TEST(gtmode_menu_disc_buy_and_race) {
     CHECK(!(s->gt().car_flags(car) & 1)); // the first Japanese dealer car is for sale
     choose(f, "buy");
     CHECK(f.controller()->page_name() == "00cmn/cd_buy_sure");
+    f.take_music();
     choose(f, "yes1");
     CHECK(s->gt().state().garage.size() == 1 && s->gt().state().ride == 0);
     CHECK(s->gt().state().credits == 1000000 - s->gt().car_price(car));
-    CHECK(f.controller()->page_name() == "00cmn/cd_bought");
+    // "Purchased" is a page of its own (a go-to, not a popup): the dealer music stops there
+    // and the dealer page starts it again.
+    CHECK(f.controller()->page_name() == "00cmn/cd_bought" && f.controller()->depth() == 0);
+    {
+        std::optional<std::string> m = f.take_music();
+        CHECK(m && m->empty());
+    }
     choose(f, "yes1");
     settle(f);
     CHECK(f.controller()->page_name() == "cd/cd");
+    {
+        std::optional<std::string> m = f.take_music();
+        CHECK(m && *m == "dealer01");
+    }
 
     // Race: beginner -> Sunday Cup -> race 1 -> go race.
     press(f, MenuKey::Cancel);
@@ -325,6 +337,63 @@ TEST(gtmode_menu_disc_tune_shop_flow) {
     CHECK(f.controller()->page_name() == "ts/ts_eg");
 }
 
+// The tune shop's weight reduction stages are bought in order (issue 441): the later stages' buttons refuse, darkened,
+// until the stage before is owned. Any region's disc.
+TEST(gtmode_menu_disc_weight_reduction_order) {
+    Disc* disc = test::any_region_disc();
+    if (!disc) SKIP("needs GT3R_DISC");
+    set_env("GT3R_GTMODE_SAVE", "/nonexistent-gt3r-test/gtmode.sav");
+    set_env("GT3R_GTMODE_NOSAVE", "1");
+    game::reset_gt_mode_menu_for_tests();
+    game::install_gt_mode_menu();
+    Vfs vfs(&disc->volume());
+    const Language lang = vfs.region().default_language();
+    vfs.set_language(lang);
+    GameFlow f(vfs_reader(vfs), text::language_code(lang));
+    f.start();
+    settle(f);
+    game::GtModeSession* s = game::gt_mode_session();
+    CHECK(s != nullptr);
+    if (!s) return;
+    game::GtMode& gt = s->gt();
+    gt.state().credits = 1000000 * (lang == Language::JP ? 100 : 1);
+    CHECK(gt.buy_car("r34_gtr_v_99") == 0);
+    choose(f, "gt_mode");
+    settle(f);
+    choose(f, "ts_ts");
+    choose(f, "bg6");
+    CHECK(f.controller()->page_name() == "ts/ts_ot");
+    auto dark = [&](const std::string& name) {
+        for (const menu::ElementDraw& d : f.draw_list())
+            if (d.element && d.element->name == name) return d.brightness == 0.5f;
+        return false;
+    };
+    auto refused = [&](const char* name) {
+        f.take_sounds();
+        choose(f, name);
+        const std::vector<std::string> se = f.take_sounds();
+        return f.controller()->page_name() == "ts/ts_ot" && std::find(se.begin(), se.end(), "disable") != se.end();
+    };
+    auto buy = [&](const char* row, const char* part) {
+        choose(f, row);
+        choose(f, part);
+        CHECK(f.controller()->page_name() == "ts/ts_buy_sure4");
+        choose(f, "yes1");
+        settle(f);
+        press(f, MenuKey::Cancel);
+        if (f.controller()->page_name() != "ts/ts_ot") press(f, MenuKey::Cancel);
+        CHECK(f.controller()->page_name() == "ts/ts_ot");
+    };
+    CHECK(!dark("item1") && dark("item2") && dark("item3") && !dark("item6"));
+    CHECK(refused("item3") && refused("item2"));
+    buy("item1", "wtr_1");
+    CHECK(gt.owns(27) && !dark("item2") && dark("item3") && refused("item3"));
+    buy("item2", "wtr_2");
+    CHECK(gt.owns(28) && !dark("item2") && !dark("item3"));
+    buy("item3", "wtr_3");
+    CHECK(gt.owns(29));
+}
+
 // The car spec pages' weight, torque and ratios: the built car's weight (spec +0x2A, with the weight reduction parts) and
 // its peak, "%.3t" ratios; the dealer's catalog torque, the garage's built one. The dealer's Viper GTS as the original's
 // dealer page shows it (1531 kg, 449 HP: 3.409 and 0.229; 489.66 ft.lb);
@@ -360,9 +429,11 @@ TEST(gtmode_menu_disc_car_specs) {
     CHECK(f.controller()->page_name() == "hm/hm_car_spec");
     CHECK(widget_text(f, "spec_weight") == "1560 kg");
     const std::string pw = widget_text(f, "spec_p_w_ratio_real"), tw = widget_text(f, "spec_t_w_ratio_real");
-    // The built torque, run in (97 %): 45.6 kgf.m through the power's HP factor, with the ft.lb label on NTSC-U.
+    // The built torque, run in (97 %): 45.6 kgf.m in the torque's unit, ft.lb (x 7.2329) on NTSC-U. GT3 printed the
+    // kgf.m figure through the power's HP factor under the ft.lb label ("45.0ft.lb", issue 377).
     const std::string torque = widget_text(f, "spec_max_torque_real");
-    CHECK(lang != Language::US || torque == "45.0ft.lb/4500rpm");
+    CHECK(lang != Language::US || torque == "330.3ft.lb/4500rpm");
+    CHECK(lang == Language::US || torque.find("kgf.m/4500rpm") != std::string::npos);
     std::string last_pw = pw, last_tw = tw;
     const char* const kStage[3] = {"1450 kg", "1388 kg", "1326 kg"};
     for (int k = 0; k < 3; ++k) {
@@ -1155,7 +1226,7 @@ TEST(gtmode_menu_disc_garage_wheel_list) {
     game::reset_gt_mode_menu_for_tests();
 }
 
-// The code-drawn vertical lists on the disc's pages as GT3's vertical button list (menus §4.6,
+// The code-drawn vertical lists on the disc's pages as GT3's vertical ButtonList (menus §4.6,
 // §9.7; gt_mode §5, §8, §17.2, §19):
 // the garage and trade lists (the 24-unit "car1" rows 28 apart in the 304-unit window), Cars
 // Permitted (the 20-unit rows 24 apart in 232) and the records (the 56-unit bars 60 apart in
@@ -1461,6 +1532,14 @@ TEST(gtmode_menu_disc_settings_sliders) {
     CHECK(gt.state().ride_car()->settings.spring[0] == before + 1);
     auto spec = gt.car_spec(*gt.state().ride_car());
     CHECK(spec.has_value());
+    // ASM shows one below its setting, as GT3 does (public issue 236): stock 11 of 21 = "Level 10", step 1 = "Level 0".
+    CHECK(s->setting_work.has_value());
+    if (!s->setting_work) return;
+    const game::GarageCar& real = *gt.state().ride_car();
+    game::GarageCar& work = *s->setting_work;
+    CHECK(game::setting_text(gt, real, work, "elec_ascc") == "Level 10");
+    CHECK(game::slider_set(gt, real, work, "slider_elec_ascc", 1, ""));
+    CHECK(game::setting_text(gt, real, work, "elec_ascc") == "Level 0");
 }
 
 // Change Parts (public issue 86): each category's rows name the fitted parts; a part change
@@ -1498,7 +1577,24 @@ TEST(gtmode_menu_disc_change_parts_rows) {
     CHECK(f.controller()->page_name() == "chg/change_eng");
     choose(f, "status_box_eng1");
     CHECK(f.controller()->page_name() == "chg/change_eng_muffler");
-    choose(f, "parts3"); // the owned semi-racing muffler, fitted at once
+    // A part the car does not own (the sports muffler): SE "disable" on the confirm's frame,
+    // nothing fitted.
+    CHECK(f.controller()->set_focus("parts2"));
+    f.take_sounds();
+    f.tick(key_bit(MenuKey::Confirm));
+    {
+        const std::vector<std::string> se = f.take_sounds();
+        CHECK(std::count(se.begin(), se.end(), "disable") == 1 && std::count(se.begin(), se.end(), "ok") == 0);
+    }
+    settle(f);
+    // The owned semi-racing muffler, fitted at once with SE "ok" on the confirm's frame.
+    CHECK(f.controller()->set_focus("parts3"));
+    f.tick(key_bit(MenuKey::Confirm));
+    {
+        const std::vector<std::string> se = f.take_sounds();
+        CHECK(std::count(se.begin(), se.end(), "ok") == 1 && std::count(se.begin(), se.end(), "disable") == 0);
+    }
+    settle(f);
     press(f, MenuKey::Cancel);
     CHECK(f.controller()->page_name() == "chg/change_eng");
     CHECK(widget_text(f, "parts_eng_muffler") == "Muffler/Semi-racing");
@@ -1673,7 +1769,7 @@ TEST(gtmode_menu_disc_record_name_entry) {
     // A new 0-400 m record: the name entry page.
     CHECK(f.control() == "name_entry" && f.controller()->page_name() == "name_entry");
     MenuController* c = f.controller();
-    // One key cursor over the whole grid (free button rows), the column kept across rows.
+    // One key cursor over the whole grid (FreeButton rows), the column kept across rows.
     {
         auto highlighted = [&] {
             int n = 0;
@@ -1726,7 +1822,26 @@ TEST(gtmode_menu_disc_record_name_entry) {
     press(f, MenuKey::R1);
     CHECK(end_x > 0 && mid_x > 0 && mid_x < end_x && caret_x() == end_x && s->name_box.cursor == 3);
     CHECK(c->set_focus("free_command"));
-    press(f, MenuKey::Confirm); // OK
+    f.tick(key_bit(MenuKey::Confirm)); // OK
+    for (int i = 0; i < 8; ++i) f.tick(0);
+    {
+        // The decide glow lies over the OK key's highlight, not its wider row (issue 432).
+        const menu::ElementDraw *glow = nullptr, *hl = nullptr;
+        const std::vector<menu::ElementDraw> list = f.draw_list();
+        for (const menu::ElementDraw& d : list) {
+            if (d.kind == menu::ElementDraw::Kind::Glow) glow = &d;
+            else if (d.element && d.element->name == "|ok") hl = &d;
+        }
+        CHECK(glow && hl);
+        if (glow && hl) {
+            auto box = [](const menu::ElementDraw& d) {
+                const SDL_FRect b = d.has_box ? d.box : SDL_FRect{d.element->x, d.element->y, d.element->w, d.element->h};
+                return SDL_FRect{b.x + d.dx, b.y + d.dy, b.w, b.h};
+            };
+            const SDL_FRect g = box(*glow), h = box(*hl);
+            CHECK(g.x == h.x && g.y == h.y && g.w == h.w && g.h == h.h);
+        }
+    }
     settle(f);
     CHECK(f.control() == "gt_mode" && f.controller()->page_name() == "mt/mt");
     // The name is saved with the record once the page closes (the result was saved before it).
@@ -2523,6 +2638,21 @@ TEST(options_values_and_previews) {
     CHECK(option_value(&cfg, "wide_mode") == "on" && option_preview_visible(&cfg, "wide_mode_on_on"));
     cfg.set("options", "menu_se", "garbage");
     CHECK(option_value(&cfg, "menu_se") == "on"); // invalid -> default
+    // GT Concept's one assist row (issue 484): ASM and TCS, TCS only, neither; kept in the two GT3 rows.
+    const GameOption* a = find_game_option_by_item("race/race", "multi_assist");
+    CHECK(a != nullptr);
+    if (a) {
+        CHECK(option_index(&cfg, *a) == 0 && option_preview_visible(&cfg, "assist_0_on"));
+        set_option(cfg, *a, 1);
+        CHECK(option_value(&cfg, "assist_asm") == "off" && option_value(&cfg, "assist_tcs") == "on");
+        CHECK(option_index(&cfg, *a) == 1 && option_preview_visible(&cfg, "assist_1_on") &&
+              !option_preview_visible(&cfg, "assist_0_on"));
+        set_option(cfg, *a, 2);
+        CHECK(option_value(&cfg, "assist_asm") == "off" && option_value(&cfg, "assist_tcs") == "off");
+        CHECK(option_index(&cfg, *a) == 2 && option_value(&cfg, "assist") == "2");
+        set_option(cfg, *a, 0);
+        CHECK(option_on(&cfg, "assist_asm") && option_on(&cfg, "assist_tcs"));
+    }
 }
 
 // The save page in the real menus (title File Operation, the disc's art) over a fake library

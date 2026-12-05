@@ -4,6 +4,9 @@
 
 #include "game/gt_mode_menu/internal.h"
 
+#include "game/concept_game.h"
+#include "game/concept_menu.h"
+
 #include "base/file.h"
 #include "base/log.h"
 #include "game/gt_save.h"
@@ -71,10 +74,11 @@ bool ensure_gt_mode_session(const std::function<std::optional<Bytes>(const std::
 
 SaveLibrary& save_library() {
     MenuState& ms = menu_state();
-    // The disc region's library; made again when GT3R_GTMODE_SAVE changes (tests).
+    // The disc's library (its disc key's); made again when GT3R_GTMODE_SAVE changes (tests).
     const char* env = std::getenv("GT3R_GTMODE_SAVE");
     const Region region = region_data(ms.reader).region;
-    const std::string want = std::string(region_key(region)) + "|" + (env ? env : "");
+    const std::string key = disc_key_of(ms.reader);
+    const std::string want = key + "|" + (env ? env : "");
     if (ms.library && want != ms.library_env) ms.library.reset();
     ms.library_env = want;
     if (!ms.library) {
@@ -84,14 +88,21 @@ SaveLibrary& save_library() {
             dir = sl == std::string::npos ? std::string(".") : dir.substr(0, sl);
             ms.library = std::make_unique<SaveLibrary>(dir, false);
         } else {
-            ms.library = std::make_unique<SaveLibrary>(SaveLibrary::user_dir(region));
-            if (saving_enabled() && region == Region::America) // earlier versions played NTSC-U data only
+            ms.library = std::make_unique<SaveLibrary>(SaveLibrary::user_dir(key));
+            if (saving_enabled() && key == region_key(Region::America)) // earlier versions played NTSC-U data only
                 if (int n = ms.library->migrate(SaveLibrary::legacy_path()); n > 0)
                     LOG_INFO("gt mode: %d save(s) copied into %s", n, ms.library->dir().c_str());
             // Versions up to 0.3 kept a PAL disc's games in saves/ too (on the NTSC-U data set,
             // which the PAL set extends): the PAL library starts with copies of them, once.
-            if (saving_enabled() && region == Region::Europe)
+            if (saving_enabled() && key == region_key(Region::Europe))
                 if (int n = ms.library->copy_library(SaveLibrary::user_dir(Region::America)); n > 0)
+                    LOG_INFO("gt mode: %d save(s) copied into %s", n, ms.library->dir().c_str());
+            // A disc of its own (a modified copy under another serial, another game on the
+            // engine): earlier versions kept its games in its region's library, which its own
+            // starts with copies of, once.
+            // (Not a Gran Turismo Concept disc: its games are its own, never Gran Turismo 3's.)
+            if (saving_enabled() && key != region_key(region) && region_data(ms.reader).game == GameKind::Gt3)
+                if (int n = ms.library->copy_library(SaveLibrary::user_dir(region)); n > 0)
                     LOG_INFO("gt mode: %d save(s) copied into %s", n, ms.library->dir().c_str());
         }
     }
@@ -165,6 +176,7 @@ bool begin_race_game_save(const GameResult& r) {
 }
 
 void save_license_run(const std::string& code, int medal, double seconds) {
+    if (concept_save_license_run(code, medal, seconds)) return; // a Concept course license: its own record
     GtModeSession* s = S();
     if (!s || medal < 0 || !saving_enabled()) return;
     // A copy: the live state is recorded when the result reaches the menus.
@@ -192,7 +204,18 @@ bool begin_setting(const std::string& event) {
     s->setting_event = event;
     s->setting_entry.clear();
     s->setting_committed = false;
+    // Gran Turismo Concept (0x155F10): an arcade race's tires are fixed when its course is a dirt course.
+    s->setting_dirt = false;
+    if (concept_active())
+        if (const std::optional<GameRequest>& rq = menu_state().last_request)
+            s->setting_dirt = s->gt().arcade_course_dirt(rq->course);
     return true;
+}
+
+std::string setting_start_page() {
+    GtModeSession* s = S();
+    const GarageCar* c = s ? s->gt().state().ride_car() : nullptr;
+    return c && concept_active() && !concept_car_normal(s->gt(), *c) ? "custom" : "root";
 }
 
 } // namespace gt3r::game

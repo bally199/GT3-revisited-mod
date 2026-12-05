@@ -49,6 +49,19 @@ elseif(TARGET gt3r AND APPLE)
     MACOSX_BUNDLE_BUNDLE_VERSION ${PROJECT_VERSION})
 elseif(TARGET gt3r AND WIN32)
   target_sources(gt3r PRIVATE ${GT3R_PACKAGING_DIR}/gt3r.rc)
+elseif(TARGET gt3r)
+  # Linux and other desktops: the window's own icon (set_window_icon in src/app/app.cpp), compiled in. An extracted
+  # archive registers no .desktop file, so without it the window and taskbar show a generic icon.
+  set(_window_icon_src ${CMAKE_BINARY_DIR}/generated/window_icon_data.cpp)
+  add_custom_command(OUTPUT ${_window_icon_src}
+    COMMAND ${CMAKE_COMMAND} -DOUT=${_window_icon_src} -DNAMESPACE=gt3r::icon_data
+            -DNAMES=kWindowIcon -DFILES=${GT3R_PACKAGING_DIR}/icon_256.png
+            -P ${CMAKE_SOURCE_DIR}/cmake/EmbedFiles.cmake
+    DEPENDS ${GT3R_PACKAGING_DIR}/icon_256.png ${CMAKE_SOURCE_DIR}/cmake/EmbedFiles.cmake
+    COMMENT "Embedding the window icon"
+    VERBATIM)
+  target_sources(gt3r PRIVATE ${_window_icon_src})
+  target_compile_definitions(gt3r PRIVATE GT3R_WINDOW_ICON=1)
 endif()
 
 if(ANDROID OR IOS OR GT3R_UWP OR GT3R_SWITCH) # (packaged by Gradle, installed from Xcode by each builder, or the UWP package: cmake/Uwp.cmake)
@@ -68,6 +81,7 @@ if(APPLE)
   install(FILES ${CMAKE_SOURCE_DIR}/README.md ${CMAKE_SOURCE_DIR}/LICENSE
           ${CMAKE_SOURCE_DIR}/THIRD-PARTY-NOTICES.md DESTINATION .)
   install(FILES ${CMAKE_SOURCE_DIR}/third_party/fonts/barlow/OFL.txt DESTINATION . RENAME Barlow-OFL.txt)
+  install(FILES ${CMAKE_SOURCE_DIR}/third_party/fonts/promptfont/OFL.txt DESTINATION . RENAME PromptFont-OFL.txt)
   # Seal the finished bundle with an ad-hoc signature (no Apple account needed). The
   # linker signs only the executable; without sealing the bundle's resources the
   # signature is invalid and macOS calls a downloaded copy "damaged" instead of
@@ -83,9 +97,14 @@ elseif(WIN32)
   if(GT3R_ANGLE_DIR) # ANGLE for the OpenGL ES renderer (CMakeLists.txt)
     install(FILES ${GT3R_ANGLE_FILES} ${GT3R_ANGLE_DIR}/LICENSE-ANGLE.txt DESTINATION .)
   endif()
+  if(GT3R_OPENXR_LOADER) # VR builds (cmake/Dependencies.cmake)
+    install(FILES ${GT3R_OPENXR_LOADER} DESTINATION .)
+    install(FILES ${CMAKE_SOURCE_DIR}/third_party/openxr/LICENSE DESTINATION . RENAME LICENSE-OpenXR.txt)
+  endif()
   install(FILES ${CMAKE_SOURCE_DIR}/README.md ${CMAKE_SOURCE_DIR}/LICENSE
           ${CMAKE_SOURCE_DIR}/THIRD-PARTY-NOTICES.md DESTINATION .)
   install(FILES ${CMAKE_SOURCE_DIR}/third_party/fonts/barlow/OFL.txt DESTINATION . RENAME Barlow-OFL.txt)
+  install(FILES ${CMAKE_SOURCE_DIR}/third_party/fonts/promptfont/OFL.txt DESTINATION . RENAME PromptFont-OFL.txt)
 else()
   include(GNUInstallDirs)
   install(TARGETS gt3r ${_tools} RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
@@ -96,4 +115,6 @@ else()
           ${CMAKE_SOURCE_DIR}/THIRD-PARTY-NOTICES.md DESTINATION ${CMAKE_INSTALL_DATADIR}/doc/gt3r)
   install(FILES ${CMAKE_SOURCE_DIR}/third_party/fonts/barlow/OFL.txt DESTINATION ${CMAKE_INSTALL_DATADIR}/doc/gt3r
           RENAME Barlow-OFL.txt)
+  install(FILES ${CMAKE_SOURCE_DIR}/third_party/fonts/promptfont/OFL.txt DESTINATION ${CMAKE_INSTALL_DATADIR}/doc/gt3r
+          RENAME PromptFont-OFL.txt)
 endif()

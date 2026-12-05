@@ -3,6 +3,7 @@
 #include "base/file.h"
 #include "formats/model/gltf.h"
 #include "formats/png_reader.h"
+#include "formats/png_writer.h"
 #include "game/data/car_database.h"
 #include "game/data/mod_cars.h"
 #include "net/protocol.h"
@@ -80,6 +81,10 @@ std::optional<Bytes> build_mod_package(const data::CarDatabase& db, const Vfs& v
         fail(error, label + " is not a mod car");
         return std::nullopt;
     }
+    if (m->exported) { // (its files are a disc's: never sent to another player)
+        fail(error, label + " was exported from a disc: players who want it export it from their own");
+        return std::nullopt;
+    }
     std::string root;
     for (const ModInfo& mi : vfs.mods())
         if (mi.id == m->mod) root = mi.root;
@@ -100,7 +105,9 @@ std::optional<Bytes> build_mod_package(const data::CarDatabase& db, const Vfs& v
         p.files.push_back({rel, std::move(*data)});
         return true;
     };
-    if (!add(m->file) || !add(m->model_file) || !add(m->picture) || !add(m->thumb) || !add(m->logo)) return std::nullopt;
+    if (!add(m->file) || !add(m->picture) || !add(m->thumb) || !add(m->logo)) return std::nullopt;
+    for (const std::string& body : m->model_files)
+        if (!add(body)) return std::nullopt;
     return serialize_mod_package(p);
 }
 
@@ -219,8 +226,15 @@ bool validate_mod_package(const ModPackage& p, const data::CarDatabase& db, cons
     for (const auto& [rpm, nm] : def->curve)
         if (!(rpm >= 0 && rpm <= 25000 && nm >= 0 && nm <= 3000)) return fail(error, "implausible torque curve");
     // The files it references are exactly the package's other files.
+    // (Bodies: the ones its scenes draw, at most one per scene, as build_mod_package packs them;
+    // a key every scene overrides names nothing.)
     std::set<std::string> refs;
-    for (const std::string* s : {&def->model_file, &def->picture, &def->thumb, &def->logo})
+    for (const std::string& b : data::model_files_of(*def))
+        if (!safe_package_path(b)) return fail(error, "unsafe reference '" + b + "'");
+    const std::array<std::string, data::kCarScenes> bodies = data::resolve_model_files(*def);
+    std::vector<const std::string*> named = {&def->picture, &def->thumb, &def->logo};
+    for (const std::string& b : bodies) named.push_back(&b);
+    for (const std::string* s : named)
         if (!s->empty()) {
             if (!safe_package_path(*s)) return fail(error, "unsafe reference '" + *s + "'");
             refs.insert(*s);
@@ -229,10 +243,14 @@ bool validate_mod_package(const ModPackage& p, const data::CarDatabase& db, cons
     for (const ModPackage::File& f : p.files)
         if (&f != ini) others.insert(f.path);
     if (refs != others) return fail(error, "the package's files do not match what the definition references");
-    if (!def->model_file.empty() && ext_of(def->model_file) != "glb") return fail(error, "the body must be a .glb file");
+    for (const std::string& b : bodies)
+        if (!b.empty() && ext_of(b) != "glb") return fail(error, "the body must be a .glb file");
     for (const std::string* s : {&def->picture, &def->thumb, &def->logo})
         if (!s->empty() && ext_of(*s) != "png") return fail(error, "pictures must be .png files");
-    // Contents.
+    return check_package_contents(p, error);
+}
+
+bool check_package_contents(const ModPackage& p, std::string* error) {
     for (const ModPackage::File& f : p.files) {
         std::string e = ext_of(f.path);
         try {
@@ -286,7 +304,21 @@ std::optional<std::string> install_mod_package(const ModPackage& p, const std::s
         std::string path = dir + "/" + f.path;
         std::string parent = path.substr(0, path.find_last_of('/'));
         SDL_CreateDirectory(parent.c_str());
-        if (!write_host_file(path, f.data)) {
+        // Pictures and bodies as our own encoding, never the sender's bytes: whatever else opens the files (a file
+        // manager's thumbnails, the system's media scan) reads only what our encoders wrote.
+        Bytes ours;
+        try {
+            if (ext_of(f.path) == "png") {
+                const PngImage img = decode_png(f.data, kMaxImageDim);
+                ours = encode_png(img.width, img.height, img.rgba);
+            } else if (ext_of(f.path) == "glb") {
+                ours = reencode_glb_images(f.data, kMaxImageDim);
+            }
+        } catch (const std::exception& ex) {
+            fail(error, f.path + ": " + ex.what());
+            return std::nullopt;
+        }
+        if (!write_host_file(path, ours.empty() ? ByteSpan(f.data) : ByteSpan(ours))) {
             fail(error, "cannot write " + path);
             return std::nullopt;
         }

@@ -8,6 +8,7 @@
 #include "app/screen_registry.h"
 #include "game/gt_mode_menu.h"
 #include "game/gt_save.h"
+#include "base/frame_clock.h"
 #include "base/log.h"
 #include "formats/model/car_model.h"
 #include "formats/text/charset.h"
@@ -19,12 +20,7 @@
 #include "render/showroom.h"
 #include "sim/car_spec.h"
 #include "render/view3d.h"
-#if GT3R_UWP && GT3R_GLES
-#include "render/gpu_gles.h"
-#endif
 #include "vfs/vfs.h"
-#include "base/file.h"
-#include "formats/png_writer.h"
 
 #include <SDL3/SDL_timer.h>
 
@@ -73,6 +69,16 @@ public:
         }
         std::string car, wheel;
         int paint = 0;
+        // Concept's prize car page: the car won, over the whole page (the "purchased" showroom: no floor mirror).
+        if (e.widget_class && *e.widget_class == "render_model" && page == "concept_car_get") {
+            if (!game::car_for_widget(page, *e.widget_class, car, paint)) return;
+            const ShowroomCamera& cam = showroom_camera(app, "buycar");
+            const float sx = box.w / std::max(e.w, 1.0f), sy = box.h / std::max(e.h, 1.0f);
+            const SDL_FRect whole{box.x - e.x * sx, box.y - (448 - e.y - e.h) * sy, 640 * sx, 448 * sy};
+            if (const Loaded* m = this->car(app, car, paint, wheel); m && cam.valid)
+                showroom(app, r, placed(whole), *m, "conceptget:" + car + "#" + std::to_string(paint), cam, -1, 0, true, 1.0f, env, 4);
+            return;
+        }
         // Arcade car pickers ("ar/select_car:<entry>"): the entry's car, turning, in the
         // area above the icon strip.
         if (size_t colon = page.find(':'); colon != std::string::npos && page.rfind("ar/", 0) == 0) {
@@ -157,86 +163,20 @@ public:
     }
 
 private:
-    // Diagnostics (the Xbox's car pages):
-    // GT3R_CAPTURE2D=<first>,<count>,<path>: the 2D steps of the car page's compositing as PNGs,
-    // read back from the 2D renderer's targets (<path>-<frame>-<step>.png), for frames
-    // first..first+count-1 counted from the first showroom frame.
-    // GT3R_SHOWROOM=<bits>: 1 one pass (no jitter scratch target), 2 no floor mirror, 4 no W - B
-    // composite (the car over black copied onto the page), 8 the 4 jitter passes on Xbox, 16 the
-    // jitter scratch target cleared before each pass, 32 a glFinish after each jitter step, 64 a
-    // scratch target per jitter pass.
-    struct Capture2D {
-        bool parsed = false;
-        int first = 0, count = 0, frames = 0, last = -1, bits = 0;
-        std::string path;
-    } cap2d_;
-    void diag_frame() {
-        if (!cap2d_.parsed) {
-            cap2d_.parsed = true;
-            if (const char* b = SDL_getenv("GT3R_SHOWROOM")) cap2d_.bits = std::atoi(b);
-            if (const char* e = SDL_getenv("GT3R_CAPTURE2D")) {
-                std::string v = e;
-                size_t a = v.find(','), c = a == std::string::npos ? a : v.find(',', a + 1);
-                if (c != std::string::npos) {
-                    cap2d_.first = std::atoi(v.substr(0, a).c_str());
-                    cap2d_.count = std::max(0, std::atoi(v.substr(a + 1, c - a - 1).c_str()));
-                    cap2d_.path = v.substr(c + 1);
-                    LOG_INFO("2D capture: car page frames %d..%d to %s", cap2d_.first,
-                             cap2d_.first + cap2d_.count - 1, cap2d_.path.c_str());
-                }
-            }
-            if (cap2d_.bits) LOG_INFO("Showroom switches %d", cap2d_.bits);
-        }
-        if (cap2d_.last != frame_) cap2d_.last = frame_, ++cap2d_.frames;
-    }
-    void snap(SDL_Renderer* r, const char* step) {
-        const int k = cap2d_.frames - 1 - cap2d_.first;
-        if (cap2d_.count <= 0 || k < 0 || k >= cap2d_.count) return;
-        SDL_Surface* s = SDL_RenderReadPixels(r, nullptr);
-        SDL_Surface* c = s ? SDL_ConvertSurface(s, SDL_PIXELFORMAT_RGBA32) : nullptr;
-        if (!c) {
-            LOG_WARN("2D capture %s: %s", step, SDL_GetError());
-            if (s) SDL_DestroySurface(s);
-            return;
-        }
-        std::vector<u32> px(size_t(c->w) * size_t(c->h));
-        for (int y = 0; y < c->h; ++y)
-            std::memcpy(&px[size_t(y) * size_t(c->w)], static_cast<const u8*>(c->pixels) + size_t(y) * size_t(c->pitch),
-                        size_t(c->w) * 4);
-        u32 alpha_min = 0xFF;
-        for (u32& p : px) alpha_min = std::min(alpha_min, p >> 24), p |= 0xFF000000u;
-        std::string path = cap2d_.path;
-        const size_t dot = path.rfind('.');
-        const std::string suffix = "-" + std::to_string(k) + "-" + step;
-        path = dot == std::string::npos ? path + suffix : path.substr(0, dot) + suffix + path.substr(dot);
-        if (write_host_file(path, encode_png(u32(c->w), u32(c->h), px)))
-            LOG_INFO("2D capture saved: %s (%dx%d, lowest alpha %u)", path.c_str(), c->w, c->h, alpha_min);
-        SDL_DestroySurface(c);
-        SDL_DestroySurface(s);
-    }
-
     struct Loaded {
         std::unique_ptr<render::GpuModel> model;
+        std::unique_ptr<render::GpuModel> shadow; // node 6 on the floor (null when the file has none)
         float bmin[3]{}, bmax[3]{};
     };
     struct Targets {
-        SDL_Texture* black = nullptr;
-        SDL_Texture* white = nullptr;
+        SDL_Texture* tex = nullptr;
         int used = 0; // App::frame of the last use
     };
     // Offscreen 2D targets by size. The car's box changes size every frame while it zooms to
     // the next car, so a size unused for 8 frames is freed (otherwise every size of every zoom
     // stayed allocated).
     Targets& targets_for(std::map<std::pair<int, int>, Targets>& m, int w, int h) {
-        for (auto it = m.begin(); it != m.end();) {
-            if (it->second.used < frame_ - 8) {
-                if (it->second.black) SDL_DestroyTexture(it->second.black);
-                if (it->second.white) SDL_DestroyTexture(it->second.white);
-                it = m.erase(it);
-            } else {
-                ++it;
-            }
-        }
+        prune_targets(m, frame_);
         Targets& t = m[{w, h}];
         t.used = frame_;
         return t;
@@ -248,6 +188,13 @@ private:
     float game_aspect(const SDL_FRect& page) const {
         const float a = page.w / std::max(page.h, 1.0f);
         return canvas_ ? a * canvas_->scale_y() / canvas_->scale_x() : a;
+    }
+    // A car's floor shadow at `t`: drawn whole before the cars' opaque meshes (it writes no
+    // depth, so the body and wheels drawn after it cover it, as in GT3).
+    static render::DrawItem shadow_item(const render::GpuModel* shadow, const render::Mat4& t) {
+        render::DrawItem it{shadow, t, 0};
+        it.in_order = true;
+        return it;
     }
     // While it lives the canvas's picture is the render target.
     struct InPicture {
@@ -262,13 +209,6 @@ private:
     };
 
     using ShowroomCamera = render::ShowroomCamera;
-
-    // Xbox: the car pages' one pass (see showroom()) supersampled instead: drawn at twice the
-    // page's size and halved by the 2D renderer's linear filter (the mean of 2 x 2 texels a
-    // pixel), unless the render scale already goes that far.
-    // (Was the Xbox's stand-in for the jitter passes, 2x supersampling, while they came out wrong
-    // there; the finish after each 3D frame, gpu_gles finish_submits, fixed that.)
-    static void supersample(App& app, render::DrawOptions& o, int w, int h) { (void)app, (void)o, (void)w, (void)h; }
     const ShowroomCamera& showroom_camera(App& app, const std::string& kind) {
         auto it = cameras_.find(kind);
         if (it != cameras_.end()) return it->second;
@@ -299,23 +239,21 @@ private:
         // composite, which a tile-based mobile GPU pays for in full (5 fps on a Galaxy A15).
         // At the screen's resolution the passes' part of a game pixel has nothing left to add.
         if (platform::is_mobile() || canvas_) passes = 1;
-        diag_frame();
-        // (The Xbox drew one pass here while the jitter passes came out wrong on it, white or an
-        // earlier picture across the whole screen: a frame shown before its 3D work reached the
-        // 2D renderer, fixed by gpu_gles finish_submits. GT3R_SHOWROOM bit 1 still forces one.)
-        if (cap2d_.bits & 1) passes = 1;
-        if (show_.key != entry) {
+        // A new car, or the same car shown anew (its menu frame count restarted: back on the
+        // page after a race, or back from the class row): the intro starts over. Keeping the
+        // old state held the camera still until the new count caught up with the old one.
+        if (show_.key != entry || (frame >= 0 && frame < show_.frames + show_.load_wait)) {
             show_ = Showroom{};
             show_.key = entry;
             show_.look[0] = cam.key(0x34), show_.look[1] = cam.key(0x35), show_.look[2] = cam.key(0x36);
-            show_.ticks = SDL_GetTicksNS();
+            show_.ticks = frame_clock::now_ns();
             show_.yaw = cam.key(0x3E);
             show_.elev = cam.key(0x3D);
             show_.dist = cam.key(0x3F);
             if (spin) show_.spin_serial = spin->serial, show_.spin_pushes = spin->pushes; // (pushes before it: gone)
         }
         if (spin && spin->serial != show_.spin_serial) show_.spin_serial = spin->serial, show_.spin_pushes = 0;
-        u64 now = SDL_GetTicksNS();
+        u64 now = frame_clock::now_ns();
         double dt = double(now - show_.ticks) / 1e9;
         show_.ticks = now;
         int steps = dt < 0.001 ? 1 : std::min(30, int(dt * 60.0 + 0.5));
@@ -328,7 +266,7 @@ private:
                 ++show_.load_wait;
                 continue;
             }
-            // The menu car camera integrator: v += a / 60, v -= v c / 60, x += v / 60.
+            // The MenuCarCamera integrator: v += a / 60, v -= v c / 60, x += v / 60.
             auto spring = [](float& x, float& v, float target, float k, float c) {
                 v += (target - x) * k / 60.0f;
                 v -= v * c / 60.0f;
@@ -346,10 +284,8 @@ private:
             show_.elev += show_.elev_v / 60.0f;
             ++show_.frames;
         }
-        // GT3R_CAPTURE3D=<first>,<count>,<path>: the car pages' 3D frames as PNGs (the black and the
-        // white background's views apart), as in races (View3D::capture_from_env).
-        if (!view_black_) view_black_ = std::make_unique<render::View3D>(*app.gpu()), view_black_->capture_from_env("black");
-        if (!view_white_) view_white_ = std::make_unique<render::View3D>(*app.gpu()), view_white_->capture_from_env("white");
+        if (!view_) view_ = std::make_unique<render::View3D>(*app.gpu());
+        view_used_ = frame_;
         // The game's yaw in degrees: 180 = in front of the car (the timed reference shows it
         // head-on ~2 s after entry), 90 = the side, nose to the right (~6 s).
         const float yaw = show_.yaw * 3.14159265f / 180.0f;
@@ -383,17 +319,9 @@ private:
         auto jittered = [&](SDL_Renderer* rr, SDL_Texture* target, int w, int h, int n, auto&& draw_pass) {
             static const float kJ2[2][2] = {{0.25f, 0.75f}, {0.75f, 0.25f}};
             static const float kJ4[4][2] = {{0.375f, 0.25f}, {0.125f, 0.75f}, {0.875f, 0.25f}, {0.625f, 0.75f}};
-            SDL_Texture*& tmp0 = targets_for(pass_tex_, w, h).black;
-            if (n > 1 && !tmp0) tmp0 = SDL_CreateTexture(rr, SDL_PIXELFORMAT_RGBA32, SDL_TEXTUREACCESS_TARGET, w, h);
-            if (!tmp0) n = 1;
-            // Diagnostics (GT3R_SHOWROOM, Xbox): 64 a scratch target of its own for each pass.
-            SDL_Texture* own[4] = {};
-            if ((cap2d_.bits & 64) && n > 1)
-                for (int i = 1; i < n && i < 4; ++i) {
-                    auto& extra = jitter_extra_[{w * 4 + i, h}];
-                    if (!extra) extra = SDL_CreateTexture(rr, SDL_PIXELFORMAT_RGBA32, SDL_TEXTUREACCESS_TARGET, w, h);
-                    own[i] = extra;
-                }
+            SDL_Texture*& tmp = targets_for(pass_tex_, w, h).tex;
+            if (n > 1 && !tmp) tmp = SDL_CreateTexture(rr, SDL_PIXELFORMAT_RGBA32, SDL_TEXTUREACCESS_TARGET, w, h);
+            if (!tmp) n = 1;
             const float px = 0.6f * float(w) / 640.0f, py = 0.6f * float(h) / 448.0f;
             for (int i = 0; i < n; ++i) {
                 const float* j = n == 4 ? kJ4[i] : n == 2 ? kJ2[i] : nullptr;
@@ -406,53 +334,41 @@ private:
                     draw_pass(pj);
                     continue;
                 }
-                SDL_Texture* tmp = own[i < 4 ? i : 0] ? own[i] : tmp0;
                 SDL_SetRenderTarget(rr, tmp);
-                if (cap2d_.bits & 16) { // diagnostics: the scratch target cleared first
-                    SDL_SetRenderDrawColor(rr, 0, 0, 0, 0);
-                    SDL_RenderClear(rr);
-                }
+                clear_picture(rr);
                 draw_pass(pj);
                 SDL_SetRenderTarget(rr, target);
-                SDL_SetTextureBlendMode(tmp, SDL_BLENDMODE_BLEND);
-                SDL_SetTextureAlphaModFloat(tmp, 1.0f / float(i + 1));
-                SDL_RenderTexture(rr, tmp, nullptr, nullptr);
-#if GT3R_UWP && GT3R_GLES
-                if (cap2d_.bits & 32) { // diagnostics: each step finished on the GPU before the next
-                    SDL_FlushRenderer(rr);
-                    render::gles::finish();
-                }
-#endif
+                accumulate(rr, tmp, 1.0f / float(i + 1));
             }
         };
         const int mirror_passes = passes <= 2 || fade < 0.8f ? 1 : 2;
-        snap(r, "0page");
-        if (entry.rfind("buycar:", 0) != 0 && !(cap2d_.bits & 2)) // car_render_buy draws no floor mirror
+        if (entry.rfind("buycar:", 0) != 0) // car_render_buy draws no floor mirror
         add_mirror(r, page, 0.65f * fade * std::clamp(reflect, 0.0f, 1.0f), [&](int w, int h) {
             render::DrawOptions o = showroom_options(cam, view, true, env, reflect);
             o.repeated = canvas_ != nullptr;
-            if (!canvas_) supersample(app, o, w, h); // (at the screen's resolution already otherwise)
             o.clear[0] = o.clear[1] = o.clear[2] = 0;
             o.clear[3] = 1;
             // The game mirrors with (1, -1, 1); we use (-1, -1, 1), a rotation, so the faces
             // keep their winding and lighting (the body is left / right symmetric).
             render::DrawItem it{m.model.get(), render::scale({-1, -1, 1}), 0};
             jittered(r, SDL_GetRenderTarget(r), w, h, mirror_passes, [&](const render::Mat4& pj) {
-                view_black_->draw(r, SDL_FRect{0, 0, float(w), float(h)}, view, pj, eye, {it}, o);
+                view_->draw(r, SDL_FRect{0, 0, float(w), float(h)}, view, pj, eye, {it}, o);
             });
         });
-        composite(r, page, [&](SDL_Texture* tex, int w, int h, float bg) {
+        composite(r, page, [&](SDL_Texture* tex, int w, int h) {
             render::DrawOptions o = showroom_options(cam, view, false, env, reflect);
             o.repeated = canvas_ != nullptr;
-            if (!canvas_) supersample(app, o, w, h);
-            o.clear[0] = o.clear[1] = o.clear[2] = bg;
-            o.clear[3] = 1;
-            render::View3D& v = bg > 0.5f ? *view_white_ : *view_black_;
+            picture_options(o);
+            render::View3D& v = *view_;
+            // GT3 draws the floor shadow (node 6, colour bias 0 and scale 1: its own texture and
+            // vertex colours) in every car pass, before the body, and never in the mirror.
+            std::vector<render::DrawItem> items;
+            if (m.shadow) items.push_back(shadow_item(m.shadow.get(), {}));
+            items.push_back({m.model.get(), {}, 0});
             jittered(r, tex, w, h, passes, [&](const render::Mat4& pj) {
-                v.draw(r, SDL_FRect{0, 0, float(w), float(h)}, view, pj, eye, {{m.model.get(), {}, 0}}, o);
+                v.draw(r, SDL_FRect{0, 0, float(w), float(h)}, view, pj, eye, items, o);
             });
         }, fade);
-        snap(r, "5page");
     }
 
     // The prize car page (gt_mode §10.1): every candidate on the carousel at its place and
@@ -516,28 +432,32 @@ private:
             static const int kIdx[6] = {0, 1, 2, 1, 3, 2};
             SDL_RenderGeometry(r, light, v, 4, kIdx, 6);
         };
-        // GT3R_CAPTURE3D=<first>,<count>,<path>: the car pages' 3D frames as PNGs (the black and the
-        // white background's views apart), as in races (View3D::capture_from_env).
-        if (!view_black_) view_black_ = std::make_unique<render::View3D>(*app.gpu()), view_black_->capture_from_env("black");
-        if (!view_white_) view_white_ = std::make_unique<render::View3D>(*app.gpu()), view_white_->capture_from_env("white");
+        if (!view_) view_ = std::make_unique<render::View3D>(*app.gpu());
+        view_used_ = frame_;
         auto draw_cars = [&](bool lit, float opacity) {
             std::vector<render::DrawItem> items;
             for (size_t i = 0; i < sc.cars.size(); ++i) {
                 const game::CarGetScene::Car& c = sc.cars[i];
                 if (c.lit != lit || !models[i]) continue;
-                render::DrawItem it{models[i]->model.get(), render::translate({c.x, c.y, c.z}) * render::rotate_y(c.heading * d2r), 0};
+                const render::Mat4 at = render::translate({c.x, c.y, c.z}) * render::rotate_y(c.heading * d2r);
+                // The floor shadow twice, as the page draws it (gt_mode §10.1): the showroom's
+                // (colour bias 0, scale 1), then the race's contact shadow with its colour set to
+                // black at alpha 1 (the same colours), lifted 2 cm.
+                if (const render::GpuModel* sh = models[i]->shadow.get()) {
+                    items.push_back(shadow_item(sh, at));
+                    items.push_back(shadow_item(sh, at * render::translate({0, 0.02f, 0})));
+                }
+                render::DrawItem it{models[i]->model.get(), at, 0};
                 it.tint = lit ? sc.shade : 0.0f;
                 it.reflection_scale = it.tint;
                 items.push_back(it);
             }
             if (items.empty() || opacity <= 0) return;
-            composite(r, page, [&](SDL_Texture*, int w, int h, float bg) {
+            composite(r, page, [&](SDL_Texture*, int w, int h) {
                 render::DrawOptions o;
                 o.repeated = canvas_ != nullptr;
-                o.clear[0] = o.clear[1] = o.clear[2] = bg;
-                o.clear[3] = 1;
-                render::View3D& v = bg > 0.5f ? *view_white_ : *view_black_;
-                v.draw(r, SDL_FRect{0, 0, float(w), float(h)}, view, proj, eye, items, o);
+                picture_options(o);
+                view_->draw(r, SDL_FRect{0, 0, float(w), float(h)}, view, proj, eye, items, o);
             }, opacity);
         };
         InPicture in_picture(canvas_, r);
@@ -568,6 +488,7 @@ private:
     // result medals): restarted for every new presentation, animated in real time.
     void draw_prize(App& app, SDL_Renderer* r, const menu::Element& e, const SDL_FRect& page_box, const std::string& path,
                     int serial, float fade, bool trophy, bool mini = false) {
+        prize_used_ = frame_;
         if (!prize_ || prize_path_ != path) {
             prize_.reset();
             prize_path_ = path;
@@ -577,12 +498,12 @@ private:
             if (!pv->load(*file, path)) return;
             prize_ = std::move(pv);
             prize_serial_ = serial;
-            prize_ticks_ = SDL_GetTicksNS();
+            prize_ticks_ = frame_clock::now_ns();
         }
         if (prize_serial_ != serial) {
             prize_->restart();
             prize_serial_ = serial;
-            prize_ticks_ = SDL_GetTicksNS();
+            prize_ticks_ = frame_clock::now_ns();
         }
         // Screenshots: GT3R_GTMODE_PRIZE_FRAME=<n> skips the first n frames of the animation.
         if (prize_skip_ != serial) {
@@ -592,7 +513,7 @@ private:
         }
         // Real time, at most 0.1 s per call; menu frames stepped faster than real time
         // (scripted screenshots) still advance one 60 Hz frame each.
-        u64 now = SDL_GetTicksNS();
+        u64 now = frame_clock::now_ns();
         double dt = double(now - prize_ticks_) / 1e9;
         prize_->tick(dt < 0.001 ? 1.0 / 60 : std::min(dt, 0.1));
         prize_ticks_ = now;
@@ -607,7 +528,7 @@ private:
             area = SDL_FRect{box.x - e.x * sx, box.y - (448 - e.y - e.h) * sy, 640 * sx, 448 * sy};
             // The championship trophy item draws 160 pixels left of centre (gt_mode §18, M).
             if (trophy) area.x -= 160 * sx;
-            // Race prizes (mini prize): the cup appears smaller and higher than the .prm camera
+            // Race prizes (MiniPrize): the cup appears smaller and higher than the .prm camera
             // over the full frame gives (M: fitted to the reference capture of the Sunday Cup
             // cup page: 0.86 x about the frame centre).
             if (mini) {
@@ -623,17 +544,13 @@ private:
         static const float kJ6[6][2] = {{0.4646f, 0.4646f}, {0.1313f, 0.7979f}, {0.5353f, 0.8686f},
                                         {0.8686f, 0.5353f}, {0.7979f, 0.1313f}, {0.2020f, 0.2020f}};
         // At the screen's resolution only the depth of field needs the passes (as in showroom).
-        int passes = canvas_ && prize_->focus() <= 1 ? 1 : trophy ? 4 : 6;
-#if GT3R_UWP
-        diag_frame();
-#endif
-        if (cap2d_.bits & 1) passes = 1; // as the car pages' showroom
+        const int passes = canvas_ && prize_->focus() <= 1 ? 1 : trophy ? 4 : 6;
         InPicture in_picture(canvas_, r);
         composite(
             r, area,
-            [&](SDL_Texture* tex, int w, int h, float bg) {
-                const float clear[4] = {bg, bg, bg, 1};
-                SDL_Texture*& tmp = targets_for(pass_tex_, w, h).black;
+            [&](SDL_Texture* tex, int w, int h) {
+                const float clear[4] = {0, 0, 0, 1};
+                SDL_Texture*& tmp = targets_for(pass_tex_, w, h).tex;
                 if (!tmp && passes > 1) tmp = SDL_CreateTexture(r, SDL_PIXELFORMAT_RGBA32, SDL_TEXTUREACCESS_TARGET, w, h);
                 const float A = prize_->focus(), B = prize_->aperture();
                 const float px_scale = float(w) / 640.0f / (canvas_ ? canvas_->scale_x() : 1.0f); // of a screen pixel
@@ -643,6 +560,7 @@ private:
                     if (passes > 1) ps.px = (j[0] - 0.5f) * px_scale, ps.py = (j[1] - 0.5f) * px_scale;
                     ps.aspect = game_aspect(area);
                     ps.repeated = canvas_ != nullptr;
+                    ps.transmission = true;
                     if (A > 1) {
                         float th = float(i) * 6.2831853f / float(passes);
                         ps.ex = B * std::cos(th), ps.ey = B * std::sin(th), ps.focus = A;
@@ -653,39 +571,32 @@ private:
                         continue;
                     }
                     SDL_SetRenderTarget(r, tmp);
+                    clear_picture(r);
                     prize_->draw(r, SDL_FRect{0, 0, float(w), float(h)}, clear, &ps);
                     SDL_SetRenderTarget(r, tex);
-                    SDL_SetTextureBlendMode(tmp, SDL_BLENDMODE_BLEND);
-                    SDL_SetTextureAlphaModFloat(tmp, 1.0f / float(i + 1));
-                    SDL_RenderTexture(r, tmp, nullptr, nullptr);
+                    accumulate(r, tmp, 1.0f / float(i + 1));
                 }
             },
             fade);
     }
 
-    // Turntable render with exact compositing: the model shader's alpha is not
-    // coverage, so render over black (B = a*m) and over white (W = a*m + 1 - a),
-    // then page = page * (W - B) + B.
+    // Turntable render, composited exactly (composite: one transmission picture).
     void render(App& app, SDL_Renderer* r, const SDL_FRect& dst, const Loaded& m, float zoom, float pitch,
                 float yaw = -1000, float ambient = -1, float fovy = 0.8f, int lights = 0) {
-        // GT3R_CAPTURE3D=<first>,<count>,<path>: the car pages' 3D frames as PNGs (the black and the
-        // white background's views apart), as in races (View3D::capture_from_env).
-        if (!view_black_) view_black_ = std::make_unique<render::View3D>(*app.gpu()), view_black_->capture_from_env("black");
-        if (!view_white_) view_white_ = std::make_unique<render::View3D>(*app.gpu()), view_white_->capture_from_env("white");
+        if (!view_) view_ = std::make_unique<render::View3D>(*app.gpu());
+        view_used_ = frame_;
         render::OrbitCamera cam;
         cam.frame(m.bmin, m.bmax);
         cam.distance *= zoom * std::tan(cam.fovy * 0.5f) / std::tan(fovy * 0.5f); // same framing, longer lens
         cam.fovy = fovy;
         cam.pitch = pitch;
-        cam.yaw = yaw > -999 ? yaw : 0.6f + float(double(SDL_GetTicks() % 18000) / 18000.0 * 6.283185307); // 1 turn / 18 s
-        composite(r, dst, [&](SDL_Texture*, int w, int h, float bg) {
+        cam.yaw = yaw > -999 ? yaw : 0.6f + float(double(frame_clock::now_ns() / 1000000 % 18000) / 18000.0 * 6.283185307); // 1 turn / 18 s
+        composite(r, dst, [&](SDL_Texture*, int w, int h) {
             render::DrawOptions o;
             (void)lights;
-            o.clear[0] = o.clear[1] = o.clear[2] = bg;
-            o.clear[3] = 1;
+            picture_options(o);
             if (ambient >= 0) o.ambient = ambient;
-            render::View3D& v = bg > 0.5f ? *view_white_ : *view_black_;
-            v.draw(r, SDL_FRect{0, 0, float(w), float(h)}, cam, {{m.model.get(), {}, 0}}, o);
+            view_->draw(r, SDL_FRect{0, 0, float(w), float(h)}, cam, {{m.model.get(), {}, 0}}, o);
         });
     }
 
@@ -696,76 +607,90 @@ private:
         int w = int(dst.w + 0.5f), h = int(dst.h + 0.5f);
         if (w < 8 || h < 8 || factor <= 0) return;
         Targets& t = targets_for(targets_, w, h);
-        if (!t.black) t.black = SDL_CreateTexture(r, SDL_PIXELFORMAT_RGBA32, SDL_TEXTUREACCESS_TARGET, w, h);
-        if (!t.black) return;
+        if (!t.tex) t.tex = SDL_CreateTexture(r, SDL_PIXELFORMAT_RGBA32, SDL_TEXTUREACCESS_TARGET, w, h);
+        if (!t.tex) return;
         SDL_Texture* prev = SDL_GetRenderTarget(r);
-        SDL_SetRenderTarget(r, t.black);
+        SDL_BlendMode prev_blend = SDL_BLENDMODE_BLEND;
+        SDL_GetRenderDrawBlendMode(r, &prev_blend);
+        SDL_SetRenderTarget(r, t.tex);
         paint(w, h);
         SDL_FlushRenderer(r);
-        snap(r, "1mirror");
         SDL_SetRenderTarget(r, prev);
+        SDL_SetRenderDrawBlendMode(r, prev_blend);
         static const SDL_BlendMode kAdd = SDL_ComposeCustomBlendMode(
             SDL_BLENDFACTOR_ONE, SDL_BLENDFACTOR_ONE, SDL_BLENDOPERATION_ADD, SDL_BLENDFACTOR_ZERO,
             SDL_BLENDFACTOR_ONE, SDL_BLENDOPERATION_ADD);
-        SDL_SetTextureBlendMode(t.black, kAdd);
+        SDL_SetTextureBlendMode(t.tex, kAdd);
         Uint8 k = Uint8(std::clamp(factor, 0.0f, 1.0f) * 255 + 0.5f);
-        SDL_SetTextureColorMod(t.black, k, k, k);
-        SDL_RenderTexture(r, t.black, nullptr, &dst);
-        SDL_SetTextureColorMod(t.black, 255, 255, 255);
+        SDL_SetTextureColorMod(t.tex, k, k, k);
+        SDL_RenderTexture(r, t.tex, nullptr, &dst);
+        SDL_SetTextureColorMod(t.tex, 255, 255, 255);
         SDL_FlushRenderer(r);
     }
 
-    // Draws a 3D picture twice (`paint(target, w, h, background)` over black, then
-    // over white) and composites it onto the page in `dst`.
+    // Draws a 3D picture once (`paint(target, w, h)`, a transmission picture: picture_options)
+    // and composites it onto the page in `dst`: page x (1 - coverage) + colour, both scaled by
+    // `opacity` while it fades in. (GT3's models are not drawn with coverage alpha; the
+    // transmission picture keeps what every blend, the floor shadow's multiply too, lets
+    // through.)
     template <class Paint>
     void composite(SDL_Renderer* r, const SDL_FRect& dst, Paint&& paint, float opacity = 1.0f) {
         int w = int(dst.w + 0.5f), h = int(dst.h + 0.5f);
         if (w < 8 || h < 8) return;
         Targets& t = targets_for(targets_, w, h);
-        if (!t.black) t.black = SDL_CreateTexture(r, SDL_PIXELFORMAT_RGBA32, SDL_TEXTUREACCESS_TARGET, w, h);
-        if (!t.white) t.white = SDL_CreateTexture(r, SDL_PIXELFORMAT_RGBA32, SDL_TEXTUREACCESS_TARGET, w, h);
-        if (!t.black || !t.white) return;
+        if (!t.tex) t.tex = SDL_CreateTexture(r, SDL_PIXELFORMAT_RGBA32, SDL_TEXTUREACCESS_TARGET, w, h);
+        if (!t.tex) return;
         SDL_Texture* prev = SDL_GetRenderTarget(r);
-        auto render_on = [&](SDL_Texture* tex, float bg) {
-            SDL_SetRenderTarget(r, tex);
-            paint(tex, w, h, bg);
-            SDL_FlushRenderer(r);
-        };
-        render_on(t.black, 0);
-        snap(r, "2black");
-        if (cap2d_.bits & 4) { // diagnostics: the car over black, copied
-            SDL_SetRenderTarget(r, prev);
-            SDL_SetTextureBlendMode(t.black, SDL_BLENDMODE_NONE);
-            SDL_RenderTexture(r, t.black, nullptr, &dst);
-            SDL_FlushRenderer(r);
-            return;
-        }
-        render_on(t.white, 1);
-        snap(r, "3white");
-        static const SDL_BlendMode kSub = SDL_ComposeCustomBlendMode(
-            SDL_BLENDFACTOR_ONE, SDL_BLENDFACTOR_ONE, SDL_BLENDOPERATION_REV_SUBTRACT, SDL_BLENDFACTOR_ZERO,
-            SDL_BLENDFACTOR_ONE, SDL_BLENDOPERATION_ADD);
-        static const SDL_BlendMode kAdd = SDL_ComposeCustomBlendMode(
-            SDL_BLENDFACTOR_ONE, SDL_BLENDFACTOR_ONE, SDL_BLENDOPERATION_ADD, SDL_BLENDFACTOR_ZERO,
-            SDL_BLENDFACTOR_ONE, SDL_BLENDOPERATION_ADD);
-        SDL_SetTextureBlendMode(t.black, kSub);
-        SDL_RenderTexture(r, t.black, nullptr, nullptr); // white := W - B
-        if (opacity < 1.0f) {
-            // Fading in: white := lerp(1, W - B, opacity), and B is drawn scaled by it.
-            SDL_SetRenderDrawBlendMode(r, SDL_BLENDMODE_BLEND);
-            SDL_SetRenderDrawColor(r, 255, 255, 255, Uint8(std::clamp(1.0f - opacity, 0.0f, 1.0f) * 255 + 0.5f));
-            SDL_RenderFillRect(r, nullptr);
-        }
-        snap(r, "4w-b");
+        SDL_BlendMode prev_blend = SDL_BLENDMODE_BLEND;
+        SDL_GetRenderDrawBlendMode(r, &prev_blend); // clear_picture and accumulate change it
+        SDL_SetRenderTarget(r, t.tex);
+        clear_picture(r);
+        paint(t.tex, w, h);
+        SDL_FlushRenderer(r);
         SDL_SetRenderTarget(r, prev);
-        SDL_SetTextureBlendMode(t.white, SDL_BLENDMODE_MOD);
-        SDL_RenderTexture(r, t.white, nullptr, &dst);
-        SDL_SetTextureBlendMode(t.black, kAdd);
-        Uint8 o = Uint8(std::clamp(opacity, 0.0f, 1.0f) * 255 + 0.5f);
-        SDL_SetTextureColorMod(t.black, o, o, o);
-        SDL_RenderTexture(r, t.black, nullptr, &dst);
-        SDL_SetTextureColorMod(t.black, 255, 255, 255);
-        SDL_FlushRenderer(r); // the targets are reused by the next model of this frame
+        SDL_SetRenderDrawBlendMode(r, prev_blend);
+        const float o = std::clamp(opacity, 0.0f, 1.0f);
+        SDL_SetTextureBlendMode(t.tex, SDL_BLENDMODE_BLEND_PREMULTIPLIED);
+        SDL_SetTextureColorModFloat(t.tex, o, o, o);
+        SDL_SetTextureAlphaModFloat(t.tex, o);
+        SDL_RenderTexture(r, t.tex, nullptr, &dst);
+        SDL_SetTextureColorModFloat(t.tex, 1, 1, 1);
+        SDL_SetTextureAlphaModFloat(t.tex, 1);
+        SDL_FlushRenderer(r); // the target is reused by the next model of this frame
+    }
+
+    // A transmission picture of the page's models (render::DrawOptions::transmission).
+    static void picture_options(render::DrawOptions& o) {
+        o.clear[0] = o.clear[1] = o.clear[2] = 0;
+        o.clear[3] = 1;
+        o.transmission = true;
+    }
+    // The render target before a picture goes in: black, alpha 1 (a transmission picture's alpha
+    // lands as 1 x what it lets through, inverted: DrawOptions::transmission).
+    static void clear_picture(SDL_Renderer* r) {
+        SDL_SetRenderDrawBlendMode(r, SDL_BLENDMODE_NONE);
+        SDL_SetRenderDrawColor(r, 0, 0, 0, 255);
+        SDL_RenderClear(r);
+    }
+    // One accumulation pass into the render target: target = lerp(target, pass, weight), every
+    // channel (pictures with coverage alpha, and opaque ones).
+    static void accumulate(SDL_Renderer* r, SDL_Texture* pass, float weight) {
+        static const SDL_BlendMode kKeep = SDL_ComposeCustomBlendMode(
+            SDL_BLENDFACTOR_ZERO, SDL_BLENDFACTOR_ONE_MINUS_SRC_ALPHA, SDL_BLENDOPERATION_ADD, SDL_BLENDFACTOR_ZERO,
+            SDL_BLENDFACTOR_ONE_MINUS_SRC_ALPHA, SDL_BLENDOPERATION_ADD);
+        static const SDL_BlendMode kAdd = SDL_ComposeCustomBlendMode(
+            SDL_BLENDFACTOR_ONE, SDL_BLENDFACTOR_ONE, SDL_BLENDOPERATION_ADD, SDL_BLENDFACTOR_ONE, SDL_BLENDFACTOR_ONE,
+            SDL_BLENDOPERATION_ADD);
+        const float k = std::clamp(weight, 0.0f, 1.0f);
+        SDL_SetRenderDrawBlendMode(r, kKeep); // target x (1 - weight)
+        SDL_SetRenderDrawColorFloat(r, 0, 0, 0, k);
+        SDL_RenderFillRect(r, nullptr);
+        SDL_SetTextureBlendMode(pass, kAdd); // + pass x weight
+        SDL_SetTextureColorModFloat(pass, k, k, k);
+        SDL_SetTextureAlphaModFloat(pass, k);
+        SDL_RenderTexture(r, pass, nullptr, nullptr);
+        SDL_SetTextureColorModFloat(pass, 1, 1, 1);
+        SDL_SetTextureAlphaModFloat(pass, 1);
     }
 
     // The GPU copy of a showroom reflection map (a menu image), uploaded once per distinct
@@ -797,24 +722,43 @@ private:
         // Menu cars load menu/cars/<model> (e.g. the Miata there is the open roadster;
         // cars/day/ has the hardtop the race uses), the race files as a fallback.
         std::optional<Bytes> file = model.empty() ? std::nullopt : app.vfs()->read("menu/cars/" + model);
+        const bool menu_model = file.has_value();
         if (!file && !model.empty()) file = app.vfs()->read("cars/day/" + model);
         if (!file) return nullptr;
         try {
             CarModelOptions opt;
             opt.lod = 0;
             opt.menu_tyres = true;
+            opt.floor_shadow = true;
             opt.paint = paint;
             race::CarSetup setup = race::car_setup_from_database(s->gt().db(), car);
             opt.wheel_spec = setup.wheels;
-            opt.body_mod = body_mod_for_car(s->gt().db(), car, paint);
+            opt.body_mod = body_mod_for_car(s->gt().db(), car, paint, data::CarScene::Menu);
             std::optional<Bytes> wheel_file;
             // A fitted wheel: the menus load the detailed menu/wheel/<code> model,
             // the race wheel/<code>.
             if (!wheel.empty()) wheel_file = app.vfs()->read("menu/wheel/" + wheel);
+            const bool menu_wheel = wheel_file.has_value();
             if (!wheel.empty() && !wheel_file) wheel_file = app.vfs()->read("wheel/" + wheel);
             else if (!opt.body_mod.wheel.empty()) wheel_file = app.vfs()->read("wheel/" + opt.body_mod.wheel);
             if (wheel_file) opt.wheel_override = *wheel_file;
+            // A menu rim with nothing to draw: the race's (a fitted wheel's wheel/<code>, else the car's).
+            if (menu_wheel || (menu_model && !wheel_file))
+                opt.stand_in_rim = [&app, model, rim = menu_wheel ? wheel : std::string()] {
+                    return race_rim([&app](const std::string& p) { return app.vfs()->read(p); }, model, rim);
+                };
+            if (menu_model) // (a texture pack's picture for the race's tyre)
+                opt.other_tyre = [&app, model = model] {
+                    return race_tyre([&app](const std::string& p) { return app.vfs()->read(p); }, model);
+                };
             scene::Model m = load_car_model(*file, opt, model);
+            // The floor shadow (node 6) is drawn on its own, on the floor: it stays out of the
+            // ride-height lift, the floor mirror and the car's framing (menus §9.5).
+            auto is_shadow = [](const scene::Mesh& mesh) { return mesh.name == "node6"; };
+            scene::Model shadow = scene::extract(m, is_shadow);
+            std::erase_if(m.meshes, is_shadow);
+            m.compute_bounds();
+            if (!shadow.meshes.empty()) l.shadow = std::make_unique<render::GpuModel>(*app.gpu(), shadow);
             // Showroom pose: the body rides q (ride height, spec 0x5C) above the floor, the
             // wheels stay on it (wheel centres R - q below the body origin).
             if (auto spec = sim::build_car_spec(s->gt().db(), car)) {
@@ -829,6 +773,7 @@ private:
         } catch (const std::exception& ex) {
             LOG_WARN("gt mode: car %s: %s", car.c_str(), ex.what());
             l.model.reset();
+            l.shadow.reset();
         }
         return l.model ? &l : nullptr;
     }
@@ -836,16 +781,38 @@ private:
 public:
     // Before a race: the models, views and targets kept between frames (the pages load them
     // again when drawn).
+    // After each menu frame: the prize model and the 3D view no page drew for kIdleFrames (a
+    // presentation that closed, a car page left), and targets unused for 8 frames. Their GPU
+    // memory goes back at once instead of staying until the next race.
+    void trim(App& app) {
+        constexpr int kIdleFrames = 30;
+        const int now = app.frame();
+        if (prize_ && now - prize_used_ > kIdleFrames) {
+            prize_.reset();
+            prize_path_.clear();
+        }
+        if (view_ && now - view_used_ > kIdleFrames) view_.reset();
+        for (auto* m : {&targets_, &pass_tex_}) prune_targets(*m, now);
+    }
+    static void prune_targets(std::map<std::pair<int, int>, Targets>& m, int now) {
+        for (auto it = m.begin(); it != m.end();) {
+            if (it->second.used < now - 8) {
+                if (it->second.tex) SDL_DestroyTexture(it->second.tex);
+                it = m.erase(it);
+            } else {
+                ++it;
+            }
+        }
+    }
+
     void release(App& app) {
         cars_.clear();
         prize_.reset();
         prize_path_.clear();
-        view_black_.reset();
-        view_white_.reset();
+        view_.reset();
         for (auto* m : {&targets_, &pass_tex_}) {
             for (auto& [size, t] : *m) {
-                if (t.black) SDL_DestroyTexture(t.black);
-                if (t.white) SDL_DestroyTexture(t.white);
+                if (t.tex) SDL_DestroyTexture(t.tex);
             }
             m->clear();
         }
@@ -875,15 +842,15 @@ private:
     std::map<int, Showroom> shows_; // 0 single / dealer, 1 / 2 the 2 Player cars
     std::map<std::string, ShowroomCamera> cameras_;
     std::unique_ptr<render::PrizeView> prize_;
-    std::map<std::pair<int, int>, Targets> pass_tex_; // multi-pass scratch targets (in .black)
-    std::map<std::pair<int, int>, SDL_Texture*> jitter_extra_; // GT3R_SHOWROOM bit 64 (diagnostics)
+    std::map<std::pair<int, int>, Targets> pass_tex_; // multi-pass scratch targets
     int frame_ = 0; // App::frame of this draw
+    int view_used_ = 0, prize_used_ = 0; // App::frame of the last draw with view_ / prize_ (trim)
     menu::MenuCanvas* canvas_ = nullptr; // of this draw, when its models go into the picture
     std::string prize_path_;
     int prize_serial_ = -1, prize_skip_ = -1;
     u64 prize_ticks_ = 0;
     std::map<std::pair<int, int>, Targets> targets_;
-    std::unique_ptr<render::View3D> view_black_, view_white_;
+    std::unique_ptr<render::View3D> view_; // the models' pictures (and the showroom floor mirror)
     std::map<u64, SDL_GPUTexture*> env_maps_; // showroom reflection maps (env_map)
 };
 
@@ -901,6 +868,7 @@ const bool gt_mode_hooks_installed = [] {
         menu_models().draw(app, r, e, box, alpha, page, image, canvas);
     });
     menu::flow::set_gt_mode_widget_release([](App& app) { menu_models().release(app); });
+    menu::flow::set_gt_mode_widget_trim([](App& app) { menu_models().trim(app); });
     return true;
 }();
 
@@ -917,7 +885,7 @@ public:
         ui.header("GT MODE", path_);
         if (!gt_) {
             ui.text(8, 40, error_.empty() ? "loading..." : error_, colors::kBad);
-            ui.footer("Triangle: back");
+            ui.footer("{Triangle}: back");
             return;
         }
         const game::GameState& s = gt_->state();
@@ -968,7 +936,7 @@ public:
             ui.text(364, y, b, col);
             y += 11;
         }
-        ui.footer("Up/Down: scroll   Triangle: back   (play GT mode in the 'gt3menu' screen)");
+        ui.footer("{Up/Down}: scroll   {Triangle}: back   (play GT mode in the 'gt3menu' screen)");
     }
 
 private:

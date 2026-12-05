@@ -32,6 +32,9 @@ struct GtModeHooks {
     // Returning true for a Finish event (e.g. "go_save_in_home") consumes
     // it: the flow just rebuilds the page instead of its default handling.
     std::function<bool(const MenuEvent& e, std::vector<std::string>& log)> on_event;
+    // The sound effects the last on_event started, played at once on that frame (an action's
+    // own sound, e.g. a settings part change's "ok" / "disable"); taking them clears them.
+    std::function<std::vector<std::string>()> take_event_sounds;
     // Confirm intercept: a popup page to open instead of running the item.
     std::function<std::string(const std::string& page, const MblItem& item)> intercept;
     // Enable predicate for items (disabled items refuse confirm).
@@ -110,7 +113,7 @@ struct GtModeHooks {
     std::function<void(const std::string& page, const std::string& game, const std::string& car_class,
                        std::vector<std::string>& entries)>
         arcade_entries;
-    // GT Mode map (page "map", a map button list): the direction keys move a pointer
+    // GT Mode map (page "map", a MapButtonList): the direction keys move a pointer
     // between the buildings instead of the list order; called every tick with the
     // keys held (the controller does not see the directions on that page).
     std::function<void(MenuController& ctl, MenuKeys held)> map_input;
@@ -171,5 +174,9 @@ const GtModeWidgetDrawer& gt_mode_widget_drawer();
 using GtModeWidgetRelease = std::function<void(App& app)>;
 void set_gt_mode_widget_release(GtModeWidgetRelease f);
 const GtModeWidgetRelease& gt_mode_widget_release();
+// Called after each menu frame is drawn: frees what the widget drawer kept for models no page
+// drew lately (a presentation's prize after it closes, the 3D views and targets after a car page).
+void set_gt_mode_widget_trim(GtModeWidgetRelease f);
+const GtModeWidgetRelease& gt_mode_widget_trim();
 
 } // namespace gt3r::menu::flow

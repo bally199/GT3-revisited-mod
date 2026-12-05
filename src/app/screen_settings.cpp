@@ -1,5 +1,5 @@
-// Settings: every user-facing config.ini option on tabbed pages (Display,
-// Audio, Controls, Rumble & feedback, Touch, Disc & saves, Online). Changes apply at once
+// Settings: every user-facing config.ini option on tabbed pages (General, Display,
+// Audio, Controls, Cameras, Rumble & FFB, Touch, Disc & saves). Changes apply at once
 // where the engine can (volume, gamma, vsync, speed units, MSAA, anisotropic filtering, 3D
 // resolution, bindings, force feedback, touch layout) and are saved to config.ini
 // immediately. Only keys the engine reads are offered; see README "Settings" for
@@ -7,14 +7,20 @@
 
 #include "app/app.h"
 #include "app/gles_probe.h"
+#include "app/save_dialogs.h"
 #include "app/screen_online.h"
+#include "app/screen_race.h"
 #include "app/screen_registry.h"
+#include "app/text_keyboard.h"
+#include "app/presence.h"
 #include "app/updates.h"
 
 #include "base/file.h"
 #include "disc/region.h"
+#include "game/gt_mode.h"
 #include "game/save_folder.h"
 #include "menu/flow/menu_sound.h"
+#include "menu/flow/save_page.h"
 #include "net/session.h"
 #include "platform/document_tree.h"
 #include "platform/music_folder.h"
@@ -40,12 +46,15 @@ namespace gt3r {
 namespace {
 
 #if GT3R_XR
-enum Tab { kDisplay, kAudio, kControls, kFfb, kTouch, kDisc, kOnline, kVr, kTabCount };
-const char* const kTabNames[kTabCount] = {"Display", "Audio", "Controls", "Rumble & feedback", "Touch", "Disc & saves", "Online", "VR"};
+enum Tab { kGeneral, kDisplay, kAudio, kControls, kCameras, kFfb, kTouch, kDisc, kVr, kTabCount };
+const char* const kTabNames[kTabCount] = {"General", "Display", "Audio",        "Controls", "Cameras",
+                                          "Rumble & FFB", "Touch", "Disc & saves", "VR"};
 #else
-enum Tab { kDisplay, kAudio, kControls, kFfb, kTouch, kDisc, kOnline, kTabCount };
-const char* const kTabNames[kTabCount] = {"Display", "Audio", "Controls", "Rumble & feedback", "Touch", "Disc & saves", "Online"};
+enum Tab { kGeneral, kDisplay, kAudio, kControls, kCameras, kFfb, kTouch, kDisc, kTabCount };
+const char* const kTabNames[kTabCount] = {"General", "Display", "Audio",        "Controls",
+                                          "Cameras", "Rumble & FFB", "Touch", "Disc & saves"};
 #endif
+static_assert(kControls == kSettingsTabControls && kDisc == kSettingsTabDisc);
 
 struct Row {
     enum class Kind { Toggle, Choice, Slider, Action, Info, Heading, Preview, Binding };
@@ -57,6 +66,7 @@ struct Row {
     bool dim = false;      // greyed but still adjustable (touch settings on desktop)
     bool restart = false;  // takes effect after a restart (and differs from the running state)
     bool columns = false;  // Heading over binding rows: their column titles
+    bool field = false;    // Action: a text field (its value drawn in a box; Cross / a tap types into it)
     std::function<void(int)> change;     // Left/Right
     std::function<void(float)> set_frac; // slider pointer position 0..1
     std::function<void()> activate;      // Cross / tap
@@ -88,11 +98,17 @@ bool disc_available(const std::string& path) {
 class SettingsScreen : public Screen {
 public:
     SettingsScreen(int tab, bool to_game) : tab_(std::clamp(tab, 0, kTabCount - 1)), to_game_(to_game) {
-        // Screenshots / testing: GT3R_SETTINGS_TAB=<0..6> opens that page.
+        // Screenshots / testing: GT3R_SETTINGS_TAB=<0..7> opens that page; GT3R_CAMERA_EDITOR=new (or a
+        // camera's id) opens the camera editor on the Cameras page.
         if (const char* t = SDL_getenv("GT3R_SETTINGS_TAB"); t && *t) tab_ = std::clamp(std::atoi(t), 0, kTabCount - 1);
+        if (const char* c = SDL_getenv("GT3R_CAMERA_EDITOR"); c && *c) tab_ = kCameras, script_editor_ = c;
     }
 
     bool clickable(float x, float y) const override {
+        if (naming_.active)
+            return naming_.keyboard.is_open() ? naming_.keyboard.clickable(x, y)
+                                              : naming_.ok.contains(x, y) || naming_.cancel.contains(x, y) ||
+                                                    (!naming_.text.empty() && naming_.clear.contains(x, y));
         if (confirm_.active) return confirm_.cancel_rect.contains(x, y) || confirm_.replace_rect.contains(x, y);
         if (capture_.state != Capture::State::Idle) return false; // A is what the binding takes
         if (lay_.back.contains(x, y) || tab_at(x, y) >= 0) return true;
@@ -107,6 +123,11 @@ public:
         if (e.type == SDL_EVENT_DID_ENTER_FOREGROUND) {
             access_refused_ = false;
             saves_view_.folder.clear(); // the save folder looked at again
+            disc_view_.stale = true;    // and the library's images
+        }
+        if (naming_.active) {
+            name_event(app, e);
+            return;
         }
         build(app);
         float hx = 0, hy = 0;
@@ -188,6 +209,10 @@ public:
             bool was_slider = dragging_ >= 0;
             dragging_ = -1;
             if (p.back && lay_.back.contains(gesture_.x(), gesture_.y())) {
+                if (camera_page_) { // a camera's page: back to the list
+                    close_camera_page();
+                    return;
+                }
                 leave(app);
                 app.pop();
                 return;
@@ -236,6 +261,29 @@ public:
 
     void update(App& app, double dt) override {
         poll_folder_pick(app);
+        poll_camera_file(app);
+        if (!script_editor_.empty() && app.vfs()) { // (GT3R_CAMERA_EDITOR)
+            std::vector<race::CustomCamera> cams = race::load_custom_cameras(app.config());
+            const std::string which = std::exchange(script_editor_, std::string());
+            if (which == "new") {
+                race::CustomCamera c;
+                c.id = new_camera_ = race::new_custom_camera_id(cams);
+                c.name = race::new_custom_camera_name(cams);
+                app.push(make_camera_editor_screen(app, std::move(c), true));
+            } else if (const race::CustomCamera* c = race::find_custom_camera(cams, std::atoi(which.c_str()))) {
+                camera_page_ = c->id;
+                app.push(make_camera_editor_screen(app, *c, false));
+            }
+            return;
+        }
+        if (naming_.active) {
+            naming_.blink += dt;
+            if (naming_.keyboard.is_open())
+                if (TextKeyboard::Result r = naming_.keyboard.update(app.menu(), naming_.pointer.take(), naming_.text);
+                    r != TextKeyboard::Result::None)
+                    end_naming(app, r == TextKeyboard::Result::Done);
+            return;
+        }
         build(app);
         // A test sound on the new output device once a switch has landed (sound §1.1).
         if (const SDL_AudioDeviceID d = app.audio().output_device_id(); d != heard_device_) {
@@ -257,6 +305,10 @@ public:
             return;
         }
         if (m.pressed(PadButton::Triangle)) {
+            if (camera_page_) { // a camera's page: back to the list
+                close_camera_page();
+                return;
+            }
             leave(app);
             app.pop();
             return;
@@ -297,7 +349,7 @@ public:
         ui.button(lay_.back, back_label(), false, press_.back && gesture_.active());
         ui.text(lay_.back.right() + 12, std::floor(lay_.back.y + (lay_.back.h - Ui::kChar) / 2), "SETTINGS", colors::kAccent);
         if (!touch)
-            ui.text_right(S.right() - 8, std::floor(lay_.back.y + (lay_.back.h - Ui::kChar) / 2), "L1/R1 or Tab: section",
+            ui.text_right(S.right() - 8, std::floor(lay_.back.y + (lay_.back.h - Ui::kChar) / 2), Ui::prompts_keyboard() ? "{L1|Tab}: section" : "{L1}/{R1}: section",
                           colors::kDim);
 
         // Tab bar.
@@ -333,7 +385,7 @@ public:
         ui.fill(0, dy, ui.width(), ui.height() - dy, Color{22, 24, 31});
         ui.fill(0, dy, ui.width(), 1, colors::kOutline);
         std::string desc = note_left_ > 0 ? note_
-                         : focus_tabs_         ? "Left/Right: switch section    Down: options"
+                         : focus_tabs_         ? "{Left/Right}: switch section    {Down}: options"
                          : sel_ >= 0 && sel_ < n ? rows_[sel_].desc
                                                  : "";
         std::vector<std::string> lines = Ui::wrap(desc, S.w - 16);
@@ -346,6 +398,7 @@ public:
         if (!touch) ui.footer(footer_hint());
         if (capture_.state != Capture::State::Idle) draw_capture(app.input(), ui);
         if (confirm_.active) draw_confirm(ui);
+        if (naming_.active) draw_naming(ui);
     }
 
     TouchLayout touch_layout() const override { return TouchLayout::None; } // tap and drag work directly
@@ -371,7 +424,7 @@ private:
         float scroll = 0;
     };
 
-    const char* tab_name(int t) const { return lay_.short_names && t == kFfb ? "Feedback" : kTabNames[t]; }
+    const char* tab_name(int t) const { return lay_.short_names && t == kFfb ? "Rumble" : kTabNames[t]; }
 
     void compute_layout(const Ui& ui) {
         const UiRect& S = ui.safe();
@@ -398,7 +451,7 @@ private:
         }
         l.tab_bottom = ty + th + 2;
         const float desc_h = 26, footer_h = touch ? 0.0f : 16.0f;
-        l.desc_y = ui.height() - footer_h - desc_h - (touch ? ui.height() - S.bottom() : 0);
+        l.desc_y = S.bottom() - footer_h - desc_h; // (clear of a phone's rounded corners)
         l.list = {S.x, l.tab_bottom + 3, S.w, l.desc_y - l.tab_bottom - 4};
         l.row_h = touch ? 32.0f : 18.0f;
         l.heading_h = touch ? 26.0f : 18.0f;
@@ -508,13 +561,14 @@ private:
     void build(App& app) {
         rows_.clear();
         switch (tab_) {
+        case kGeneral: build_general(app); break;
         case kDisplay: build_display(app); break;
         case kAudio: build_audio(app); break;
         case kControls: build_controls(app); break;
+        case kCameras: build_cameras(app); break;
         case kFfb: build_ffb(app); break;
         case kTouch: build_touch(app); break;
         case kDisc: build_disc(app); break;
-        case kOnline: build_online(app); break;
 #if GT3R_XR
         case kVr: build_vr(app); break;
 #endif
@@ -572,36 +626,27 @@ private:
         }
 
         bool vsync = cfg.get("video", "vsync").value_or("1") != "0";
-        toggle("VSync", "Wait for the display refresh: no tearing. Off: lower input latency.", vsync, [a](bool v) {
-            a->config().set("video", "vsync", v ? "1" : "0");
-            SDL_SetRenderVSync(a->renderer(), v ? 1 : 0);
-            a->save_config();
-        });
-        toggle("Limit to 60 fps",
-               "On 120 Hz and faster displays, draw about 60 frames a second (the game runs at 60 Hz). "
-               "Steadier when the computer is busy.",
-               app.limit_60fps(), [a](bool v) { a->set_limit_60fps(v); });
+        if (vr) // (App::apply_frame_limit)
+            info("VSync", "Set by the headset", "The headset draws a frame for each of its refreshes.");
+        else
+            toggle("VSync", "Wait for the display refresh: no tearing. Off: lower input latency.", vsync, [a](bool v) {
+                a->config().set("video", "vsync", v ? "1" : "0");
+                if (!a->windowless()) SDL_SetRenderVSync(a->renderer(), v ? 1 : 0); // (windowless: --pace)
+                a->save_config();
+            });
+        if (vr)
+            info("Limit to 60 fps", "Not in VR", "The headset draws a frame for each of its refreshes.");
+        else
+            toggle("Limit to 60 fps",
+                   "On 120 Hz and faster displays, draw about 60 frames a second (the game runs at 60 Hz). "
+                   "Steadier when the computer is busy.",
+                   app.limit_60fps(), [a](bool v) { a->set_limit_60fps(v); });
         toggle("Replays at 30 fps",
                "Replays, demonstrations and the attract demo at 30 frames a second (with VSync): a steady "
                "picture where their camera effects cost more than a race.",
                app.replay_30fps(), [a](bool v) { a->set_replay_30fps(v); });
         toggle("FPS counter", "Show the frames drawn per second in a corner of the screen.", app.show_fps(),
                [a](bool v) { a->set_show_fps(v); });
-
-        // [race] units: the disc's own (its language's: mph on the North American disc, km/h on
-        // the European and Japanese ones) unless one is picked; menus and races follow it.
-        const std::optional<bool> unit = speed_unit();
-        std::string disc_unit = "Disc default";
-        if (app.vfs()) disc_unit += language_units(app.vfs()->language()).mph ? " (mph)" : " (km/h)";
-        choice("Speed units",
-               "Speeds in races and menus; distances follow (miles or km). Disc default: mph on the North "
-               "American disc, km/h on the European and Japanese ones.",
-               {disc_unit, "km/h", "mph"}, unit ? (*unit ? 2 : 1) : 0, [a](int i) {
-                   if (i == 0) a->config().remove("race", "units");
-                   else a->config().set("race", "units", i == 2 ? "mph" : "kmh");
-                   set_speed_unit(i == 0 ? std::nullopt : std::optional<bool>(i == 2));
-                   a->save_config();
-               });
 
         // The levels this GPU offers (Mali: off, 4x, 8x), the one in use selected.
         const std::vector<int> levels = app.gpu() ? app.gpu()->msaa_levels() : std::vector<int>{1, 2, 4, 8};
@@ -712,16 +757,6 @@ private:
         rims.enabled = scale.enabled;
         if (!rims.enabled) rims.desc = msaa.desc;
 
-        // [video] movie_deinterlace = on | off (default on; video/deinterlace.h)
-        toggle("Full-detail movies",
-               "Most of GT3's movies hold two half-height pictures a frame. On: each made whole, still parts "
-               "at full detail. Off: each stretched to full height.",
-               video::MoviePlayer::deinterlace(), [a](bool v) {
-                   video::MoviePlayer::set_deinterlace(v);
-                   a->config().set("video", "movie_deinterlace", v ? "on" : "off");
-                   a->save_config();
-               });
-
         // [video] texture_packs = on | off (default on; App::apply_texture_packs)
         toggle("HD textures",
                "Use the PNGs in the textures folder of the data folder in place of the game's textures "
@@ -793,6 +828,25 @@ private:
                            });
         haze.enabled = scale.enabled;
         if (!haze.enabled) haze.desc = msaa.desc;
+
+        // [video] replay_vignette = on | off (default on; RaceScreen::add_screen_passes)
+        Row& vig = toggle("Vignette in replays", "GT3's darker picture corners in replays and demos, on some courses.",
+                          to_lower(cfg.get("video", "replay_vignette").value_or("on")) != "off", [a](bool v) {
+                              a->config().set("video", "replay_vignette", v ? "on" : "off");
+                              a->save_config();
+                          });
+        vig.enabled = scale.enabled;
+        if (!vig.enabled) vig.desc = msaa.desc;
+
+        // [video] replay_trail = on | off (default on; RaceScreen's DrawOptions::trail)
+        Row& trail = toggle("Motion trail in replays",
+                            "GT3's fading afterimage after some camera cuts in replays, so moving cars smear.",
+                            to_lower(cfg.get("video", "replay_trail").value_or("on")) != "off", [a](bool v) {
+                                a->config().set("video", "replay_trail", v ? "on" : "off");
+                                a->save_config();
+                            });
+        trail.enabled = scale.enabled;
+        if (!trail.enabled) trail.desc = msaa.desc;
 
         // [video] depth_of_field = off | standard | high (App::depth_of_field)
         static const char* const kDof[] = {"off", "standard", "high"};
@@ -882,10 +936,30 @@ private:
     void build_vr(App& app) {
         App* a = &app;
         xr::Session* x = app.xr();
+        // [vr] runtime: on a PC with more than one kind of VR software (GpuOptions::xr_runtime).
+        const std::vector<std::pair<std::string, std::string>> runtimes = xr::Session::runtime_choices();
+        if (!runtimes.empty()) {
+            std::vector<std::string> keys{"auto"}, names{"Automatic"};
+            for (const auto& [key, name] : runtimes) keys.push_back(key), names.push_back(name);
+            const std::string now = to_lower(app.config().get("vr", "runtime").value_or("auto"));
+            int ri = 0;
+            for (size_t i = 0; i < keys.size(); ++i)
+                if (keys[i] == now) ri = int(i);
+            choice("Headset software",
+                   "The VR software the game runs in, from its next start. Automatic: the one Windows uses for VR; "
+                   "SteamVR instead while it is running, if that one has no headset.",
+                   names, ri, [a, keys](int i) {
+                       a->config().set("vr", "runtime", keys[size_t(i)]);
+                       a->save_config();
+                   });
+        }
         if (!x) {
-            info("Headset", "Not in use", "No VR headset found when the game started; it runs in a window.");
+            info("Headset", "Not in use",
+                 "No VR headset found when the game started; it runs in a window. Start your headset's software "
+                 "first, then the game.");
             return;
         }
+        if (!x->runtime_name().empty()) info("Running in", x->runtime_name());
         const xr::Settings s = x->settings();
         auto apply = [a](const xr::Settings& n) { a->set_xr_settings(n); };
         toggle("Races in 3D", "Drive in stereo from the car's seat or behind it. Off: races on the screen, like menus.",
@@ -900,10 +974,23 @@ private:
                    n.level_horizon = v;
                    apply(n);
                });
+        slider("Body roll", "In-car views: how much of the car's body roll you roll with. 0%: level side to side, "
+               "still pitching with the car.",
+               s.body_roll, 0, 1, 0.1f, std::to_string(int(std::lround(s.body_roll * 100))) + "%", [apply, s](float v) {
+                   xr::Settings n = s;
+                   n.body_roll = v;
+                   apply(n);
+               }).enabled = !s.level_horizon;
         toggle("Car body in the in-car view", "See your car's bonnet and body around you. Off: GT3's camera alone.",
                s.show_car, [apply, s](bool v) {
                    xr::Settings n = s;
                    n.show_car = v;
+                   apply(n);
+               });
+        choice("Windows from inside", "In-car views with the car's body: GT3's dark-tinted glass, or none.",
+               {"Clear", "Tinted"}, s.clear_windows ? 0 : 1, [apply, s](int i) {
+                   xr::Settings n = s;
+                   n.clear_windows = i == 0;
                    apply(n);
                });
         choice("Steering", "Wheel: squeeze both grips and turn the controllers like a steering wheel.",
@@ -951,6 +1038,42 @@ private:
                    n.hud_distance = v;
                    apply(n);
                });
+        auto seat = [](float v) {
+            char b[16];
+            std::snprintf(b, sizeof(b), "%+.2f m", double(v));
+            return std::string(b);
+        };
+        auto metres2 = [](float v) {
+            char b[16];
+            std::snprintf(b, sizeof(b), "%.2f m", double(v));
+            return std::string(b);
+        };
+        choice("Seat side",
+               "In-car views: the seat you sit in. Match the car: the seat the car's own driver sits in, as its model "
+               "shows; without one, the side of its maker's country, or the center.",
+               {"Center", "Left", "Right", "Match the car"}, int(s.seat_side), [apply, s](int i) {
+                   xr::Settings n = s;
+                   n.seat_side = xr::SeatSide(i);
+                   apply(n);
+               });
+        slider("Seat side distance", "How far a left or right seat is from the middle of the car.", s.seat_offset, 0.1f, 0.6f,
+               0.02f, metres2(s.seat_offset), [apply, s](float v) {
+                   xr::Settings n = s;
+                   n.seat_offset = v;
+                   apply(n);
+               }).enabled = s.seat_side != xr::SeatSide::Center;
+        slider("Seat height", "In-car views: your eyes above or below the car's camera.", s.seat_height, -0.6f, 0.6f, 0.02f,
+               seat(s.seat_height), [apply, s](float v) {
+                   xr::Settings n = s;
+                   n.seat_height = v;
+                   apply(n);
+               });
+        slider("Seat forward", "In-car views: your eyes ahead of or behind the car's camera.", s.seat_forward, -0.6f, 0.6f,
+               0.02f, seat(s.seat_forward), [apply, s](float v) {
+                   xr::Settings n = s;
+                   n.seat_forward = v;
+                   apply(n);
+               });
         const std::vector<float>& rates = x->refresh_rates();
         if (!rates.empty()) {
             std::vector<std::string> names;
@@ -977,7 +1100,10 @@ private:
                               apply(n);
                           });
         (void)res;
-        action("Recentre view", "Puts the seat and the screen where you are looking now.", "", [x] { x->recenter(); });
+        action("Recenter view",
+               "Puts the seat and the screen where you are looking now. F9 does it too, and so do the inputs you "
+               "give it in Controls.",
+               "", [x] { x->recenter(); });
         info("Eyes", std::to_string(x->eye(0).width) + " x " + std::to_string(x->eye(0).height) + " pixels");
     }
 #endif
@@ -1048,7 +1174,7 @@ private:
         const race::MusicLibrary& lib = app.music_library();
         const std::string folder = app.music_folder();
         const bool chosen = app.music_folder_chosen();
-        const char* formats = "MP3, FLAC and WAV files in it (and its folders) play as race songs in place of the game's. "
+        const char* formats = "MP3, FLAC, WAV and Ogg files in it (and its folders) play as race songs in place of the game's. "
                               "Change that on the Options page's Favorite Music List: Original, Custom or Both.";
         // Phones and tablets: the chosen folder by its name (its path is long), the game's as the
         // Files app shows it.
@@ -1056,7 +1182,7 @@ private:
         std::string shown = folder;
         while (shown.size() > 1 && (shown.back() == '/' || shown.back() == '\\')) shown.pop_back();
         if (mobile) shown = shown.substr(shown.find_last_of("/\\") + 1);
-        action("Music folder", std::string("Cross: choose another folder; its songs play where they are. ") + formats,
+        action("Music folder", std::string("{Cross}: choose another folder; its songs play where they are. ") + formats,
                chosen ? shown : mobile ? "GT3 Revisited > music" : "Game's music folder", [this, a] { choose_music_folder(*a); });
         if (chosen)
             action("Use the game's music folder", "Back to the music folder in the game's user data folder.", "",
@@ -1078,7 +1204,7 @@ private:
         std::string songs = lib.scanning() ? "Looking for songs..."
                             : lib.has_songs() ? std::to_string(lib.songs().size()) + (lib.songs().size() == 1 ? " song" : " songs")
                                               : "None yet";
-        // Files in other formats (AAC, Ogg...) and damaged ones are skipped: say so, as they are
+        // Files in other formats (AAC, Opus...) and damaged ones are skipped: say so, as they are
         // missing from the list.
         if (!lib.scanning()) {
             if (chosen && !app.music_access()) songs = "Music access is off";
@@ -1087,12 +1213,12 @@ private:
             const size_t skipped = lib.unplayable() + lib.broken();
             if (skipped)
                 songs += " (" + std::to_string(skipped) + (skipped == 1 ? " file" : " files") + " skipped: " +
-                         (lib.broken() ? "damaged, or not MP3, FLAC or WAV)" : "not MP3, FLAC or WAV)");
+                         (lib.broken() ? "damaged, or not MP3, FLAC, WAV or Ogg)" : "not MP3, FLAC, WAV or Ogg)");
         }
         info("Songs", songs);
         action("Look for new songs", "Reads the music folder again.", "", [a] { a->music_library().rescan(); });
         toggle("Song on the pause screen",
-               "The race song's title and artist on the pause screen, with L1 / R1 to skip, and for a moment after "
+               "The race song's title and artist on the pause screen, with {L1}/{R1} to skip, and for a moment after "
                "a skip while driving.",
                app.show_song(), [a](bool v) {
                    a->config().set("music", "show_song", v ? "on" : "off");
@@ -1125,7 +1251,7 @@ private:
         }
         Row& r = action("Save folder",
                         to_game_ ? std::string("Change it in Settings from GT3 Revisited's main menu.")
-                                 : std::string("Cross: choose another folder for GT Mode saves and replays, such as one a sync "
+                                 : std::string("{Cross}: choose another folder for GT Mode saves and replays, such as one a sync "
                                                "app keeps the same on your other devices. A folder without saves gets a copy "
                                                "of yours; one with saves is used as it is."),
                         saves_view_.shown, [this, a] { choose_save_folder(*a); });
@@ -1152,6 +1278,17 @@ private:
                        note_ = "Could not open " + dir;
                        note_left_ = 4;
                    });
+        // The log file (base/log_file.h), in the user data folder.
+        action("Show the log",
+               std::string(mobile ? "Opens the game's folder in the Files app (GT3 Revisited). "
+                                  : "Shows the game's folder in the file manager. ") +
+                   "Attach gt3r.log to a bug report, and gt3r.prev.log too after a crash: it holds the session before "
+                   "this one. Your user name is left out of the folders they list.",
+               "", [this, a] {
+                   if (platform::open_user_folder(a->data_dir(), a->data_dir())) return;
+                   note_ = "Could not open " + a->data_dir();
+                   note_left_ = 4;
+               });
     }
 
     void choose_save_folder(App& app) {
@@ -1234,12 +1371,6 @@ private:
         // Settings for every player first, above the players' long binding lists.
         heading("All players");
         {
-            bool gt3_views = to_lower(app.config().get("race", "views").value_or("all")) == "gt3";
-            choice("Race views", "Change view cycles bumper, bumper without mirror, chase, far chase; GT3: bumper and chase.",
-                   {"All four", "GT3 original"}, gt3_views ? 1 : 0, [a](int i) {
-                       a->config().set("race", "views", i == 1 ? "gt3" : "all");
-                       a->save_config();
-                   });
             bool original = to_lower(app.config().get("race", "analog_response").value_or("linear")) == "original";
             choice("Analog response",
                    "Linear: sticks, triggers, wheels, touch and tilt steer and press exactly as far as you do. "
@@ -1248,11 +1379,6 @@ private:
                        a->config().set("race", "analog_response", i == 1 ? "original" : "linear");
                        a->save_config();
                    });
-            bool shake = to_lower(app.config().get("race", "camera_shake").value_or("on")) != "off";
-            toggle("In-car camera shake", "GT3's in-car vibration: grows with tyre slip and speed.", shake, [a](bool v) {
-                a->config().set("race", "camera_shake", v ? "on" : "off");
-                a->save_config();
-            });
             // [input] background: desktop only (phones and tablets run one app at a time; a
             // headset always reads its controllers).
             if (!platform::is_mobile())
@@ -1277,6 +1403,9 @@ private:
                 if (xbox.restart) xbox.desc = "Takes effect after restarting GT3 Revisited.";
             }
 #endif
+            // The credit PromptFont asks for (third_party/fonts/promptfont).
+            info("Button icons", "PromptFont by Yukari \"Shinmera\" Hafner");
+            info("", "Available at https://shinmera.com/promptfont");
         }
         for (int p = 0; p < InputManager::kMaxPlayers; ++p) {
             heading(p == 0 ? "Player 1" : "Player 2 (split screen)");
@@ -1369,6 +1498,31 @@ private:
                            a->save_config();
                        });
             }
+#if !GT3R_XR
+            if (!platform::is_mobile()) {
+                using MS = InputManager::MouseSteering;
+                const MS ms = in.mouse_steering(p);
+                choice("Mouse steering",
+                       "Races. The mouse steers like a wheel: the cursor's place across the window, its middle "
+                       "straight ahead. Steer + pedals: the left button accelerates, the right one brakes. Adds "
+                       "to the race controls in use.",
+                       {"Off", "Steer", "Steer + pedals"}, int(ms), [a, p](int i) {
+                           a->input().set_mouse_steering(p, MS(i));
+                           a->save_config();
+                       });
+                if (ms != MS::Off) {
+                    const float w = in.mouse_steering_width(p);
+                    slider("Mouse steering width",
+                           "How much of the window's width the mouse moves across from full lock left to full "
+                           "lock right. Smaller: quicker steering.",
+                           w, InputManager::kMouseWidthMin, InputManager::kMouseWidthMax, 0.05f, percent(w),
+                           [a, p](float v) {
+                               a->input().set_mouse_steering_width(p, v);
+                               a->save_config();
+                           });
+                }
+            }
+#endif
             binding_rows(app, p);
         }
     }
@@ -1435,6 +1589,12 @@ private:
         // Ours: the race song controls (chords), whatever the race layout.
         heading(who + "song controls").columns = true;
         for (PadAction act : {PadAction::NextSong, PadAction::PreviousSong}) action_binding(app, p, act);
+#if GT3R_XR
+        if (app.xr()) {
+            heading(who + "headset").columns = true;
+            action_binding(app, p, PadAction::RecenterView);
+        }
+#endif
         heading(who + "menu buttons").columns = true;
         {
             static const char* const kKinds[] = {"Controller layout", "Wheel layout", "Keyboard layout",
@@ -1490,8 +1650,9 @@ private:
         InputManager& in = app.input();
         const std::string label = race ? std::string(race_action_name(t)) : target_name(t);
         Row& r = add(Row::Kind::Binding, label,
-                     "Cross, then the new input: a key replaces the keyboard's, anything else the controller's "
-                     "(Esc, Back or a tap cancels). Square adds one. Select clears the highlighted column (Left/Right).");
+                     "{Cross}, then the new input: a key replaces the keyboard's, anything else the controller's "
+                     "(Esc, Back or a tap cancels). {Square} adds one. {Select|Delete} clears the highlighted column "
+                     "({Left/Right}).");
         r.player = p;
         r.race = race;
         r.target = t;
@@ -1515,15 +1676,17 @@ private:
         return r;
     }
 
-    // A song control's chords, in the two columns like a button's inputs.
+    // An action's chords, in the two columns like a button's inputs.
     Row& action_binding(App& app, int p, PadAction act) {
         App* a = &app;
         InputManager& in = app.input();
         const std::string label(pad_action_name(act));
         Row& r = add(Row::Kind::Binding, label,
-                     "In races, while a race song plays. Cross, then hold the inputs together and let go: keys, or a "
-                     "controller's buttons, triggers and stick directions (up to 4; they may share other controls). "
-                     "Square adds one. Select clears the highlighted column (Left/Right).");
+                     std::string(act == PadAction::RecenterView ? "Puts the seat and the screen where you are looking now."
+                                                                : "In races, while a race song plays.") +
+                         " {Cross}, then hold the inputs together and let go: keys, or a "
+                         "controller's buttons, triggers and stick directions (up to 4; they may share other controls). "
+                         "{Square} adds one. {Select|Delete} clears the highlighted column ({Left/Right}).");
         r.player = p;
         r.action = int(act);
         auto chords = [&](BindingSet set) {
@@ -1560,6 +1723,7 @@ private:
                              : std::string("Replace your custom menu buttons with ") + kKinds[size_t(in.kind(p))] +
                                    " plus this change?";
         confirm_.yes = std::move(edit);
+        confirm_.yes_label = "Replace";
         confirm_.replace = false; // Cancel focused
         confirm_.active = true;
     }
@@ -1578,15 +1742,17 @@ private:
     }
 
     void draw_confirm(Ui& ui) {
-        const float w = 440, h = 78, x = std::floor((ui.width() - w) / 2), y = std::floor((ui.height() - h) / 2);
+        const bool touch = ui.touch(); // (finger-sized buttons)
+        const float w = std::min(440.0f, ui.width() - 24), h = touch ? 92.0f : 78.0f;
+        const float x = std::floor((ui.width() - w) / 2), y = std::floor((ui.height() - h) / 2);
         ui.fill(x, y, w, h, colors::kPanel);
         ui.frame(x, y, w, h, colors::kAccent);
         ui.text_center_in(x, w, y + 14, Ui::elide(confirm_.text, w - 16), colors::kText);
-        const float bw = 120, bh = 22, by = y + h - bh - 12;
+        const float bw = touch ? 140.0f : 120.0f, bh = touch ? 34.0f : 22.0f, by = y + h - bh - 12;
         confirm_.cancel_rect = {x + w / 2 - bw - 8, by, bw, bh};
         confirm_.replace_rect = {x + w / 2 + 8, by, bw, bh};
         ui.button(confirm_.cancel_rect, "Cancel", !confirm_.replace, false);
-        ui.button(confirm_.replace_rect, "Replace", confirm_.replace, false);
+        ui.button(confirm_.replace_rect, confirm_.yes_label, confirm_.replace, false);
     }
 
     // --- binding capture ---------------------------------------------------------------------
@@ -1697,6 +1863,291 @@ private:
     float key_column_x() const { return lay_.val_x + std::floor(lay_.val_w * 0.58f); }
 
     // Each player's rumble, then the trigger and wheel effects (all players).
+    // Cameras: change view's built-in views, then the player's own cameras (race/custom_cameras.h)
+    // in rotation order; a camera's row opens its page (camera_page_) to rename, switch, edit,
+    // reorder, copy or delete it. The camera editor is a race (make_camera_editor_screen): it needs
+    // a disc, and saves the camera itself.
+    void build_cameras(App& app) {
+        App* a = &app;
+        const std::vector<race::CustomCamera> cams = race::load_custom_cameras(app.config());
+        if (new_camera_ && race::find_custom_camera(cams, new_camera_)) // a new camera saved: its page
+            camera_page_ = std::exchange(new_camera_, 0), select_first_ = true;
+        if (camera_page_ && race::find_custom_camera(cams, camera_page_)) {
+            build_camera_page(app, cams);
+            return;
+        }
+        camera_page_ = 0;
+        heading("Camera button");
+        bool gt3_views = to_lower(app.config().get("race", "views").value_or("all")) == "gt3";
+        choice("Race views",
+               "The camera button cycles bumper, bumper without mirror, chase, far chase, then your enabled cameras "
+               "below; GT3: bumper and chase, then yours.",
+               {"All four", "GT3 original"}, gt3_views ? 1 : 0, [a](int i) {
+                   a->config().set("race", "views", i == 1 ? "gt3" : "all");
+                   a->save_config();
+               });
+        bool shake = to_lower(app.config().get("race", "camera_shake").value_or("on")) != "off";
+        toggle("In-car camera shake", "GT3's in-car vibration: grows with tyre slip and speed.", shake, [a](bool v) {
+            a->config().set("race", "camera_shake", v ? "on" : "off");
+            a->save_config();
+        });
+        heading("Your cameras");
+        for (const race::CustomCamera& c : cams) {
+            const int id = c.id;
+            if (select_camera_ == id) sel_ = int(rows_.size()), select_camera_ = 0, follow_sel_ = true;
+            action(c.name, "Rename it, enable or disable it, place it, change its order, or delete it.",
+                   c.enabled ? "Enabled" : "Disabled", [this, id] { open_camera_page(id); });
+        }
+        const bool disc = app.vfs() != nullptr, room = int(cams.size()) < race::CustomCamera::kMaxCameras;
+        Row& add = action("New camera...",
+                          !disc   ? "Needs a disc: you place the camera around your car in a moment of a race."
+                          : room ? "Place a camera of your own around your car in a moment of a race. Saved, the camera "
+                                   "button comes to it after the views above."
+                                 : "That's as many cameras as there can be.",
+                          "", [a, this, cams] {
+                              race::CustomCamera c;
+                              c.id = race::new_custom_camera_id(cams);
+                              c.name = race::new_custom_camera_name(cams);
+                              new_camera_ = c.id; // its page once saved
+                              a->push(make_camera_editor_screen(*a, std::move(c), true));
+                          });
+        add.enabled = disc && room;
+        Row& in = action("Import cameras...",
+                         room ? "Add the cameras in a camera file: one exported here, on another device or by a friend. "
+                                "Yours stay as they are."
+                              : "That's as many cameras as there can be.",
+                         "", [a, this] { open_camera_file(*a, true, {}, {}); });
+        in.enabled = room && !camera_file_.waiting;
+        Row& out = action("Export all cameras...",
+                          "Save all your cameras in a file, to keep or to share; Import cameras adds them anywhere.", "",
+                          [a, this, cams] { open_camera_file(*a, false, cams, "GT3R cameras.ini"); });
+        out.enabled = !cams.empty() && !camera_file_.waiting;
+    }
+
+    // Export / Import (race/custom_cameras.h camera files) through the platform's file dialogs, as the
+    // save page's exports (app/save_dialogs.h): the dialog picks the place; the answer comes back
+    // in update() (poll_camera_file) and is said in the description line.
+    void open_camera_file(App& app, bool import, std::vector<race::CustomCamera> cams, const std::string& name) {
+        if (camera_file_.waiting) return;
+        install_save_dialogs(app); // (Settings may open before the game's menus have)
+        const menu::flow::FileDialogs& d = menu::flow::file_dialogs();
+        if (!d.show || !d.poll) return;
+        d.poll(); // (an answer still there from a dialog given up on)
+        camera_file_ = {true, import, std::move(cams)};
+        d.show(import ? menu::flow::FileDialogs::Kind::OpenCameras : menu::flow::FileDialogs::Kind::ExportCameras, name);
+    }
+
+    void poll_camera_file(App& app) {
+        if (!camera_file_.waiting) return;
+        const menu::flow::FileDialogs& d = menu::flow::file_dialogs();
+        std::optional<std::string> path = d.poll ? d.poll() : std::optional<std::string>(std::string());
+        if (!path) return;
+        camera_file_.waiting = false;
+        if (path->empty()) return; // (cancelled)
+        const std::string file = d.name ? d.name(*path) : platform::picked_file_name(*path);
+        auto count = [](size_t n) { return std::to_string(n) + (n == 1 ? " camera" : " cameras"); };
+        note_left_ = 6;
+        if (!camera_file_.import) {
+            const std::string text = race::export_custom_cameras(camera_file_.cams);
+            const bool ok = write_host_file(*path, ByteSpan(reinterpret_cast<const u8*>(text.data()), text.size()));
+            note_ = ok ? "Exported " + count(camera_file_.cams.size()) + " to " + file : "Could not save " + file;
+            return;
+        }
+        const std::optional<Bytes> b = read_host_file(*path);
+        const std::vector<race::CustomCamera> in =
+            b ? race::import_custom_cameras(std::string_view(reinterpret_cast<const char*>(b->data()), b->size()))
+              : std::vector<race::CustomCamera>{};
+        if (in.empty()) {
+            note_ = b ? "No cameras in " + file : "Could not read " + file;
+            return;
+        }
+        std::vector<race::CustomCamera> cams = race::load_custom_cameras(app.config());
+        const int added = race::add_custom_cameras(cams, in);
+        race::save_custom_cameras(app.config(), cams);
+        app.save_config();
+        note_ = "Imported " + count(size_t(added)) + " from " + file;
+        if (size_t(added) < in.size())
+            note_ += " (" + std::to_string(race::CustomCamera::kMaxCameras) + " cameras at most)";
+        if (added > 0) select_camera_ = cams[cams.size() - size_t(added)].id, camera_page_ = 0;
+    }
+
+    void build_camera_page(App& app, const std::vector<race::CustomCamera>& cams) {
+        App* a = &app;
+        const size_t i = size_t(std::find_if(cams.begin(), cams.end(), [&](const race::CustomCamera& c) { return c.id == camera_page_; }) -
+                                cams.begin());
+        const race::CustomCamera c = cams[i];
+        auto store = [a](const std::vector<race::CustomCamera>& v) {
+            race::save_custom_cameras(a->config(), v);
+            a->save_config();
+        };
+        heading("Your cameras  >  " + c.name); // (where Back goes: the list)
+        if (select_first_) sel_ = int(rows_.size()), select_first_ = false, follow_sel_ = true;
+        action("Name", "Its name on the pause screen and in the race's options. Type a new one here.", c.name,
+               [a, this, c] { begin_naming(*a, c.id, c.name); })
+            .field = true;
+        choice("Status", "Enabled: the camera button comes to it after the built-in views, in the list's order.",
+               {"Disabled", "Enabled"}, c.enabled ? 1 : 0, [cams, i, store](int v) {
+                   std::vector<race::CustomCamera> n = cams;
+                   n[i].enabled = v == 1;
+                   store(n);
+               });
+        const bool disc = app.vfs() != nullptr;
+        Row& edit = action("Edit view...",
+                           disc ? "Place the camera around your car in a moment of a race: rotate, move, zoom, field of "
+                                  "view, roll, and its rear-view mirror."
+                                : "Needs a disc: you place the camera in a moment of a race.",
+                           "", [a, c] { a->push(make_camera_editor_screen(*a, c, false)); });
+        edit.enabled = disc;
+        info("Order", std::to_string(i + 1) + " of " + std::to_string(cams.size()) + ", after the built-in views");
+        Row& up = action("Move earlier", "The camera button comes to it sooner.", "", [cams, i, store] {
+                             std::vector<race::CustomCamera> n = cams;
+                             std::swap(n[i], n[i - 1]);
+                             store(n);
+                         });
+        up.enabled = i > 0;
+        Row& down = action("Move later", "The camera button comes to it later.", "", [cams, i, store] {
+            std::vector<race::CustomCamera> n = cams;
+            std::swap(n[i], n[i + 1]);
+            store(n);
+        });
+        down.enabled = i + 1 < cams.size();
+        Row& copy = action("Duplicate", "A copy of it after it, to make a variation.", "", [this, cams, i, store] {
+            std::vector<race::CustomCamera> n = cams;
+            race::CustomCamera k = n[i];
+            k.id = race::new_custom_camera_id(n);
+            k.name = (k.name + " copy").substr(0, race::CustomCamera::kMaxName);
+            n.insert(n.begin() + std::ptrdiff_t(i) + 1, k);
+            store(n);
+            camera_page_ = k.id, select_first_ = true;
+        });
+        copy.enabled = int(cams.size()) < race::CustomCamera::kMaxCameras;
+        Row& out = action("Export this camera...", "Save this camera in a file, to keep or to share; Import cameras adds it anywhere.",
+                          "", [a, this, c] { open_camera_file(*a, false, {c}, race::camera_file_name(c.name)); });
+        out.enabled = !camera_file_.waiting;
+        action("Delete", "Removes the camera.", "", [this, cams, i, store] {
+            confirm_.text = "Delete the camera \"" + cams[i].name + "\"?";
+            confirm_.yes_label = "Delete";
+            confirm_.yes = [this, cams, i, store] {
+                std::vector<race::CustomCamera> n = cams;
+                n.erase(n.begin() + std::ptrdiff_t(i));
+                store(n);
+                camera_page_ = 0;
+                if (!n.empty()) select_camera_ = n[std::min(i, n.size() - 1)].id;
+            };
+            confirm_.replace = false; // Cancel focused
+            confirm_.active = true;
+        });
+    }
+
+    void open_camera_page(int id) {
+        camera_page_ = id, select_first_ = true;
+        scroll_ = 0;
+        press_ = Press{};
+    }
+
+    void close_camera_page() {
+        select_camera_ = camera_page_;
+        camera_page_ = 0;
+        scroll_ = 0;
+        press_ = Press{};
+    }
+
+    // A camera's name: a real keyboard or a pad's letter-by-letter typing (text_field_event), our
+    // keyboard in a headset or on a phone or tablet (use_game_keyboard).
+    void begin_naming(App& app, int id, const std::string& name) {
+        naming_.active = true;
+        naming_.id = id;
+        naming_.text = name;
+        naming_.blink = 0;
+        const bool ours = use_game_keyboard(app);
+        start_text_input(app.window(), ours);
+        if (ours) naming_.keyboard.open("Camera name", "OK", false);
+    }
+
+    void end_naming(App& app, bool keep) {
+        naming_.active = false;
+        naming_.keyboard.close();
+        stop_text_input(app.window());
+        app.menu().suppress(); // the keys typed are no menu input
+        std::string name(trim(naming_.text));
+        if (name.size() > race::CustomCamera::kMaxName) name.resize(race::CustomCamera::kMaxName);
+        if (!keep || name.empty()) return;
+        std::vector<race::CustomCamera> cams = race::load_custom_cameras(app.config());
+        for (race::CustomCamera& c : cams)
+            if (c.id == naming_.id) c.name = name;
+        race::save_custom_cameras(app.config(), cams);
+        app.save_config();
+    }
+
+    void name_event(App& app, const SDL_Event& e) {
+        const bool keyboard = naming_.keyboard.is_open();
+        const std::string before = naming_.text;
+        float x = 0, y = 0;
+        if (keyboard) {
+            naming_.pointer.event(e);
+            // A real keyboard's letters only type (W is also Cross, Space Circle, ...); the arrows move between the keys.
+            if (e.type == SDL_EVENT_KEY_DOWN && e.key.key != SDLK_UP && e.key.key != SDLK_DOWN && e.key.key != SDLK_LEFT &&
+                e.key.key != SDLK_RIGHT)
+                app.menu().suppress();
+        } else if (pointer_down(e, x, y)) { // the box's buttons; a tap on the field brings a phone's keyboard back
+            if (naming_.ok.contains(x, y)) end_naming(app, true);
+            else if (naming_.cancel.contains(x, y)) end_naming(app, false);
+            else if (!naming_.text.empty() && naming_.clear.contains(x, y)) naming_.text.clear(), naming_.blink = 0;
+            else if (naming_.field.contains(x, y))
+                if (SDL_Window* w = app.window()) SDL_StartTextInput(w);
+            return;
+        }
+        if (const TextKeyboard::Result r = text_field_event(e, naming_.text, !keyboard); r != TextKeyboard::Result::None)
+            end_naming(app, r == TextKeyboard::Result::Done);
+        if (naming_.text.size() > race::CustomCamera::kMaxName) naming_.text.resize(race::CustomCamera::kMaxName);
+        if (naming_.text != before) naming_.blink = 0; // (the caret stays on while typing)
+    }
+
+    // The name's box: a text field with its caret from the start, Clear, Cancel and OK. On a touch
+    // screen at the top, clear of the screen keyboard.
+    void draw_naming(Ui& ui) {
+        Naming& n = naming_;
+        if (n.keyboard.is_open()) {
+            n.keyboard.draw(ui, n.text);
+            return;
+        }
+        const bool touch = ui.touch();
+        const UiRect& S = ui.safe();
+        const float fh = touch ? 34.0f : 22.0f, bh = touch ? 32.0f : 20.0f;
+        const float w = std::min(touch ? 480.0f : 420.0f, S.w - 24), h = 28 + fh + 10 + bh + 12 + (touch ? 0.0f : 14.0f);
+        const float x = std::floor(S.x + (S.w - w) / 2), y = touch ? S.y + 12 : std::floor((ui.height() - h) / 2 - 16);
+        ui.fill(0, 0, ui.width(), ui.height(), Color{0, 0, 0, 120});
+        ui.fill_round(x, y, w, h, 6, colors::kPanel);
+        ui.frame_round(x, y, w, h, 6, 1, colors::kAccent);
+        ui.text(x + 12, y + 10, "Camera name", colors::kAccent);
+        n.field = {x + 12, y + 26, w - 24, fh};
+        ui.fill_round(n.field.x, n.field.y, n.field.w, n.field.h, 4, colors::kBackground);
+        ui.frame_round(n.field.x, n.field.y, n.field.w, n.field.h, 4, 1.5f, colors::kAccent);
+        // Clear, inside the field's end.
+        const float cw = std::ceil(Ui::text_width("Clear")) + (touch ? 20 : 14);
+        n.clear = {n.field.right() - cw - 3, n.field.y + 3, cw, n.field.h - 6};
+        if (!n.text.empty()) ui.button(n.clear, "Clear", false, false);
+        // The text with its end in view, and the caret after it (blinking once a second).
+        const float room = n.field.w - 16 - (n.text.empty() ? 0 : cw + 6);
+        std::string shown = n.text;
+        for (size_t from = 0; Ui::text_width(shown) > room - 4 && from < n.text.size();) shown = "..." + n.text.substr(++from);
+        const float tx = n.field.x + 8, ty = std::floor(n.field.y + (n.field.h - Ui::kChar) / 2);
+        ui.text(tx, ty, shown, colors::kText);
+        if (std::fmod(n.blink, 1.0) < 0.6) ui.fill(tx + std::ceil(Ui::text_width(shown)) + 1, n.field.y + 4, 1.5f, n.field.h - 8, colors::kAccent);
+        // Cancel and OK under it, on the right.
+        const float bw = touch ? 110.0f : 90.0f, by = n.field.bottom() + 10;
+        n.ok = {x + w - 12 - bw, by, bw, bh};
+        n.cancel = {n.ok.x - 8 - bw, by, bw, bh};
+        ui.button(n.cancel, "Cancel", false, false);
+        ui.button(n.ok, "OK", false, false, true);
+        if (!touch)
+            ui.text(x + 12, by + bh + 6,
+                    Ui::clip(Ui::prompts_keyboard() ? "{Cross|Return}: OK    {Circle|Escape}: cancel"
+                                                    : "{Up/Down}: letter    {Right}: add    {Left}: delete    {Cross}: OK    {Circle}: cancel",
+                             w - 24),
+                    colors::kDim);
+    }
+
     void build_ffb(App& app) {
         App* a = &app;
         InputManager& in = app.input();
@@ -1753,6 +2204,12 @@ private:
                               n.trigger_force = v;
                               apply(n);
                           });
+        slider("Throttle buzz", "How strongly the DualSense throttle trigger buzzes at the edge of grip (0: not at all).",
+                          c.throttle_buzz, 0, 1, 0.05f, percent(c.throttle_buzz), [apply, c](float v) {
+                              ForceFeedbackConfig n = c;
+                              n.throttle_buzz = v;
+                              apply(n);
+                          });
         toggle("Wheel force feedback", "Steering force and centring spring on force-feedback wheels.", c.wheel,
                           [apply, c](bool v) {
                               ForceFeedbackConfig n = c;
@@ -1801,12 +2258,13 @@ private:
                               n.invert = v;
                               apply(n);
                           });
-        // base+0 triggers, +1 resistance, +2 wheel, +3 mode, +4 strength, +5 steering, +6 spring, +7 understeer, +8 invert.
-        for (size_t i = base; i < base + 9; ++i) rows_[i].enabled = c.enabled;
-        if (!c.triggers) rows_[base + 1].enabled = false;
+        // base+0 triggers, +1 resistance, +2 throttle buzz, +3 wheel, +4 mode, +5 strength, +6 steering, +7 spring,
+        // +8 understeer, +9 invert.
+        for (size_t i = base; i < base + 10; ++i) rows_[i].enabled = c.enabled;
+        if (!c.triggers) rows_[base + 1].enabled = rows_[base + 2].enabled = false;
         if (!c.wheel)
-            for (size_t i = base + 3; i < base + 9; ++i) rows_[i].enabled = false;
-        if (c.gt3_wheel()) rows_[base + 7].enabled = false;
+            for (size_t i = base + 4; i < base + 10; ++i) rows_[i].enabled = false;
+        if (c.gt3_wheel()) rows_[base + 8].enabled = false;
         info("Device (player 1)", app.input().device_name(0),
              "Effects are felt while driving.");
     }
@@ -1863,6 +2321,12 @@ private:
                    n.look = v;
                    apply(n);
                });
+        slider("Tilt range", "Tilt steering: roll the device this far for full lock.", c.tilt_range, 10, 90,
+               1.0f, std::to_string(int(std::lround(c.tilt_range))) + " deg", [apply, c](float v) {
+                   TouchConfig n = c;
+                   n.tilt_range = v;
+                   apply(n);
+               });
         slider("Tilt deadzone", "Tilt steering ignores this much turn around the centre.", c.tilt_deadzone, 0, 0.5f,
                0.01f, percent(c.tilt_deadzone), [apply, c](float v) {
                    TouchConfig n = c;
@@ -1891,83 +2355,175 @@ private:
             for (size_t i = first; i < rows_.size(); ++i) rows_[i].dim = true;
     }
 
+    // The Disc & saves page's slow answers, found once per disc and visit: its rows are built on every
+    // event and frame (reading the disc's program each time froze the page: issue 235), and a drive
+    // that is not connected can take seconds to say a file is missing.
+    struct DiscView {
+        const Disc* disc = nullptr;
+        std::vector<std::string> library; // App::recent_discs() as of the last look
+        bool stale = true;                // look again (another page, back in the foreground)
+        std::string physics, physics_desc;
+        std::vector<char> there; // per library image: found
+        std::vector<std::optional<platform::DiscRecord>> records;
+    } disc_view_;
+
+    void look_at_discs(App& app) {
+        DiscView& v = disc_view_;
+        std::vector<std::string> library = app.recent_discs();
+        if (!v.stale && v.disc == app.disc() && v.library == library) return;
+        v.stale = false;
+        v.disc = app.disc();
+        v.library = std::move(library);
+        v.there.clear(), v.records.clear();
+        for (const std::string& p : v.library) v.there.push_back(disc_available(p)), v.records.push_back(app.disc_record(p));
+        v.physics.clear(), v.physics_desc.clear();
+        if (!app.disc()) return;
+        // The race physics (race_physics: the disc's own, or GT3's standing in for a program it does not know).
+        std::string why;
+        if (const auto exact = race::exact_program_data(*app.vfs(), &why); !exact) {
+            v.physics = "Unavailable", v.physics_desc = "This disc's program can't be read (details in the log).";
+        } else if (const race::RacePhysics how = race::race_physics(*exact); how.own && exact->changed()) {
+            v.physics = std::string(race::race_core_name(how.core)) + " (with this disc's changes)";
+            v.physics_desc = "This disc changes some of Gran Turismo 3's physics values, and its races use them. Online "
+                             "races and the game's demos use Gran Turismo 3's own values (details in the log).";
+        } else if (how.own) {
+            v.physics = race::race_core_name(how.core);
+        } else {
+            v.physics = std::string(race::race_core_name(how.core)) + " (this disc's own physics isn't supported yet)";
+            v.physics_desc = "Races on this disc use Gran Turismo 3's physics: parts of its program are not like Gran "
+                             "Turismo 3's (details in the log).";
+        }
+    }
+
     void build_disc(App& app) {
         App* a = &app;
         IniDocument& cfg = app.config();
+        look_at_discs(app);
         std::string current = app.disc() ? cfg.get("game", "disc").value_or("") : "";
         if (app.disc()) {
             const DiscInfo& d = app.disc()->info();
             info("Current disc", d.description);
             if (!d.problem.empty()) info("Disc image", "Incomplete", d.problem);
             info("", d.serial + "  v" + d.version + "  " + region_name(d.region));
-            // The race physics (race_physics: the disc's own, or GT3's standing in for a program it does not know).
-            std::string why;
-            if (const auto exact = race::exact_program_data(*app.vfs(), &why); !exact) {
-                info("Race physics", "Unavailable", "This disc's program can't be read (details in the log).");
-            } else {
-                const race::RacePhysics how = race::race_physics(*exact);
-                if (how.own)
-                    info("Race physics", race::race_core_name(how.core));
-                else
-                    info("Race physics", std::string(race::race_core_name(how.core)) + " (this disc's own physics isn't supported yet)",
-                         "Races on this disc use Gran Turismo 3's physics: parts of its program are not like Gran Turismo 3's "
-                         "(details in the log).");
-            }
+            if (d.modified)
+                info("Files", "Modified",
+                     "This disc's files are not the release's own: a patched copy. Its saves, replays and mod choices "
+                     "are the release's.");
+            // A disc of its own (disc_key): another serial than the releases'.
+            if (d.key != region_key(d.region))
+                info("Saves and replays", "Its own (" + d.key + ")",
+                     "This disc keeps its GT Mode games, replays and mod choices apart from other discs' (saves/" + d.key +
+                         ", replays/" + d.key + "). It started with copies of the " + region_name(d.region) + " ones.");
+            info("Race physics", disc_view_.physics, disc_view_.physics_desc);
             info("File", platform::disc_file_name(current), "");
-            // PAL: the language chosen at the first start.
-            const std::vector<Language> langs = app.vfs()->region().languages();
-            if (langs.size() > 1) {
-                std::vector<std::string> names;
-                int cur = 0;
-                for (size_t i = 0; i < langs.size(); ++i) {
-                    names.push_back(text::language_name(langs[i]));
-                    if (langs[i] == app.vfs()->language()) cur = int(i);
-                }
-                choice("Language", "Menus, race screens and units follow it.", names, cur, [a, langs](int i) {
-                    a->set_language(text::language_code(langs[size_t(i)]));
-                });
-            }
         } else {
             info("Current disc", "None");
         }
-        action("Browse for a disc image...", "Pick a .iso or .chd made from your own Gran Turismo 3 A-Spec disc.", "",
+        action("Add a disc image...",
+               "Pick a .iso or .chd made from your own disc: it joins the disc library below and opens.", "",
                [a] { a->show_open_dialog(); });
         if (!app.last_error().empty() && !app.failed_disc_path().empty())
             info("Last error", app.last_error(), elide_middle(app.failed_disc_path(), 77));
 
         build_saves(app);
 
-        std::vector<std::string> recent = app.recent_discs();
-        if (!recent.empty()) heading("Recent disc images");
-        for (const std::string& p : recent) {
+        const DiscView& v = disc_view_;
+        if (!v.library.empty()) heading("Disc library");
+        for (size_t i = 0; i < v.library.size(); ++i) {
+            const std::string& p = v.library[i];
             bool is_current = !current.empty() && platform::same_disc_path(p, current);
-            bool ok = disc_available(p);
-            std::string where = is_current ? "In use" : ok ? p : "Missing: " + p;
+            bool ok = v.there[i];
+            // What it is, as of when it was last opened (none yet for images from before the library).
+            const std::optional<platform::DiscRecord>& rec = v.records[i];
+            const std::string what = rec ? platform::disc_record_label(*rec) : std::string();
+            const std::string where =
+                (rec && !rec->description.empty() ? rec->description + (rec->modified ? ", modified" : "") + ": " : "") +
+                elide_middle(p, 72) + ". ";
             Row& r = action(platform::disc_file_name(p),
-                            is_current ? "This disc is open. Square: remove from the list."
-                            : ok       ? "Cross: open this disc (restarts the game). Square: remove."
-                                       : "Not found (moved or drive not connected). Square: remove.",
-                            where, [a, p, is_current] {
+                            where + (is_current ? "This disc is open. {Square}: remove from the library."
+                                     : ok       ? "{Cross}: switch to this disc (back to its title menu). {Square}: remove."
+                                                : "Not found (moved or drive not connected). {Square}: remove."),
+                            is_current ? "In use" : !ok ? "Missing" : what, [a, p, is_current] {
                                 if (!is_current) a->request_disc(p);
                             });
             r.enabled = ok;
             r.dim = is_current;
             r.remove = [a, p] { a->forget_recent_disc(p); };
         }
-
-        heading("Startup");
-        bool hub = to_lower(cfg.get("app", "start").value_or("")) == "hub";
-        choice("Start in", "Game: opening movie and title menu. Developer options: the tools list.",
-               {"Game", "Developer options"}, hub ? 1 : 0, [a](int i) {
-                   a->config().set("app", "start", i ? "hub" : "game");
-                   a->save_config();
-               });
-        info("Settings file", app.data_dir() + "config.ini");
     }
 
-    // The update check (app/updates.h) and the relay server it asks.
-    void build_online(App& app) {
+    // The game as a whole: language and units, GT Mode's new cars, two players, updates and online, startup.
+    void build_general(App& app) {
         App* a = &app;
+        // PAL: the language chosen at the first start; the other discs have one.
+        if (!app.vfs()) {
+            info("Language", "No disc", "The disc's language: menus, race screens and units follow it.");
+        } else if (const std::vector<Language> langs = app.vfs()->region().languages(); langs.size() > 1) {
+            std::vector<std::string> names;
+            int cur = 0;
+            for (size_t i = 0; i < langs.size(); ++i) {
+                names.push_back(text::language_name(langs[i]));
+                if (langs[i] == app.vfs()->language()) cur = int(i);
+            }
+            choice("Language", "Menus, race screens and units follow it.", names, cur, [a, langs](int i) {
+                a->set_language(text::language_code(langs[size_t(i)]));
+            });
+        } else {
+            info("Language", text::language_name(app.vfs()->language()),
+                 "This disc has one language. Menus, race screens and units follow it.");
+        }
+        // [race] units: the disc's own (its language's: mph on the North American disc, km/h on
+        // the European and Japanese ones) unless one is picked; menus and races follow it.
+        const std::optional<bool> unit = speed_unit();
+        std::string disc_unit = "Disc default";
+        if (app.vfs()) disc_unit += language_units(app.vfs()->language()).mph ? " (mph)" : " (km/h)";
+        choice("Speed units",
+               "Speeds in races and menus; distances follow (miles or km). Disc default: mph on the North "
+               "American disc, km/h on the European and Japanese ones.",
+               {disc_unit, "km/h", "mph"}, unit ? (*unit ? 2 : 1) : 0, [a](int i) {
+                   if (i == 0) a->config().remove("race", "units");
+                   else a->config().set("race", "units", i == 2 ? "mph" : "kmh");
+                   set_speed_unit(i == 0 ? std::nullopt : std::optional<bool>(i == 2));
+                   a->save_config();
+               });
+
+        // [game] new_car_asm / new_car_tcs = off (absent: stock): the levels of cars joining the GT Mode
+        // garage (game::NewCarAids).
+        heading("New cars");
+        const game::NewCarAids aids = game::new_car_aids();
+        auto set_aid = [a](bool asm_row, bool off) {
+            game::NewCarAids n = game::new_car_aids();
+            (asm_row ? n.asm_off : n.tcs_off) = off;
+            game::set_new_car_aids(n);
+            const char* key = asm_row ? "new_car_asm" : "new_car_tcs";
+            if (off) a->config().set("game", key, "off");
+            else a->config().remove("game", key);
+            a->save_config();
+        };
+        choice("ASM",
+               "The ASM of cars you buy or win in GT Mode. Stock: the level the car comes with. Off: Level 0 on "
+               "the car's Setting page. The car still counts as a normal car in events.",
+               {"Stock", "Off"}, aids.asm_off ? 1 : 0, [set_aid](int i) { set_aid(true, i == 1); });
+        choice("TCS",
+               "The TCS of cars you buy or win in GT Mode. Stock: the level the car comes with. Off: Level 0 on "
+               "the car's Setting page, which turns it off. The car still counts as a normal car in events.",
+               {"Stock", "Off"}, aids.tcs_off ? 1 : 0, [set_aid](int i) { set_aid(false, i == 1); });
+
+        // [race] split = auto | horizontal | vertical (RaceScreen::split_horizontal).
+        heading("Two players");
+        static const char* const kSplits[] = {"auto", "horizontal", "vertical"};
+        const std::string split = to_lower(app.config().get("race", "split").value_or("auto"));
+        choice("Split screen",
+               "How a two-player race shares the screen. As GT3: top and bottom, or side by side when GT3's "
+               "Options menu sets the screen to 16:9.",
+               {"As GT3", "Top and bottom", "Side by side"}, split == "horizontal" ? 1 : split == "vertical" ? 2 : 0,
+               [a](int i) {
+                   if (i == 0) a->config().remove("race", "split");
+                   else a->config().set("race", "split", kSplits[i]);
+                   a->save_config();
+               });
+
+        // The update check (app/updates.h) and the relay server it asks.
         Updates& up = updates();
         heading("Updates");
         toggle("Check for updates at startup",
@@ -1991,10 +2547,38 @@ private:
         Row& notes = action("Release notes", links.notes.empty() ? "The relay server has not named a release page yet." : links.notes,
                             links.notes.empty() ? "Unknown" : "", [] { updates().open_notes(); });
         notes.enabled = !links.notes.empty();
+        if (Presence::supported()) { // app/presence.h
+            heading("Discord");
+            toggle("Show what you're playing",
+                   "Your Discord profile shows GT3 Revisited with the mode, course, car and lap, through the Discord "
+                   "app on this computer. Nothing is sent when Discord is closed.",
+                   discord_status().enabled(app), [a](bool v) { discord_status().set_enabled(*a, v); });
+            info("Discord", discord_status().status_text());
+        }
         heading("Online battle");
+        {
+            const std::string v = to_lower(app.config().get("online", "liveries").value_or("ask"));
+            choice("Other players' liveries",
+                   "The liveries other players' cars wear in online battles: Download shows them (each is checked, "
+                   "then kept with your liveries), Ask asks about each one first, Off shows those cars in the "
+                   "livery's paint.",
+                   {"Download", "Ask", "Off"}, v == "show" ? 0 : v == "off" ? 2 : 1, [a](int i) {
+                       a->config().set("online", "liveries", i == 1 ? "ask" : i == 2 ? "off" : "show");
+                       a->save_config();
+                   });
+        }
         std::string server = app.config().get("online", "server").value_or(kDefaultServer);
         info("Relay server", server.empty() ? kDefaultServer : server,
              "Change it in the online lobby (Relay server). The update check asks the same server.");
+
+        heading("Startup");
+        bool hub = to_lower(app.config().get("app", "start").value_or("")) == "hub";
+        choice("Start in", "Game: opening movie and title menu. Developer options: the tools list.",
+               {"Game", "Developer options"}, hub ? 1 : 0, [a](int i) {
+                   a->config().set("app", "start", i ? "hub" : "game");
+                   a->save_config();
+               });
+        info("Settings file", app.data_dir() + "config.ini");
     }
 
     // --- behaviour ---------------------------------------------------------
@@ -2030,11 +2614,13 @@ private:
     void switch_tab(App& app, int d) {
         if (tab_ == kAudio) stop_preview(app);
         tab_ = (tab_ + d + kTabCount) % kTabCount;
+        camera_page_ = select_camera_ = 0;
         sel_ = -1;
         scroll_ = 0;
         follow_sel_ = true;
         dragging_ = -1;
         press_ = Press{};
+        disc_view_.stale = true;
         build(app);
     }
 
@@ -2066,7 +2652,7 @@ private:
 
     // Opened from the game's menus (make_settings_screen's to_game), back goes to the game, from
     // the screens opened here too: they pop themselves, then this closes Settings.
-    const char* back_label() const { return to_game_ ? "< Back to game" : "< Back"; }
+    const char* back_label() const { return camera_page_ ? "< All cameras" : to_game_ ? "< Back to game" : "< Back"; }
     std::function<void(App&)> exit_to_game() {
         if (!to_game_) return {};
         return [this](App& app) {
@@ -2075,16 +2661,18 @@ private:
         };
     }
     std::string footer_hint() const {
-        const std::string back = to_game_ ? "    Triangle/Esc: back to game" : "    Triangle/Esc: back";
-        if (sel_ < 0 || sel_ >= int(rows_.size()) || focus_tabs_) return "Left/Right: section" + back;
+        const std::string back = to_game_ ? "    {Triangle}: back to game" : "    {Triangle}: back";
+        if (sel_ < 0 || sel_ >= int(rows_.size()) || focus_tabs_) return "{Left/Right}: section" + back;
         const Row& r = rows_[sel_];
         switch (r.kind) {
-        case Row::Kind::Toggle: return "Left/Right: switch" + back;
-        case Row::Kind::Choice: return "Left/Right: change" + back;
-        case Row::Kind::Slider: return "Left/Right: adjust (or drag)" + back;
+        case Row::Kind::Toggle: return "{Left/Right}: switch" + back;
+        case Row::Kind::Choice: return "{Left/Right}: change" + back;
+        case Row::Kind::Slider: return "{Left/Right}: adjust (or drag)" + back;
         case Row::Kind::Binding:
-            return r.enabled ? "Cross: rebind  Square: add  Select/Del: clear  Left/Right: column" + back : back.substr(4);
-        default: return (r.remove ? "Cross: open    Square: remove" : "Cross: open") + back;
+            return r.enabled ? "{Cross}: rebind  {Square}: add  {Select|Delete}: clear  {Left/Right}: column" + back : back.substr(4);
+        default:
+            if (r.field) return "{Cross}: rename" + back;
+            return (r.remove ? "{Cross}: open    {Square}: remove" : "{Cross}: open") + back;
         }
     }
 
@@ -2153,6 +2741,16 @@ private:
             ui.text_right(vx + vw, ty, r.value, val);
             break;
         case Row::Kind::Action:
+            if (r.field) { // a text box with its text, and what a tap does
+                const float bh = h - (touch ? 8 : 4), by = std::floor(cy - bh / 2), rad = touch ? 5.0f : 3.0f;
+                ui.fill_round(vx, by, vw, bh, rad, colors::kBackground);
+                ui.frame_round(vx, by, vw, bh, rad, 1, selected ? colors::kAccent : colors::kOutline);
+                const char* edit = touch ? "Tap to rename" : "Rename";
+                const float ew = Ui::text_width(edit);
+                ui.text(vx + 8, ty, Ui::elide(r.value, vw - ew - 28), colors::kText);
+                ui.text_right(vx + vw - 8, ty, edit, selected ? colors::kAccent : colors::kDim);
+                break;
+            }
             ui.text(vx, ty, Ui::elide(r.value, vw - 16), r.enabled ? colors::kDim : colors::kBad);
             if (r.enabled && !r.dim) ui.text_right(vx + vw, ty, ">", selected ? colors::kAccent : colors::kOutline);
             break;
@@ -2211,11 +2809,29 @@ private:
     bool access_refused_ = false; // Android: music access refused at the last pick
     struct Confirm {
         bool active = false, replace = false; // replace: the focused answer (Cancel first)
-        std::string text;
+        std::string text, yes_label;
         std::function<void()> yes;
         UiRect cancel_rect, replace_rect;
     } confirm_;
     int column_ = 0;     // binding rows: 0 the controller's column, 1 the keyboard's
+    int camera_page_ = 0;   // Cameras: the camera whose page is shown (its id; 0 the list)
+    int select_camera_ = 0; // Cameras: the list's row to highlight when it is built next (a camera's id)
+    bool select_first_ = false; // a camera's page: its first row highlighted when it is built next
+    int new_camera_ = 0;        // Cameras: the camera being made in the editor (its page once saved)
+    std::string script_editor_; // GT3R_CAMERA_EDITOR, until it is opened
+    struct CameraFile {         // a camera file's dialog open (Export / Import)
+        bool waiting = false, import = false;
+        std::vector<race::CustomCamera> cams; // Export: what goes in the file
+    } camera_file_;
+    struct Naming {             // typing a camera's name
+        bool active = false;
+        int id = 0;
+        std::string text;
+        double blink = 0;                  // the caret's clock (s)
+        UiRect field, clear, ok, cancel; // drawn last frame
+        TextKeyboard keyboard; // in a headset, on a phone or tablet
+        PointerInput pointer;
+    } naming_;
     int rumble_player_ = 0;
     double rumble_left_ = 0; // Test rumble
     std::string note_;       // shown in the description area for note_left_ seconds

@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.21)
-project(GT3Revisited VERSION 0.6.2 LANGUAGES C CXX)
+project(GT3Revisited VERSION 0.9.3 LANGUAGES C CXX)
 
 # GT3 Revisited: an open reimplementation of the Gran Turismo 3 engine.
 # No game data is part of this project; everything is read at runtime from
@@ -49,7 +49,8 @@ endif()
 include(cmake/Dependencies.cmake)
 
 if(MSVC)
-  add_compile_options(/W4 /permissive- /utf-8)
+  # /MP: Visual Studio's MSBuild compiles a project's files one at a time without it.
+  add_compile_options(/W4 /permissive- /utf-8 /MP)
   # fopen/getenv/localtime/sscanf are used portably; silence MSVC's "_s" suggestions.
   add_compile_definitions(_CRT_SECURE_NO_WARNINGS)
 else()
@@ -69,8 +70,16 @@ target_link_libraries(gt3r_engine PUBLIC SDL3::SDL3 ZLIB::ZLIB chdr-static)
 if(GT3R_LIBTOOL_QUIET)
   set_target_properties(gt3r_engine PROPERTIES STATIC_LIBRARY_OPTIONS ${GT3R_LIBTOOL_QUIET})
 endif()
+if(ANDROID)
+  target_link_libraries(gt3r_engine PUBLIC mediandk) # formats/mp4_writer.cpp (MediaCodec, MediaMuxer)
+endif()
 if(APPLE)
   target_link_libraries(gt3r_engine PUBLIC objc) # platform/mac_layer.cpp, mac_dialog.cpp, ios_files.cpp
+endif()
+if(APPLE AND NOT IOS)
+  # formats/mp4_writer.cpp: the video export's MP4 (AVAssetWriter).
+  target_link_libraries(gt3r_engine PUBLIC "-framework AVFoundation" "-framework CoreMedia" "-framework CoreVideo"
+    "-framework CoreFoundation")
 endif()
 if(IOS)
   target_link_libraries(gt3r_engine PUBLIC "-framework UniformTypeIdentifiers") # ios_files.cpp (UTType)
@@ -80,9 +89,10 @@ if(GT3R_XR)
   target_compile_definitions(gt3r_engine PUBLIC GT3R_XR=1)
   target_include_directories(gt3r_engine SYSTEM PUBLIC ${GT3R_OPENXR_INCLUDE_DIR})
 endif()
-# Online play (src/net): Winsock on Windows.
+# Online play (src/net): Winsock on Windows. The video export's MP4 (formats/mp4_writer.cpp):
+# Media Foundation.
 if(WIN32)
-  target_link_libraries(gt3r_engine PUBLIC ws2_32)
+  target_link_libraries(gt3r_engine PUBLIC ws2_32 mfplat mfreadwrite mfuuid ole32)
 endif()
 if(GT3R_UWP)
   target_compile_definitions(gt3r_engine PUBLIC GT3R_UWP=1)
@@ -191,21 +201,30 @@ elseif(WIN32 AND GT3R_ANGLE_DIR)
     COMMAND ${CMAKE_COMMAND} -E copy_if_different ${GT3R_ANGLE_FILES} $<TARGET_FILE_DIR:gt3r>)
 endif()
 
-# UI font (Barlow, SIL OFL 1.1, third_party/fonts/barlow) compiled into the
-# executable, rasterised at runtime with stb_truetype (public domain).
+# Windows VR builds: the OpenXR loader next to gt3r.exe (cmake/Dependencies.cmake).
+if(GT3R_OPENXR_LOADER)
+  add_custom_command(TARGET gt3r POST_BUILD
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different ${GT3R_OPENXR_LOADER} $<TARGET_FILE_DIR:gt3r>)
+endif()
+
+# UI fonts compiled into the executable, rasterised at runtime with stb_truetype
+# (public domain): Barlow (SIL OFL 1.1, third_party/fonts/barlow) and the button
+# glyphs of PromptFont (SIL OFL 1.1, third_party/fonts/promptfont).
 set(GT3R_UI_FONTS
   ${CMAKE_SOURCE_DIR}/third_party/fonts/barlow/BarlowSemiCondensed-Medium.ttf
-  ${CMAKE_SOURCE_DIR}/third_party/fonts/barlow/BarlowCondensed-SemiBold.ttf)
+  ${CMAKE_SOURCE_DIR}/third_party/fonts/barlow/BarlowCondensed-SemiBold.ttf
+  ${CMAKE_SOURCE_DIR}/third_party/fonts/promptfont/promptfont.ttf)
 set(GT3R_UI_FONT_SRC ${CMAKE_BINARY_DIR}/generated/ui_font_data.cpp)
 list(JOIN GT3R_UI_FONTS "|" _ui_font_files)
 add_custom_command(OUTPUT ${GT3R_UI_FONT_SRC}
   COMMAND ${CMAKE_COMMAND} -DOUT=${GT3R_UI_FONT_SRC} -DNAMESPACE=gt3r::font_data
-          -DNAMES=kBody|kTitle -DFILES=${_ui_font_files}
+          -DNAMES=kBody|kTitle|kPrompt -DFILES=${_ui_font_files}
           -P ${CMAKE_SOURCE_DIR}/cmake/EmbedFiles.cmake
   DEPENDS ${GT3R_UI_FONTS} ${CMAKE_SOURCE_DIR}/cmake/EmbedFiles.cmake
   COMMENT "Embedding UI fonts"
   VERBATIM)
-target_sources(${GT3R_APP_TARGET} PRIVATE ${GT3R_UI_FONT_SRC})
+add_library(gt3r_ui_fonts STATIC ${GT3R_UI_FONT_SRC}) # the game and the unit tests
+target_link_libraries(${GT3R_APP_TARGET} PRIVATE gt3r_ui_fonts)
 target_include_directories(${GT3R_APP_TARGET} SYSTEM PRIVATE ${CMAKE_SOURCE_DIR}/third_party/stb)
 
 if(GT3R_BUILD_TOOLS AND NOT ANDROID AND NOT IOS)
@@ -239,6 +258,12 @@ if(GT3R_BUILD_TESTS AND NOT ANDROID AND NOT IOS)
   file(GLOB GT3R_TEST_SOURCES CONFIGURE_DEPENDS ${CMAKE_SOURCE_DIR}/tests/*.cpp)
   add_executable(gt3r_tests ${GT3R_TEST_SOURCES})
   target_link_libraries(gt3r_tests PRIVATE gt3r_engine)
+  # Our screens' text and button prompts (tests/test_button_prompts.cpp), with the embedded fonts; the online lobby without
+  # a game (tests/test_online_lobby.cpp: it builds without the app's App).
+  target_sources(gt3r_tests PRIVATE src/app/ui.cpp src/app/ui_font.cpp src/app/button_prompts.cpp src/app/menu_widgets.cpp
+                 src/app/online_lobby.cpp src/app/text_keyboard.cpp src/app/screen_touch_overlay.cpp)
+  target_link_libraries(gt3r_tests PRIVATE gt3r_ui_fonts)
+  target_include_directories(gt3r_tests SYSTEM PRIVATE ${CMAKE_SOURCE_DIR}/third_party/stb)
   # Disc tests that load files from the source tree (examples/mods/...).
   target_compile_definitions(gt3r_tests PRIVATE GT3R_SOURCE_DIR="${CMAKE_SOURCE_DIR}")
   add_test(NAME unit COMMAND gt3r_tests)

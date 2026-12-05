@@ -42,7 +42,7 @@ struct EngineSpec {
     float rev_limit_rpm = 7000;        // [physics §2.1] engine +0x45 x100 (+ parts), >= +0x46 x100 + 200
     float upshift_rpm = 0;             // [physics §2.6] UP = engine +0x46 x100 (0 = rev limit - 500)
     TurboSpec turbo;                   // [physics §2.3]
-    bool electric = false;             // a mod car's electric motor (it races with its donor's engine for now)
+    bool electric = false;             // a mod car's electric motor (the race's drive: sim::exact::ElectricDrive)
 };
 
 struct GearboxSpec {
@@ -116,7 +116,7 @@ struct CarSettings {
 // the tarmac rolling resistance and the aero drag.
 float showroom_top_speed(const CarSpec& spec);
 
-// [physics §6.7] The program's ratio generator for computed (adjustable racing) gearboxes, in its own EE
+// [physics §6.7] The program's ratio generator 0x1E28A8 for computed (adjustable racing) gearboxes, in its own EE
 // arithmetic. n = forward gears, rev_byte = the rev byte (rev limit / 100), final_word = the final-drive word (final drive
 // x 1000), driven tyre size codes (rim inches, width / 5 mm, aspect / 5 %), slider = design top speed / 10 km/h. out[0] =
 // reverse, out[1..n] = gears, all x 1000 (s16). `drive` / `awd_system` = drive type / AWD system B3: the caller passes the

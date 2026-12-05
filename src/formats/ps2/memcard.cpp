@@ -132,13 +132,19 @@ Bytes write_psu(const McDir& dir) {
 
 // --- Card image ------------------------------------------------------------------------
 
-bool is_card_image(ByteSpan d) {
-    return (d.size() == kCardSize || d.size() == kCardSizeEcc) && std::memcmp(d.data(), kMagic, 28) == 0;
+size_t card_page_stride(ByteSpan d) {
+    if (d.size() < kCardSize || std::memcmp(d.data(), kMagic, 28) != 0) return 0;
+    const u64 pages = u64(rd32(d, 0x30)) * 2; // clusters of 2 pages
+    if (pages * (kPage + kSpare) == d.size()) return kPage + kSpare;
+    if (pages * kPage == d.size()) return kPage;
+    return 0;
 }
 
+bool is_card_image(ByteSpan d) { return card_page_stride(d) != 0; }
+
 std::vector<McDir> read_card(ByteSpan d) {
-    if (!is_card_image(d)) throw FormatError("memory card: not a formatted 8 MB card image");
-    const size_t stride = d.size() == kCardSizeEcc ? kPage + kSpare : kPage;
+    const size_t stride = card_page_stride(d);
+    if (!stride) throw FormatError("memory card: not a formatted card image");
     if (rd16(d, 0x28) != kPage || rd16(d, 0x2A) != 2) throw FormatError("memory card: unsupported page layout");
     const u32 clusters = rd32(d, 0x30), alloc_offset = rd32(d, 0x34), root = rd32(d, 0x3C);
     const size_t card_clusters = d.size() / stride / 2;
@@ -240,7 +246,7 @@ void ecc128(const u8* s, u8* out) {
 
 } // namespace
 
-Bytes make_card(const std::vector<McDir>& dirs) {
+Bytes make_card(const std::vector<McDir>& dirs, s64 root_time) {
     constexpr u32 kClusters = 8192, kIfc = 8, kFatClusters = 32;
     constexpr u32 kAllocOffset = kIfc + 1 + kFatClusters;       // 41
     constexpr u32 kAllocEnd = (1024 - 2) * 8 - kAllocOffset;    // two erase blocks kept for backups
@@ -261,18 +267,18 @@ Bytes make_card(const std::vector<McDir>& dirs) {
     auto write_chain = [&](u32 first, ByteSpan bytes) {
         std::memcpy(&data[at(first)], bytes.data(), bytes.size()); // chains are contiguous here
     };
-    const s64 now = s64(std::time(nullptr));
+    const s64 when = root_time > 0 ? root_time : s64(std::time(nullptr));
     // Root directory: ".", "..", one entry per save directory.
     Bytes root((2 + dirs.size()) * kEntry, 0);
     u32 root_first = alloc(root.size());
-    put_entry(root, 0, kModeDir, u32(2 + dirs.size()), now, 0, 0, ".");
-    put_entry(root, kEntry, kModeParent, 0, now, 0, 0, "..");
+    put_entry(root, 0, kModeDir, u32(2 + dirs.size()), when, 0, 0, ".");
+    put_entry(root, kEntry, kModeParent, 0, when, 0, 0, "..");
     for (size_t i = 0; i < dirs.size(); ++i) {
         const McDir& d = dirs[i];
         if (!valid_name(d.name)) throw FormatError("memory card: bad directory name");
         Bytes sub((2 + d.files.size()) * kEntry, 0);
         u32 sub_first = alloc(sub.size());
-        const s64 t = d.time > 0 ? d.time : now;
+        const s64 t = d.time > 0 ? d.time : when;
         put_entry(sub, 0, kModeDir, 0, t, root_first, u32(2 + i), ".");
         put_entry(sub, kEntry, kModeParent, 0, t, 0, 0, "..");
         for (size_t k = 0; k < d.files.size(); ++k) {

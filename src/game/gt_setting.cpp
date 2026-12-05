@@ -1,5 +1,7 @@
 #include "game/gt_setting.h"
 
+#include "game/concept_game.h"
+
 #include <algorithm>
 #include <climits>
 #include <cstdio>
@@ -113,11 +115,14 @@ GearRanges ranges_around(int n, const V& v) {
     return r;
 }
 
+// The ranges of the working copy's gear sliders (0x1654C8 / 0x1E2C58): at its auto level and the reference final they
+// were built from (GarageCar::range_ref_final; the car copy's +0x1AC when the page opened).
 GearRanges gear_ranges(const GtMode& gt, const GarageCar& real, const GarageCar& work) {
     const ByteSpan* g = part_rec(gt, real, 17);
     sim::CarSettings ref = work.settings;
-    ref.final_drive = real.ref_final > 0 ? real.ref_final : real.settings.final_drive;
-    if (!sim::apply_gear_slider(gt.db(), real.parts, ref)) ref = real.settings;
+    const int r = work.range_ref_final > 0 ? work.range_ref_final : work.ref_final;
+    ref.final_drive = r > 0 ? r : work.settings.final_drive;
+    if (!sim::apply_gear_slider(gt.db(), work.parts, ref)) ref = work.settings;
     return ranges_around(std::clamp(b8(g, 0x11), 0, 7), ref.gears);
 }
 
@@ -191,6 +196,9 @@ std::optional<SliderRange> slider_range(const GtMode& gt, const GarageCar& real,
         if (sr.end - sr.begin < 2) sr.sub_begin = sr.sub_end = 0;
         return sr;
     }
+    // Gran Turismo Concept's tire sliders (0x151320 / 0x151440): three positions, the working copy's tire.
+    if (item == "slider_tire_f" || item == "slider_tire_r")
+        return SliderRange{0, kConceptTirePositions, concept_tire_position(gt, work, item.back() == 'r')};
     return part_slider_range(gt.db(), real.parts, work.settings, item);
 }
 
@@ -199,6 +207,7 @@ bool slider_set(const GtMode& gt, const GarageCar& real, GarageCar& work, const 
     sim::CarSettings& s = work.settings;
     const sim::CarSettings before = s;
     bool gear = starts(item, "slider_gear_");
+    if (item == "slider_tire_f" || item == "slider_tire_r") return concept_set_tire(gt, work, item.back() == 'r', v);
     if (item == "slider_rate_f") s.spring[0] = v;
     else if (item == "slider_rate_r") s.spring[1] = v;
     else if (item == "slider_height_f") s.ride_height[0] = v;
@@ -232,9 +241,10 @@ bool slider_set(const GtMode& gt, const GarageCar& real, GarageCar& work, const 
     } else if (item == "slider_elec_vcdc") s.front_torque = v;
     else if (item == "slider_gear_ratio_final") s.final_drive = v;
     else if (item == "slider_gear_auto_level") {
-        // Regenerate the ratios at the current final drive, clamp them into the ranges
-        // built from the old reference final, then the reference follows the final.
+        // 0x1662F0: regenerate the ratios at the current final drive, rebuild the gear sliders' ranges from the
+        // reference final as it is now and clamp the ratios into them, then the reference follows the final.
         s.gear_slider = v;
+        work.range_ref_final = work.ref_final;
         sim::CarSettings regen = s;
         if (sim::apply_gear_slider(gt.db(), work.parts, regen)) {
             GearRanges r = gear_ranges(gt, real, work);
@@ -296,9 +306,9 @@ std::optional<std::string> setting_text(const GtMode& gt, const GarageCar& real,
     if (starts(item, "slider_rate_")) return fixed_point(r->value, 1) + "kgf/mm";
     if (starts(item, "slider_height_")) return std::to_string(r->value) + "mm";
     if (starts(item, "slider_damper_") || starts(item, "slider_bound_") || starts(item, "slider_rebound_") ||
-        starts(item, "slider_stabilizer_") || starts(item, "slider_brake_") || item == "slider_elec_ascc")
+        starts(item, "slider_stabilizer_") || starts(item, "slider_brake_"))
         return level(r->value);
-    if (item == "slider_elec_tcsc") return level(r->value - 1);
+    if (item == "slider_elec_ascc" || item == "slider_elec_tcsc") return level(r->value - 1); // word 1 = "Level 0"
     if (starts(item, "slider_camber_")) return fixed_point(r->value, 1) + kDegree;
     if (starts(item, "slider_toe_")) return fixed_point(5 * (r->value - 128), 1) + kDegree;
     if (item == "slider_elec_vcdc") return std::to_string(r->value) + " %";
@@ -321,7 +331,7 @@ std::optional<std::string> setting_text(const GtMode& gt, const GarageCar& real,
 namespace {
 
 // The text slot (DATABASEPARTS "PTEXT_<name>") of each goods on the part rows: the program's
-// goods name table (the same in every release). Stage-0 goods mostly read "Normal",
+// goods name table (0x2EC3C0; the same in every release). Stage-0 goods mostly read "Normal",
 // "N/A" or "-", the engine works "Installed".
 const char* const kGoodsText[kGoodsCount] = {
     "NORMAL", "BRAKE_SP", "NOTHING", "EQUIP", "NORMAL", "CLUTCH_1", "CLUTCH_2", "CLUTCH_3", "COMPUTER_NORMAL",

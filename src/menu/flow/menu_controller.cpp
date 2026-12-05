@@ -29,14 +29,14 @@ bool fades_in(const Element& e) { return ((e.flags >> 4) & 0xF) != 0; }   // ele
 bool fades_out(const Element& e) { return ((e.flags >> 8) & 0xF) != 0; }  // element flag bits 24-27
 bool has_parts(const Element& e) { return (e.type & 0x7) != 0; }
 
-// Decide effect alphas (centre, edge) at frame f (1-based) of the effect.
+// DecideEffect alphas (centre, edge) at frame f (1-based) of the effect.
 void decide_alpha(int f, float& centre, float& edge) {
     auto ramp = [](float t) { return std::clamp(t, 0.0f, 1.0f) * 0.4f; };
     centre = f <= 11 ? ramp(f / 3.0f) : ramp(1.0f - (f - 11) / 6.0f);
     edge = f <= 18 ? ramp((f - 4) / 6.0f) : ramp(1.0f - (f - 18) / 6.0f);
 }
 
-// Free buttons (free button: the name-entry key rows and its OK row).
+// Free buttons (FreeButton: the name-entry key rows and its OK row).
 bool is_free_row(const MenuController::ItemState& s) { return s.flow && s.flow->name.rfind("free", 0) == 0; }
 
 int feedback_frames(u16 fb) { return fb == 0 ? 0 : fb == 0x40 ? 26 : 30; }
@@ -95,6 +95,19 @@ const Element* scroller_window(const Page& p) {
         right = right && (e.x >= 640 || e.y + e.h <= 0);
         above = above && (e.x >= 640 || e.y >= kMenuHeight);
     }
+    // Gran Turismo Concept: the title's items all sit at one place under its "menu_top" window (TopButtonList places
+    // them), and the level page's buttons go in a row in the "menu_difficulty" band (DifficultyButtonList).
+    if (!right && !above)
+        if (const Element* w = find_widget(p, "menu_top")) {
+            bool together = true;
+            for (const Element& e : p.items) together = together && e.x == p.items.front().x && e.y == p.items.front().y;
+            if (together && p.items.size() > 1) return w;
+        }
+    if (right)
+        if (const Element* w = find_widget(p, "menu_difficulty")) return w;
+    // ... and the Course License page's tests in a row in "menu_license" (LicenseButtonList).
+    if (right)
+        if (const Element* w = find_widget(p, "menu_license")) return w;
     if (!right) return above ? find_widget(p, "menu") : nullptr;
     if (const Element* w = find_widget(p, "menu_top")) return w;
     if (const Element* w = find_widget(p, "menu_car_goods")) return w; // GT mode dealer car lists
@@ -149,7 +162,7 @@ void text_effects(ElementDraw& d, const Element& e, u32 age) { apply_text_effect
 
 namespace {
 
-// GT3's button list placement: along the list's axis, buttons of the given sizes kRowGap
+// GT3's ButtonList placement: along the list's axis, buttons of the given sizes kRowGap
 // apart. A list that fits the window is centred (`centre_fit`, a horizontal row) or at its
 // start (a vertical list); else at the window's start while the focused button begins less
 // than half a window from the list's start, at its end while less than half a window follows
@@ -197,6 +210,13 @@ const std::string& MenuController::page_name() const {
     return levels_.empty() ? empty : top().name;
 }
 MenuSet::PageRef MenuController::page() const { return levels_.empty() ? MenuSet::PageRef{} : top().page; }
+const std::string& MenuController::page_name_at(int level) const {
+    static const std::string empty;
+    return level >= 0 && level < int(levels_.size()) ? levels_[size_t(level)].name : empty;
+}
+MenuSet::PageRef MenuController::page_at(int level) const {
+    return level >= 0 && level < int(levels_.size()) ? levels_[size_t(level)].page : MenuSet::PageRef{};
+}
 const std::vector<MenuController::ItemState>& MenuController::items() const {
     static const std::vector<ItemState> empty;
     return levels_.empty() ? empty : top().items;
@@ -512,7 +532,7 @@ bool MenuController::move_focus(int delta, int dir_code) {
     int f = lv.focus + delta;
     f = (lv.flags & page_flag::kWrap) ? (f + n) % n : std::clamp(f, 0, n - 1);
     if (f == lv.focus) return false;
-    // Free buttons keep the column across rows (free button, name entry): after a Left /
+    // Free buttons keep the column across rows (FreeButton, name entry): after a Left /
     // Right, or coming from a row with at least as many keys, the new row's key is the one
     // under the previous key's centre (keys 24 wide, 28 apart; a one-key row's button
     // centre is 223 px in); else the row keeps the key it had.
@@ -557,13 +577,11 @@ void MenuController::confirm() {
         std::string popup = intercept(lv.name, *s.flow);
         if (!popup.empty()) {
             feedback_item_ = index;
-            if (popup == "00cmn/cd_ride_sure") {
-                start_feedback(Op::Popup, std::move(popup)); // a question: normal confirm feedback
-            } else {
-                // A refusal ("no money", "not for sale", ...): SE "disable", the popup at once.
-                sound("disable");
-                build(popup, {}, true);
-            }
+            // The popup opens at once, with no confirm feedback: a refusal ("no money", "not
+            // for sale", ...) with SE "disable", the dealer's "Get in now?" with SE "ok". GT3's
+            // checks play their own sound (0x11BC18, 0x11C5B8).
+            sound(popup == "00cmn/cd_ride_sure" ? "ok" : "disable");
+            build(popup, {}, true);
             return;
         }
     }
@@ -638,6 +656,9 @@ void MenuController::cancel(bool via_ok) {
     const MblPage* fp = lv.page.flow;
     std::string back = fp ? fp->back : std::string();
     std::string back_action = fp ? fp->back_action : std::string();
+    // The later programs' page manager (Gran Turismo Concept's, 0x1B7D90) also takes the back name "exit" for "no back
+    // page": the menu ends. (Its settings menu's Normal and Custom pages; a set with a page of that name keeps it.)
+    if (back == "exit" && !set_.page(back)) back.clear();
     if (back.empty()) {
         if (!via_ok) sound("return");
         if (!back_action.empty()) emit(MenuEvent::Kind::BackAction, back_action);
@@ -687,6 +708,8 @@ bool MenuController::item_box(int index, SDL_FRect& box, SDL_FRect* clip) const 
         float spacing = 32;
         if (lv.items.size() >= 2 && lv.items[0].element && lv.items[1].element)
             spacing = std::fabs(lv.items[0].element->y - lv.items[1].element->y);
+        if (spacing == 0 && lv.items[0].element) spacing = lv.items[0].element->h + 8.0f; // (as draw_list)
+        if (clip && window->name == "menu_difficulty") *clip = SDL_FRect{0, 0, 640, 448};
         const Element* row_win = nullptr;
         std::vector<float> xs;
         float total = 0, target = 0;
@@ -922,6 +945,9 @@ void MenuController::add_level_draws(std::vector<ElementDraw>& out, const Level&
     float spacing = 32;
     if (window && lv.items.size() >= 2)
         spacing = std::fabs(lv.items[0].element->y - lv.items[1].element->y);
+    // Items placed by the list alone (Concept's title: all at one place): a row every item height + 8, as GT3's
+    // title rows are (24 high, 32 apart) (M).
+    if (window && spacing == 0 && !lv.items.empty()) spacing = lv.items[0].element->h + 8.0f;
     const int fb_frame = phase_ == Phase::Feedback && is_top ? feedback_frames(feedback_) - phase_frames_ + 1 : 0;
     // While the controls are taken away the top page's buttons are not drawn.
     const size_t buttons = is_top && ignore_control_ ? 0 : lv.items.size();
@@ -951,7 +977,9 @@ void MenuController::add_level_draws(std::vector<ElementDraw>& out, const Level&
             }
             box_override.has_clip = true;
             box_override.clip = {window->x, window->y, window->w, window->h};
-            // Title list (top button list): items fade with their distance d from the window
+            // (Concept's level band is lower than its buttons, which show whole.)
+            if (window->name == "menu_difficulty") box_override.clip = {0, 0, kMenuWidth, kMenuHeight};
+            // Title list (TopButtonList): items fade with their distance d from the window
             // centre, alpha 1 - d / (1.8 x item height), gone beyond; the focused one stays.
             if (window->name == "menu_top" && !is_focus) {
                 float d = std::fabs(cy - (window->y + window->h * 0.5f)), lim = 1.8f * e.h;
@@ -979,6 +1007,10 @@ void MenuController::add_level_draws(std::vector<ElementDraw>& out, const Level&
             d.has_box = true;
             d.box = {button.x, button.y, alt.w, alt.h};
             place(d);
+            // In a list's window: a highlight of another size than its button (Concept's title items) keeps its
+            // own size, centred on the button's place.
+            if (window && (alt.w != button.w || alt.h != button.h))
+                d.box = {d.box.x + (d.box.w - alt.w) * 0.5f, d.box.y + (d.box.h - alt.h) * 0.5f, alt.w, alt.h};
             return d;
         };
         bool fb = fb_frame > 0 && i == feedback_item_;
@@ -1036,24 +1068,34 @@ void MenuController::add_level_draws(std::vector<ElementDraw>& out, const Level&
             d.box = window ? box_override.box : SDL_FRect{e.x, e.y, e.w, e.h};
             d.z = zbase + e.z + 0.0002f;
         }
-        if (fb && feedback_ == 0x40) {
-            ElementDraw& d = push(scene, &e, 1.0f);
+        // The decide glow (§5.4) over what was confirmed: the item, or a multi item's chosen
+        // child where its highlight is (the name entry's OK key, not its wider row).
+        auto glow = [&](const Element& on, const ElementDraw* over) {
+            ElementDraw& d = push(scene, &on, 1.0f);
             d.kind = ElementDraw::Kind::Glow;
             decide_alpha(fb_frame, d.level, d.level2);
             d.z = 100000.0f;
             place(d);
-        }
+            if (over) d.box = over->box, d.has_box = true;
+        };
         // Multi items: every choice is drawn, the current one in its alt look. Free
         // buttons (the name-entry key rows) show their key cursor only while the row has
         // the focus: one cursor over the whole grid, pulsing like a focused button.
         const bool free_row = s.multi && is_free_row(s);
         int ch = s.multi && (!free_row || (is_focus && is_top)) ? choice(s.flow->name) : -1;
+        const bool glow_child =
+            ch >= 0 && size_t(ch) < s.children.size() && s.children[size_t(ch)] && !s.children[size_t(ch)]->alt.empty();
+        if (fb && feedback_ == 0x40 && !glow_child) glow(e, nullptr);
         for (int c = 0; c < int(s.children.size()); ++c) {
             const Element* ce = s.children[size_t(c)];
             if (!ce) continue;
             if (c == ch && !ce->alt.empty()) {
                 const Element& alt = ce->alt[0];
-                highlight(*ce, alt, fade_alpha(alt, lv.built));
+                const ElementDraw& hd = highlight(*ce, alt, fade_alpha(alt, lv.built));
+                if (fb && feedback_ == 0x40) {
+                    const ElementDraw over = hd; // (push may grow the list)
+                    glow(*ce, &over);
+                }
                 if (free_row && focus_mode(*ce) == 2) { // the normal look over it: the pulse
                     ElementDraw& d = push(scene, ce, fade_alpha(*ce, lv.built) * 2.0f * (0.5f - pulse));
                     d.z = zbase + ce->z + 0.0001f;

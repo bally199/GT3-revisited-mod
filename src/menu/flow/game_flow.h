@@ -8,6 +8,10 @@
 // (course / class / car selection) are reproduced as simple carousels over
 // the pages' own "hidden" art.
 //
+// A Gran Turismo Concept disc starts in that game's front end instead (menu/concept.mbl: its
+// title, main menu and set-up pages; concept_flow.cpp, the Concept spec), which shares the
+// arcade pickers.
+//
 // SDL-free and frame based like MenuController.
 
 #include "menu/flow/game_hooks.h"
@@ -20,6 +24,7 @@
 #include "menu/flow/theater_page.h"
 #include "race/custom_music.h"
 
+#include <future>
 #include <map>
 #include <memory>
 #include <optional>
@@ -62,10 +67,19 @@ int race_page_focus(RacePageHook hook, std::string_view code, int race_type);
 
 class GameFlow {
 public:
+    // The disc says which game it is (disc/region.h, GameKind, through the reader).
     GameFlow(FileReader reader, std::string lang);
 
-    // Boot: the title menu, focus on the first item.
+    // Boot: the title menu, focus on the first item (Concept: its title page ar/push_start).
     void start();
+    // Gran Turismo Concept's front end runs (the disc is one).
+    bool concept_game() const { return concept_; }
+    // The course chosen on the arcade set-up pages so far ("" before the course page).
+    const std::string& chosen_course() const { return course_; }
+    // The title page is up and takes input (GT3's "root", Concept's "ar/push_start").
+    bool on_title_page() const;
+    // The arcade set-up pages' control is open (GT3's arcade, Concept's own): the car pages' 3D car.
+    bool arcade_pages() const { return control_ == "arcade" || control_ == "concept"; }
     // Starts directly in another control (e.g. "setting" / "root": the car
     // settings menu opened from a race's quick menu). exited() turns true when
     // that control is left from its top page.
@@ -103,6 +117,8 @@ public:
     std::function<float(const std::string& font, const std::string& text)> measure_text;
     std::vector<std::string> take_sounds();
     std::optional<GameRequest> take_request();
+    // The request the running transition ends in (request_race), before take_request hands it on.
+    const std::optional<GameRequest>& pending_request() const { return pending_request_; }
     // Menu background music change: a music.inf sequence name, or "" to stop.
     std::optional<std::string> take_music();
     // The Options music list's preview (menus §10.1, after take_music): a race song's track
@@ -123,6 +139,9 @@ public:
     // draws the transition instead of the menu.
     bool switching() const { return switch_frames_ > 0; }
     int switch_frames_left() const { return switch_frames_; }
+    // The next tick() ends the switch (and loads what follows): the picture drawn now stays
+    // on screen while it does.
+    bool switch_due() const { return switch_frames_ == 1; }
     // Gameplay started by a request has returned: reopen the menu.
     void game_finished();
     bool waiting_for_game() const { return waiting_game_; }
@@ -177,8 +196,9 @@ public:
         int age = 0;             // frames since the current entry's art appeared (24-frame fade-in)
         int rest = 0;            // frames since the last move (background movie after 6)
         int frames = 0;          // frames since the page opened (breadcrumb slide-in)
-        // Car page steps: 1 car and paint, 2 AUTOMATIC / MANUAL, 3 RACING / DRIFT. The page
-        // springs up (oy, screen px) so the step's button row sits in the cross band.
+        // Car page steps: 1 car and paint, 2 AUTOMATIC / MANUAL, 3 RACING / DRIFT, 4 (Concept)
+        // the driving assist. The page springs up (oy, screen px) so the step's button row sits
+        // in the cross band.
         int step = 1;
         float oy = 0, oy_v = 0;
         float strip_alpha = 1;
@@ -198,18 +218,22 @@ public:
     // The Options music list page (option page "music/music"), while it is open.
     const MusicListPage* music_list() const { return music_page_.is_open() ? &music_page_ : nullptr; }
     int car_paint() const { return car_paint_; }
+    // Concept (concept_flow.cpp): the level page's Ace button is shown (L1 + R1 were held on it
+    // since the game started), the level and category chosen last, the lead-car choice.
+    bool concept_ace_shown() const { return concept_ace_; }
+    int concept_level() const { return difficulty_; }
     // Player 2's pad (2 Player Battle car page), set before tick().
     void set_player2_keys(MenuKeys held) { held2_ = held; }
     // 2 Player car page (ar/select_car_2p): each player's selection, run on its own pad.
     // States: 2 class row, 4 car + paint, 6 AT / MT,
-    // 8 RACING / DRIFT, 9 ready.
+    // 8 RACING / DRIFT, 9 ready; 10 Concept's driving assist (in place of 8).
     struct TwoPlayer {
         int state = 2;
         int cls = 0;                      // index into `classes`
         std::vector<std::string> cars;    // the chosen class's open cars
-        int car = 0, paint = 0, transmission = 0, tire_mode = 0;
+        int car = 0, paint = 0, transmission = 0, tire_mode = 0, assist = 0;
         int age = 0;                      // frames since the current car / class appeared
-        float scroll = 0, pulse = 1;      // the row's mini cursor
+        float scroll = 0, pulse = 1;      // the row's MiniCursor
         float paint_pos = 0;
         MenuKeys prev = 0;                // key repeat
         int repeat = 0;
@@ -221,15 +245,60 @@ public:
     void debug_open(const std::string& set, const std::string& page) { open_control(set, page, -1); }
 
 private:
+    struct Target {
+        std::string set, page;
+        int focus = -1;
+    };
     std::vector<ElementDraw> draw_list_impl() const;
     MenuSet& load_set(const std::string& name);
     void switch_control(const std::string& set, const std::string& page, int focus);
     void open_control(const std::string& set, const std::string& page, int focus);
     void handle(const MenuEvent& e);
     void handle_gt(const MenuEvent& e);
+    // The GT-mode hooks' on_event (when set): its log lines are logged and the sound effects
+    // it started are played on this frame. Returns whether it consumed the event.
+    bool gt_hook_event(const MenuEvent& e);
     void handle_arcade(const MenuEvent& e);
     void handle_option(const MenuEvent& e);
     void handle_language(const MenuEvent& e);
+    // The arcade pickers' Confirm (the car page's steps, a refused entry, the choice kept): true
+    // when the page is done and the sequence goes on. Their Cancel: true when it only stepped
+    // back on the page.
+    bool picker_confirm(const std::string& page);
+    bool picker_cancel(const std::string& page);
+    // The car page's steps after the car (Carousel::step values), in order.
+    std::vector<int> car_steps() const;
+    void car_step_draws(std::vector<ElementDraw>& out, const MenuSet::PageRef& ref, const Layer* hidden) const;
+    void car_gauge_draws(std::vector<ElementDraw>& out, const Layer* hidden, const std::string& id) const;
+    // The title page (and where its commands come back to), the Replay Theater page.
+    Target title_target() const;
+    Target theater_target(int focus) const;
+    int title_focus_for(std::string_view command) const;
+    const char* arcade_set() const { return concept_ ? "concept" : "arcade"; }
+    // --- Concept (concept_flow.cpp) ---
+    void handle_concept(const MenuEvent& e);
+    void concept_choose_game(const MenuEvent& e);
+    void concept_start_race();
+    void concept_tick();
+    void concept_draws(std::vector<ElementDraw>& out) const;
+    std::string concept_page(const char* base) const; // "<base>2" when the release's set has it
+    std::string concept_movie(const std::string& page) const;
+    bool concept_ = false;
+    bool concept_ace_ = false;   // the Ace level is shown (not saved; cleared with every start)
+    bool concept_lead_ = false;  // Course License: with the pace car (the status member starts clear, M)
+    int concept_test_ = 0;       // the license test chosen last
+    int concept_category_ = 0;   // the category chosen last (the category page's item index)
+    int concept_pod_ = 0;        // the pod race is being set up: 1 one player, 2 two (0: not)
+    // Game Status (concept §5.9): the map's scroll (the focused button's centre from the screen's centre, smoothed), the
+    // prize key the show room shows, the item the page opens on, the page's frames.
+    float concept_map_x_ = 0, concept_map_y_ = 0;
+    bool concept_map_set_ = false;
+    std::string concept_show_key_, concept_status_item_;
+    u32 concept_status_frames_ = 0;
+    bool concept_map_target(float& x, float& y) const;
+    MenuKeys concept_map_input(MenuKeys held);
+    MenuKeys concept_map_prev_ = 0;
+    int assist_ = 0;             // the car page's driving assist choice (0..2)
     void arcade_step(int step);
     void arcade_back();
     void arcade_start_race();
@@ -238,6 +307,11 @@ private:
     // neighbour behind the move).
     void animate_carousel(int move, int prev = -1);
     int carousel_icon_at(float x, float y) const; // the strip icon under a point, or -1
+    // The strip's window when its icons are wider than it (they scroll and are cut at its ends), else false.
+    bool carousel_strip_window(SDL_FRect& window) const;
+    // A strip entry's icon: "<image>_mini"; Concept's course page outside Single Race has the small "<image>_mini1"
+    // (no place badge), as the original's Free Run and 2P Battle.
+    std::string strip_icon(const std::string& id) const;
     std::vector<std::string> carousel_parts(const std::string& id) const; // the entry's art (moves with the cross)
     // The hidden picture of a car page entry (GtModeHooks::arcade_image; a label that
     // starts with a digit is named "_<label>" in the layout), else the id itself.
@@ -246,10 +320,6 @@ private:
     void request_race(GameRequest r);
     // The save page (control "memorycard", page file_operation; save_page.h): when it
     // ends the flow switches to `ok` after a load / save, else to `back`.
-    struct Target {
-        std::string set, page;
-        int focus = -1;
-    };
     void open_save_page(SavePage::Mode m, Target back, Target ok, bool transition, std::string title = {});
     void switch_control_now(const Target& t);
     void log(std::string msg);
@@ -384,10 +454,24 @@ private:
     int idle_frames_ = 0;
     bool in_attract_ = false;
     int attract_demos_ = 0;
+    std::vector<std::string> attract_steps_; // Concept's sequence ("" = a demo race, else a movie), and the step running
+    size_t attract_step_ = 0;
+    void run_attract_step();
     bool attract_movie_ = false;
     void start_attract_demo();
     bool show_presentation();  // opens the next one; false when none
     void after_game();         // presentations, then the next round or the menu
+
+    // The next control's layouts (the pmbs its page and import page draw from), read and decoded on a
+    // thread while the Fadeout runs. Its last frame waits for them and hands them to the set, where the
+    // layout patches run. Last member: destroying the flow waits for the thread before anything else.
+    struct Prepared {
+        std::string set;
+        std::vector<std::pair<int, std::unique_ptr<MenuScene>>> scenes;
+    };
+    std::future<Prepared> prepare_;
+    void prepare(const std::string& set, const std::string& page);
+    void take_prepared();
 };
 
 } // namespace gt3r::menu::flow

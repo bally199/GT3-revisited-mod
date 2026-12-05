@@ -31,6 +31,8 @@ std::string prize_reason(const std::string& set) {
     if (set == "achieve_complete") return "achieve100";
     if (set.rfind("gtmode_", 0) == 0) return set;
     if (set.rfind("E", 0) == 0) return "enduro_win";
+    // A mod event's one-race roulette (its race code; gt_mode.cpp GtData::load): the race won.
+    if (!set.empty() && set[0] == data::kModEventPrefix && set.compare(set.size() - 5, 5, "_0500") != 0) return "solo_race_clear";
     if (set.size() > 5 && set.compare(set.size() - 5, 5, "_0000") == 0) return "solo_race_clear";
     return "championship_win";
 }
@@ -75,15 +77,24 @@ void prepare_request(GameRequest& r) {
         if (ch.active()) {
             r.race_code = ch.races[size_t(ch.next)];
             r.opponents = ch.entrants;
+            // The paints the field raced in its first round; that round's: its pool entries' (gt_mode §20.4).
+            r.opponent_paints = !ch.paints.empty() ? ch.paints : gt.pool_paints(ch.races[size_t(ch.next)], ch.entrants);
             r.champ_round = ch.next + 1;
             r.champ_rounds = int(ch.races.size());
             r.champ_last = r.champ_round == r.champ_rounds;
             r.champ_points = ch.points;
+            r.champ_table = gt.points_table(r.race_code);
         } else {
             r.race_code = s->race_code;
-            r.opponents = gt.pick_opponents(r.race_code);
+            r.opponents = gt.pick_opponents(r.race_code, race_info_random(), &r.opponent_paints);
         }
         r.event = r.race_code;
+        // A mod event race's own grid (data::ModEventRace::grid, place): its cars as listed, the player on its place.
+        if (const data::ModEvent* me = gt.db().mod_event(r.race_code))
+            if (const data::ModEventRace* mr = me->race_of(r.race_code)) {
+                r.listed_grid = mr->grid == 1;
+                r.player_slot = mr->place > 0 ? std::min(mr->place - 1, int(r.opponents.size())) : -1;
+            }
         fill_car(r, gt);
         fill_condition(r, gt, gt.state().ride_car());
     } else if (r.mode == "go_license") {
@@ -129,6 +140,10 @@ std::vector<std::string> on_result(const GameResult& r) {
         // from the championship (its prize page has been shown); retiring ends the championship,
         // and so does leaving a round's pre-race menu (its only way out is that EXIT).
         if (gt.state().championship.active()) {
+            // The field keeps the paints its first round drew (also a save from before they were kept: its next round's).
+            Championship& ch = gt.state().championship;
+            if (ch.paints.size() != ch.entrants.size() && r.opponent_paints.size() == ch.entrants.size())
+                ch.paints = r.opponent_paints;
             if (r.started) {
                 // Finishing order as entrant indices (0 = the player, i + 1 = opponent i).
                 std::vector<int> order;
@@ -172,7 +187,7 @@ std::vector<std::string> on_result(const GameResult& r) {
     // nothing is recorded from the result.)
     // Endings (gt_mode §10), checked whenever the result opened the prize-car check (a race
     // won, a championship won on points whatever its last round's place, a licence all gold;
-    // after the car_get check): Beginner league complete -> the short ending, then
+    // fn_0013F508 after the car_get check): Beginner league complete -> the short ending, then
     // Amateur or Professional complete -> the long ending, each once; both can play.
     if (a.prize_check) {
         GameState& st = gt.state();

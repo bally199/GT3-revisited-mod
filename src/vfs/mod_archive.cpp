@@ -77,6 +77,62 @@ std::string normalize_entry_name(std::string name) {
 
 std::string mb(u64 bytes) { return std::to_string((bytes + (1u << 20) - 1) >> 20) + " MB"; }
 
+// Well-formed UTF-8: shortest forms, no surrogates, nothing above U+10FFFF.
+bool valid_utf8(std::string_view s) {
+    for (size_t i = 0; i < s.size();) {
+        const u8 c = u8(s[i]);
+        if (c < 0x80) {
+            ++i;
+            continue;
+        }
+        size_t n;
+        u32 cp;
+        if (c >= 0xC2 && c <= 0xDF) n = 1, cp = c & 0x1F;
+        else if (c >= 0xE0 && c <= 0xEF) n = 2, cp = c & 0x0F;
+        else if (c >= 0xF0 && c <= 0xF4) n = 3, cp = c & 0x07;
+        else return false;
+        if (s.size() - i <= n) return false;
+        for (size_t k = 1; k <= n; ++k) {
+            const u8 t = u8(s[i + k]);
+            if ((t & 0xC0) != 0x80) return false;
+            cp = cp << 6 | (t & 0x3F);
+        }
+        if ((n == 2 && cp < 0x800) || (n == 3 && cp < 0x10000) || cp > 0x10FFFF || (cp >= 0xD800 && cp <= 0xDFFF)) return false;
+        i += n + 1;
+    }
+    return true;
+}
+
+void append_utf8(std::string& out, u32 cp) {
+    if (cp < 0x80) {
+        out += char(cp);
+    } else if (cp < 0x800) {
+        out += char(0xC0 | cp >> 6), out += char(0x80 | (cp & 0x3F));
+    } else {
+        out += char(0xE0 | cp >> 12), out += char(0x80 | ((cp >> 6) & 0x3F)), out += char(0x80 | (cp & 0x3F));
+    }
+}
+
+// Code page 437, the encoding of names a .zip does not mark as UTF-8 (what Windows' own
+// compressed folders and older archivers write): its upper half as Unicode.
+constexpr u16 kCp437High[128] = {
+    0x00C7, 0x00FC, 0x00E9, 0x00E2, 0x00E4, 0x00E0, 0x00E5, 0x00E7, 0x00EA, 0x00EB, 0x00E8, 0x00EF, 0x00EE, 0x00EC, 0x00C4, 0x00C5,
+    0x00C9, 0x00E6, 0x00C6, 0x00F4, 0x00F6, 0x00F2, 0x00FB, 0x00F9, 0x00FF, 0x00D6, 0x00DC, 0x00A2, 0x00A3, 0x00A5, 0x20A7, 0x0192,
+    0x00E1, 0x00ED, 0x00F3, 0x00FA, 0x00F1, 0x00D1, 0x00AA, 0x00BA, 0x00BF, 0x2310, 0x00AC, 0x00BD, 0x00BC, 0x00A1, 0x00AB, 0x00BB,
+    0x2591, 0x2592, 0x2593, 0x2502, 0x2524, 0x2561, 0x2562, 0x2556, 0x2555, 0x2563, 0x2551, 0x2557, 0x255D, 0x255C, 0x255B, 0x2510,
+    0x2514, 0x2534, 0x252C, 0x251C, 0x2500, 0x253C, 0x255E, 0x255F, 0x255A, 0x2554, 0x2569, 0x2566, 0x2560, 0x2550, 0x256C, 0x2567,
+    0x2568, 0x2564, 0x2565, 0x2559, 0x2558, 0x2552, 0x2553, 0x256B, 0x256A, 0x2518, 0x250C, 0x2588, 0x2584, 0x258C, 0x2590, 0x2580,
+    0x03B1, 0x00DF, 0x0393, 0x03C0, 0x03A3, 0x03C3, 0x00B5, 0x03C4, 0x03A6, 0x0398, 0x03A9, 0x03B4, 0x221E, 0x03C6, 0x03B5, 0x2229,
+    0x2261, 0x00B1, 0x2265, 0x2264, 0x2320, 0x2321, 0x00F7, 0x2248, 0x00B0, 0x2219, 0x00B7, 0x221A, 0x207F, 0x00B2, 0x25A0, 0x00A0,
+};
+
+std::string cp437_to_utf8(std::string_view s) {
+    std::string out;
+    out.reserve(s.size() * 2);
+    for (char c : s) append_utf8(out, u8(c) < 0x80 ? u8(c) : kCp437High[u8(c) - 0x80]);
+    return out;
+}
+
 } // namespace
 
 // --- ZipArchive ---
@@ -149,6 +205,7 @@ bool ZipArchive::parse(std::string* error) {
         en.local_offset = le32(h + 42);
         if (cd.size() - p - 46 < name_len + extra_len + comment_len) return fail(error, "damaged .zip file");
         en.name.assign(reinterpret_cast<const char*>(h + 46), name_len);
+        std::optional<std::string> unicode_name;
         // ZIP64 sizes and offset: present for each field that reads 0xFFFFFFFF, in this order.
         for (size_t x = 46 + name_len, end = x + extra_len; x + 4 <= end;) {
             const u16 id = le16(h + x), len = le16(h + x + 2);
@@ -158,8 +215,16 @@ bool ZipArchive::parse(std::string* error) {
                 for (u64* v : {&en.size, &en.compressed, &en.local_offset})
                     if (*v == 0xFFFFFFFF && q + 8 <= x + 4 + len) *v = le64(h + q), q += 8;
             }
+            // Info-ZIP Unicode Path: version 1, the CRC-32 of the stored name it stands for, the name in UTF-8.
+            if (id == 0x7075 && len >= 5 && h[x + 4] == 1 &&
+                le32(h + x + 5) == u32(crc32(crc32(0, nullptr, 0), h + 46, uInt(name_len))))
+                unicode_name.emplace(reinterpret_cast<const char*>(h + x + 9), len - 5);
             x += 4 + len;
         }
+        // Names are UTF-8 when general purpose bit 11 says so, else code page 437; a UTF-8 Unicode Path stands in for either.
+        // (A name that still is not UTF-8 is refused by safe_archive_path.)
+        if (unicode_name && valid_utf8(*unicode_name)) en.name = std::move(*unicode_name);
+        else if (!(en.flags & (1u << 11)) && !valid_utf8(en.name)) en.name = cp437_to_utf8(en.name);
         // Unix (3) and macOS (19) archivers keep the file mode in the high attribute bits.
         const u8 host = u8(made_by >> 8);
         en.symlink = (host == 3 || host == 19) && ((attributes >> 16) & 0170000) == 0120000;
@@ -272,7 +337,7 @@ std::string mod_id_from(std::string_view s) {
 }
 
 bool safe_archive_path(std::string_view path) {
-    if (path.empty() || path.size() > 1024 || path[0] == '/') return false;
+    if (path.empty() || path.size() > 1024 || path[0] == '/' || !valid_utf8(path)) return false;
     for (char c : path)
         if (static_cast<unsigned char>(c) < 0x20 || c == 0x7F || c == ':' || c == '\\') return false;
     if (path.back() == '/') path.remove_suffix(1);
@@ -287,8 +352,8 @@ bool safe_archive_path(std::string_view path) {
     return true;
 }
 
-std::optional<ModArchivePlan> plan_mod_install(const ZipArchive& zip, std::string_view archive_name,
-                                               const std::string& mods_dir, std::string* error) {
+static std::optional<ModArchivePlan> plan_unguarded(const ZipArchive& zip, std::string_view archive_name, const std::string& mods_dir,
+                                                    std::string* error) {
     using Entry = ZipArchive::Entry;
     std::vector<const Entry*> files;
     for (const Entry& e : zip.entries()) {
@@ -309,14 +374,41 @@ std::optional<ModArchivePlan> plan_mod_install(const ZipArchive& zip, std::strin
     std::sort(found.begin(), found.end(),
               [](const std::string& a, const std::string& b) { return a.size() != b.size() ? a.size() < b.size() : a < b; });
     std::vector<std::string> roots;
+    std::set<std::string> packs; // (PCSX2 texture packs: only their replacements/ is installed, not dumps/ beside it)
     for (const std::string& d : found)
         if (std::none_of(roots.begin(), roots.end(), [&](const std::string& r) { return starts_with(d, r); }))
             roots.push_back(d);
+    // No mod.ini, a copy of PCSX2's textures folder (at the top or in the only top folder): each
+    // textures/<serial>/ that holds a replacements/ folder is a mod, named after the serial. In the only top folder,
+    // a <serial>/ holding replacements/ is one too.
+    if (roots.empty()) {
+        std::set<std::string> tops;
+        for (const Entry* e : files)
+            if (size_t slash = e->name.find('/'); slash != std::string::npos) tops.insert(e->name.substr(0, slash + 1));
+        auto pcsx2_packs = [&](const std::string& prefix) {
+            std::set<std::string> found_packs;
+            auto add = [&](const std::string& in) { // (in/<serial>/replacements/)
+                for (const Entry* e : files) {
+                    if (!starts_with(e->name, in)) continue;
+                    const size_t slash = e->name.find('/', in.size());
+                    if (slash == std::string::npos || slash == in.size()) continue;
+                    if (starts_with(std::string_view(e->name).substr(slash + 1), "replacements/"))
+                        found_packs.insert(e->name.substr(0, slash + 1));
+                }
+            };
+            add(prefix + "textures/");
+            if (!prefix.empty()) add(prefix);
+            return found_packs;
+        };
+        packs = pcsx2_packs("");
+        if (packs.empty() && tops.size() == 1) packs = pcsx2_packs(*tops.begin());
+        roots.assign(packs.begin(), packs.end());
+    }
     // No mod.ini: the top level, or the only top folder, when it has a mod's folders.
     if (roots.empty()) {
         auto has_mod_folders = [&](const std::string& prefix) {
             for (const Entry* e : files)
-                for (const char* sub : {"files/", "cars/", "makers/"})
+                for (const char* sub : {"files/", "cars/", "makers/", "events/", "textures/", "liveries/", "wheels/", "replacements/"})
                     if (starts_with(e->name, prefix + sub)) return true;
             return false;
         };
@@ -337,7 +429,8 @@ std::optional<ModArchivePlan> plan_mod_install(const ZipArchive& zip, std::strin
         ArchiveMod m;
         m.prefix = prefix;
         for (const Entry* e : files)
-            if (e->name.size() > prefix.size() && starts_with(e->name, prefix)) {
+            if (e->name.size() > prefix.size() && starts_with(e->name, prefix) &&
+                (!packs.count(prefix) || starts_with(e->name, prefix + "replacements/"))) {
                 m.files.push_back(e);
                 m.bytes += e->size;
                 if (to_lower(e->name.substr(prefix.size())) == "mod.ini") {
@@ -378,8 +471,8 @@ std::optional<ModArchivePlan> plan_mod_install(const ZipArchive& zip, std::strin
 
 // --- installing and removing ---
 
-bool install_mod_archive(const ZipArchive& zip, const ModArchivePlan& plan, const std::string& mods_dir,
-                         const std::string& staging_dir, ModInstallProgress* progress, std::string* error) {
+static bool install_unguarded(const ZipArchive& zip, const ModArchivePlan& plan, const std::string& mods_dir,
+                              const std::string& staging_dir, ModInstallProgress* progress, std::string* error) {
     std::error_code ec;
     const fs::path staging = fs_path(staging_dir), mods = fs_path(mods_dir);
     fs::remove_all(staging, ec); // what an earlier attempt left
@@ -445,6 +538,95 @@ bool install_mod_archive(const ZipArchive& zip, const ModArchivePlan& plan, cons
                  (unsigned long long)m.bytes, had ? ", replacing the installed one" : "");
     }
     return true;
+}
+
+// Both run on a job's own thread, where an error thrown and not caught (a path the system cannot make, out of memory)
+// would close the program: each ends with the error's message instead.
+std::optional<ModArchivePlan> plan_mod_install(const ZipArchive& zip, std::string_view archive_name,
+                                               const std::string& mods_dir, std::string* error) {
+    try {
+        return plan_unguarded(zip, archive_name, mods_dir, error);
+    } catch (const std::exception& e) {
+        fail(error, std::string("cannot read the archive: ") + e.what());
+    } catch (...) {
+        fail(error, "cannot read the archive");
+    }
+    return std::nullopt;
+}
+
+bool install_mod_archive(const ZipArchive& zip, const ModArchivePlan& plan, const std::string& mods_dir,
+                         const std::string& staging_dir, ModInstallProgress* progress, std::string* error) {
+    try {
+        return install_unguarded(zip, plan, mods_dir, staging_dir, progress, error);
+    } catch (const std::exception& e) {
+        return fail(error, std::string("cannot unpack the archive: ") + e.what());
+    } catch (...) {
+        return fail(error, "cannot unpack the archive");
+    }
+}
+
+Bytes write_zip(const std::vector<std::pair<std::string, Bytes>>& files) {
+    Bytes out, central;
+    auto put16 = [](Bytes& b, u16 v) { b.push_back(u8(v)), b.push_back(u8(v >> 8)); };
+    auto put32 = [&](Bytes& b, u32 v) { put16(b, u16(v)), put16(b, u16(v >> 16)); };
+    constexpr u16 kVersion = 20, kStored = 0, kDeflate = 8, kUtf8 = 1u << 11;
+    constexpr u16 kDosTime = 0, kDosDate = (1 << 5) | 1; // 1980-01-01 00:00 (no clock in the file: the same bytes each time)
+    u16 count = 0;
+    for (const auto& [name, data] : files) {
+        const u32 crc = u32(crc32(crc32(0, nullptr, 0), data.data(), uInt(data.size())));
+        // Raw Deflate, kept only when it is smaller.
+        Bytes packed(compressBound(uLong(data.size())) + 64);
+        z_stream zs{};
+        u16 method = kStored;
+        if (deflateInit2(&zs, Z_BEST_COMPRESSION, Z_DEFLATED, -MAX_WBITS, 8, Z_DEFAULT_STRATEGY) == Z_OK) {
+            zs.next_in = const_cast<Bytef*>(data.data());
+            zs.avail_in = uInt(data.size());
+            zs.next_out = packed.data();
+            zs.avail_out = uInt(packed.size());
+            if (deflate(&zs, Z_FINISH) == Z_STREAM_END && zs.total_out < data.size()) {
+                packed.resize(zs.total_out);
+                method = kDeflate;
+            }
+            deflateEnd(&zs);
+        }
+        const Bytes& body = method == kDeflate ? packed : data;
+        const u32 offset = u32(out.size());
+        auto header = [&](Bytes& b, bool central_entry) {
+            put32(b, central_entry ? 0x02014b50u : 0x04034b50u);
+            if (central_entry) put16(b, kVersion);
+            put16(b, kVersion);
+            put16(b, kUtf8);
+            put16(b, method);
+            put16(b, kDosTime);
+            put16(b, kDosDate);
+            put32(b, crc);
+            put32(b, u32(body.size()));
+            put32(b, u32(data.size()));
+            put16(b, u16(name.size()));
+            put16(b, 0); // extra
+            if (central_entry) {
+                put16(b, 0); // comment
+                put16(b, 0); // disk
+                put16(b, 0); // internal attributes
+                put32(b, 0); // external attributes
+                put32(b, offset);
+            }
+            b.insert(b.end(), name.begin(), name.end());
+        };
+        header(out, false);
+        out.insert(out.end(), body.begin(), body.end());
+        header(central, true);
+        ++count;
+    }
+    const u32 cd_offset = u32(out.size()), cd_size = u32(central.size());
+    out.insert(out.end(), central.begin(), central.end());
+    put32(out, 0x06054b50u);
+    put16(out, 0), put16(out, 0);
+    put16(out, count), put16(out, count);
+    put32(out, cd_size);
+    put32(out, cd_offset);
+    put16(out, 0);
+    return out;
 }
 
 bool remove_mod_folder(const std::string& mods_dir, const std::string& id, std::string* error) {

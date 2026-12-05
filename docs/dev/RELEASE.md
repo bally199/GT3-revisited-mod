@@ -1,0 +1,87 @@
+# Releasing
+
+The CI on `master` builds every platform; a version tag's run drafts the GitHub
+Release. A release needs the project's relay (online play and the update check read
+its versions file) and the Android release key in the repository's secrets
+(`ANDROID_KEYSTORE_BASE64`, `ANDROID_KEYSTORE_PASSWORD`); without the key the run
+builds no APKs. `<relay host>` below is the relay's SSH target.
+
+## Checklist
+
+1. **Version.** Bump `project(GT3Revisited VERSION x.y.z)` in `CMakeLists.txt`
+   (the game, the macOS bundle and Android's versionName / versionCode read it).
+   The minor version goes up only when online play between the old and the new
+   game breaks (physics, race rules, net messages); otherwise the patch version.
+2. **Verify locally.** Build and test on macOS, Windows and Linux; for anything
+   touching Android, a real device. Which tests: [TESTING.md](TESTING.md).
+3. **Merge** everything for the release into `master`; the tree must be clean.
+   Fixes go to `master` first.
+4. **Notes.** Write the version's notes in [docs/RELEASE_NOTES.md](../RELEASE_NOTES.md), under the
+   heading `# GT3 Revisited x.y.z` (newest first); the draft release takes that section
+   (`tools/release/release-notes.sh vx.y.z` prints it).
+5. **Commit and tag** the version on `master` (`git tag vx.y.z`), push the commit and the tag. There
+   is no need to wait for the commit's CI: the tag's run doesn't run the checks (desktop, Android,
+   iOS) again, and its job `checked` waits for the commit's push run to pass them. If that run
+   failed or was cancelled, `checked` fails and names it: re-run its failed jobs
+   (`gh run rerun <id> --failed`), then re-run `checked`; job `release` follows.
+6. **Relay first, if needed.** If the rendezvous protocol or the relay changed:
+   `tools/gt3r-relay/deploy.sh <relay host>` (keeps the versions file). Old games
+   are refused until they update, so do this together with publishing. If the relay's
+   `stats:` line changed, check the patterns in `tools/relay-monitoring/relay-health.py`
+   and re-run its `install.sh` ([relay monitoring](../../tools/relay-monitoring/README.md)).
+7. **Publish.** The tag's CI run drafts the GitHub Release (packages,
+   one stable-named file per platform, `SHA256SUMS`, attestations). Check that every platform's
+   stable asset is there (`gt3r-windows-x64.zip`, `gt3r-windows-x64-vr.zip`,
+   `gt3r-macos-arm64.zip`, `gt3r-linux-x86_64.tar.gz`, `gt3r-android.apk`,
+   `gt3r-quest.apk`; no APKs without the Android key), check the notes (GitHub's generated ones,
+   with a warning in the run, when RELEASE_NOTES.md has no section for the version), check that the draft's tag is `vx.y.z`, publish.
+8. **Announce on the relay.** Online play between versions is only safe when nothing
+   that both games compute changed (race rules, physics, net messages): when in doubt,
+   min_online = latest, as below.
+   `tools/gt3r-relay/set-versions.sh <relay host> x.y.z [min_online]`
+   (min_online defaults to latest, so older games must update to play online; pass
+   the release URL as the 4th argument if the versions file was ever lost).
+9. **Check.** A build of the new version with `GT3R_UPDATE_CHECK=1` and an
+   isolated data folder (`portable.ini`) logs "Update check: this is x.y.z;
+   latest x.y.z"; an older build shows the update dialog.
+
+## Nightly builds
+
+Every day the CI (`.github/workflows/build.yml`, jobs `nightly` and `nightly-release`)
+packages `master` for testers, as the prerelease **nightly**
+(`https://github.com/<owner>/<repo>/releases/tag/nightly`). Nothing to do by hand;
+**Actions → build → Run workflow** with *nightly* makes one at once.
+
+- **When.** Scheduled starts at 08:17, 09:47 and 11:17 UTC, because GitHub starts scheduled
+  runs late, or skips them, when it is busy. The first that runs makes the day's nightly
+  (about 15 minutes); the later ones do nothing, unless it failed, when they try again. A run
+  still going after 75 minutes is stuck: the next start cancels it and builds instead. The
+  package jobs stop after 60 minutes.
+- **Which commit.** The newest `master` commit whose push run of the workflow passed (its
+  tests ran there; the nightly run builds packages only) by 08:00 UTC that day, whenever the
+  run starts, so nightly.YYYYMMDD is master as of 08:00 UTC that day (a manual run: master as
+  of its start). A day when the nightly already holds that commit builds nothing.
+- **Failures.** A failed nightly opens the issue "Nightly build failed" (or comments on it);
+  the next nightly made closes it.
+- **Version.** `CMakeLists.txt`'s x.y.z, with the patch one higher once `vx.y.z` is tagged,
+  plus `-nightly.YYYYMMDD`: after 0.9.2 is released, 0.9.3-nightly.20261201
+  (`tools/release/nightly-version.sh` sets it in the CI checkout; never committed). The
+  game, the window, the log and Android's versionName show it. Android's versionCode is
+  that x.y.z's, so a nightly APK installs over the release before it, and the release
+  that matches its x.y.z installs over it.
+- **Files.** The packages under the releases' stable names, `SHA256SUMS` and attestations,
+  replaced only when every package job passed (one failure keeps the previous nightly
+  whole). The release is made again each night (same tag, same links), so its date is
+  the build's. The nightly builds on GitHub's runners only, never the self-hosted ones.
+  The tag `nightly` moves to the nightly's commit. Direct links:
+  `.../releases/download/nightly/<name>`. The notes list the commits since the newest
+  release.
+- **Updates.** A prerelease is never `.../releases/latest`, and the relay's versions file
+  names releases only, so released games are never told about a nightly. A nightly is
+  told about the release that passes its x.y.z, by the usual check: x.y.z-nightly counts
+  as older than x.y.z (docs/dev/ONLINE.md "Versions and updates"). It is not told about
+  newer nightlies.
+- **Online.** The relay sees x.y.z: a nightly plays with every game of its x.y, releases
+  and nightlies alike, and min_online applies to it as to a release. A change that breaks
+  online play between versions is the next x.y: bump the minor version in `CMakeLists.txt`
+  when it is merged, so nightlies carrying it race only one another.

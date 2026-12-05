@@ -1,5 +1,6 @@
 #include "race/results.h"
 
+#include "base/ee_float.h"
 #include "base/log.h"
 #include "formats/menu/mbl.h"
 #include "game/data/car_database.h"
@@ -46,6 +47,28 @@ void text(SDL_Renderer*, text::GameFonts& fonts, const Frame& f, float mx, float
     st.valign = v;
     if (game) g->draw_game(f.x(mx), f.y(my), s, st);
     else g->draw(f.x(mx), f.y(my), s, st);
+}
+
+// GS alpha in 0x80 units -> SDL's 0..255 (above 0x80 drawn as 0x80).
+u8 alpha_u8(int a128) { return u8(std::lround(255.0 * std::clamp(a128, 0, 0x80) / 128.0)); }
+
+// A wash in GT3's blend 0x42, the GS's (0 - Cs) x As + Cd: the colour times the alpha (0x80 units) is taken off the
+// frame, clamped at 0. It darkens the picture (to black where the colour is the larger) instead of mixing it toward
+// the colour. A renderer without the subtraction gets a black wash of the same alpha.
+void subtract_wash(SDL_Renderer* r, const SDL_FRect& dst, u8 cr, u8 cg, u8 cb, int alpha128) {
+    if (alpha128 <= 0) return;
+    static const SDL_BlendMode kSubtract =
+        SDL_ComposeCustomBlendMode(SDL_BLENDFACTOR_SRC_ALPHA, SDL_BLENDFACTOR_ONE, SDL_BLENDOPERATION_REV_SUBTRACT,
+                                   SDL_BLENDFACTOR_ZERO, SDL_BLENDFACTOR_ONE, SDL_BLENDOPERATION_ADD);
+    const u8 a = alpha_u8(alpha128);
+    if (SDL_SetRenderDrawBlendMode(r, kSubtract)) {
+        SDL_SetRenderDrawColor(r, cr, cg, cb, a);
+    } else {
+        SDL_SetRenderDrawBlendMode(r, SDL_BLENDMODE_BLEND);
+        SDL_SetRenderDrawColor(r, 0, 0, 0, a);
+    }
+    SDL_RenderFillRect(r, &dst);
+    SDL_SetRenderDrawBlendMode(r, SDL_BLENDMODE_BLEND);
 }
 
 // The element's box in menu units (pmb: x/y = bottom-left, y up) at a new top edge.
@@ -104,12 +127,81 @@ bool ResultsOverlay::load(const Vfs& vfs, SDL_Renderer* r, const std::string& la
     return true;
 }
 
-void ResultsOverlay::draw(SDL_Renderer* r, text::GameFonts& fonts, const std::vector<ResultRow>& rows, double t,
-                          const SDL_FRect& dst, std::vector<SDL_FRect>* icons) {
+// --- Championship pages ----------------------------------------------------------------
+
+int championship_points(int place, std::span<const int> table) {
+    static constexpr int kPoints[6] = {10, 6, 4, 3, 2, 1};
+    if (!table.empty()) return place >= 0 && size_t(place) < table.size() ? table[size_t(place)] : 0;
+    return place >= 0 && place < 6 ? kPoints[place] : 0;
+}
+
+std::string result_points_text(char sign, int points, std::string_view lang) {
+    std::string s = std::string(1, sign) + std::to_string(points);
+    if (lang == "JP") return s + " pt";
+    return s + (points < 2 ? "pt" : "pts");
+}
+
+std::vector<size_t> total_points_order(std::span<const int> before, std::vector<int>& totals, std::span<const int> table) {
+    totals.assign(before.size(), 0);
+    std::vector<size_t> order;
+    for (size_t i = 0; i < before.size(); ++i) {
+        totals[i] = before[i] + championship_points(int(i), table);
+        // After every row with at least as many points: a tie stays in finishing order.
+        size_t at = 0;
+        while (at < order.size() && totals[order[at]] >= totals[i]) ++at;
+        order.insert(order.begin() + std::ptrdiff_t(at), i);
+    }
+    return order;
+}
+
+void ResultPanelFlow::reset(bool championship) {
+    *this = ResultPanelFlow{};
+    championship_ = championship;
+    timer_ = championship ? 10.0 : 15.0;
+}
+
+bool ResultPanelFlow::update(double now, size_t rows, bool all_done, bool confirm) {
+    const double dt = std::max(0.0, now - last_);
+    last_ = now;
+    all_done_ = all_done_ || all_done;
+    if (close_start_ >= 0) {
+        if (now - close_start_ < kFadeOut) return false;
+        // The fade-out is done: the next page opens at once, its window's clock from 0.
+        page_ = page_ == ResultPage::Results ? ResultPage::Points : ResultPage::TotalPoints;
+        page_start_ = now;
+        close_start_ = -1;
+        timer_ = page_ == ResultPage::Points ? 10.0 : 15.0;
+        if (page_ == ResultPage::TotalPoints) all_done_ = true;
+        return false;
+    }
+    const double delay = page_ == ResultPage::Results ? kResultsDelay : 0.0;
+    if (now - page_start_ <= ResultsOverlay::fully_shown_time(rows, delay)) return false;
+    if (all_done_) timer_ -= dt;
+    if (!confirm && timer_ >= 0) return false;
+    if (!championship_ || page_ == ResultPage::TotalPoints) return true;
+    close_start_ = now;
+    return false;
+}
+
+ResultPanelView ResultPanelFlow::view(double now) const {
+    ResultPanelView v;
+    v.page = page_;
+    v.t = now - page_start_;
+    v.delay = page_ == ResultPage::Results ? kResultsDelay : 0.0;
+    if (close_start_ >= 0) v.alpha = float(std::clamp(1.0 - (now - close_start_) / kFadeOut, 0.0, 1.0));
+    return v;
+}
+
+void ResultsOverlay::draw(SDL_Renderer* r, text::GameFonts& fonts, const std::vector<ResultRow>& rows,
+                          const ResultPanelView& view, const SDL_FRect& dst, std::vector<SDL_FRect>* icons) {
     if (icons) icons->assign(rows.size(), SDL_FRect{0, 0, 0, 0});
-    if (!scene_ || t < 5.0 || scene_->file().pages.empty()) return;
+    const double t = view.t - view.delay; // seconds since the title bar's start
+    if (!scene_ || t < 0 || view.alpha <= 0 || scene_->file().pages.empty()) return;
     const menu::Page& page = scene_->file().pages[0];
-    const menu::Element* title = find(page, "b_title_result");
+    const char* title_name = view.page == ResultPage::Points        ? "b_title_point"
+                             : view.page == ResultPage::TotalPoints ? "b_title_total_point"
+                                                                    : "b_title_result";
+    const menu::Element* title = find(page, title_name);
     const menu::Element* bar = find(page, "b_bar");
     const menu::Element* strip = find(page, "z_8_black1");
     const menu::Element* term = find(page, "b_term");
@@ -117,7 +209,15 @@ void ResultsOverlay::draw(SDL_Renderer* r, text::GameFonts& fonts, const std::ve
     const menu::Element* seiko = find(page, "z9_seiko");
     if (!title || !bar) return;
     Frame f{dst};
-    size_t n = rows.size();
+    // The rows shown (GT3's races have 6 cars, room for kShownRows): a bigger field's first kShownRows - 1 and the player's
+    // row, each with its own place.
+    std::vector<size_t> shown;
+    for (size_t i = 0; i < rows.size() && shown.size() < kShownRows; ++i) shown.push_back(i);
+    if (rows.size() > kShownRows) {
+        const auto mine = std::find_if(rows.begin(), rows.end(), [](const ResultRow& w) { return w.player; });
+        if (mine != rows.end() && size_t(mine - rows.begin()) >= kShownRows) shown.back() = size_t(mine - rows.begin());
+    }
+    size_t n = shown.size();
     // Bars: title (52 high) at y 44, then the rows and the term bar unroll downwards: each
     // bar's centre approaches (hPrev + hOwn) / 2 below the previous one by 0.19 per frame.
     // Without per-frame state we evaluate the closed form of that approach.
@@ -135,18 +235,18 @@ void ResultsOverlay::draw(SDL_Renderer* r, text::GameFonts& fonts, const std::ve
         d.element = e;
         d.has_box = true;
         d.box = box_at_top(*e, y_top);
-        d.alpha = alpha;
+        d.alpha = alpha * view.alpha;
         d.has_clip = true;
         d.clip = {0, 0, kMenuW, kMenuH - clip_top}; // nothing above the previous bar's centre line
         list.push_back(d);
     };
-    float title_alpha = fade(t - 5.0, 2.0);
+    float title_alpha = fade(t, 2.0);
     add(title, title_top, title_alpha, 0);
     float prev_centre = title_top + title->h / 2, prev_h = title->h;
     std::vector<float> row_top(n), row_alpha(n);
     for (size_t i = 0; i <= n; ++i) {
         bool is_term = i == n;
-        double start = 6.0 + 0.12 * double(i);
+        double start = 1.0 + 0.12 * double(i);
         if (t < start) break;
         const menu::Element* e = is_term ? term : bar;
         if (!e) break;
@@ -167,17 +267,18 @@ void ResultsOverlay::draw(SDL_Renderer* r, text::GameFonts& fonts, const std::ve
     // Row texts (game fonts): rank, car name (t_car_name x 132 + the 12-unit text inset),
     // time (t_time right edge 612 - 12; the reference capture).
     for (size_t i = 0; i < n; ++i) {
-        if (row_alpha[i] <= 0) continue;
-        u8 a = u8(255 * row_alpha[i]);
+        if (row_alpha[i] * view.alpha <= 0) continue;
+        const size_t k = shown[i];
+        u8 a = u8(255 * row_alpha[i] * view.alpha);
         SDL_Color others{0xCC, 0xCC, 0xCC, a}, mine{0xFF, 0xC8, 0x00, a};
-        SDL_Color c = rows[i].player ? mine : others;
+        SDL_Color c = rows[k].player ? mine : others;
         float y = row_top[i] + 18;
-        text(r, fonts, f, 24 + 18, y, std::to_string(i + 1), "rank#1", 0.5f, 0.5f, others, text::HAlign::Center,
+        text(r, fonts, f, 24 + 18, y, std::to_string(k + 1), "rank#1", 0.5f, 0.5f, others, text::HAlign::Center,
              text::VAlign::Middle);
-        if (icons) (*icons)[i] = {f.x(66), f.y(y - 13), 58 * f.sx(), 26 * f.sy()}; // car picture at 66..124
-        text(r, fonts, f, 144, y, rows[i].name, "sw_16#1", 0.87f, 1.0f, c, text::HAlign::Left,
+        if (icons) (*icons)[k] = {f.x(66), f.y(y - 13), 58 * f.sx(), 26 * f.sy()}; // car picture at 66..124
+        text(r, fonts, f, 144, y, rows[k].name, "sw_16#1", 0.87f, 1.0f, c, text::HAlign::Left,
              text::VAlign::Middle, kGameText);
-        text(r, fonts, f, 600, y, rows[i].time, "sw_16#1", 0.87f, 1.0f, c, text::HAlign::Right, text::VAlign::Middle);
+        text(r, fonts, f, 600, y, rows[k].time, "sw_16#1", 0.87f, 1.0f, c, text::HAlign::Right, text::VAlign::Middle);
     }
 }
 
@@ -277,25 +378,129 @@ void LicenseResultOverlay::draw_fail(SDL_Renderer* r, text::GameFonts& fonts, in
                                      const SDL_FRect& dst) {
     float t1 = std::clamp(float(frame - kFailDelay) / float(kWashFrames), 0.0f, 1.0f);
     if (t1 <= 0) return;
-    // The wash: (160, 160, 255); the original's 8-bit alpha wraps to 0 at the end of the ramp
-    // (a bug), so it is held at about half, as the spec recommends.
-    SDL_SetRenderDrawBlendMode(r, SDL_BLENDMODE_BLEND);
-    SDL_SetRenderDrawColor(r, 160, 160, 255, u8(std::lround(128.0f * t1)));
-    SDL_RenderFillRect(r, &dst);
+    // The wash (LicenseExaminationMessages::vf5): (160, 160, 255) at alpha (int(t1 x 128) & 0xFF) >> 1, at most
+    // 0x40, subtracted from the frame (blend 0x42): darker, the blue gone first.
+    subtract_wash(r, dst, 160, 160, 255, (int(t1 * 128.0f) & 0xFF) >> 1);
     int s = fail_text_start();
     if (frame < s) return;
     Frame f{dst};
     float t2 = std::clamp(float(frame - s) / 30.0f, 0.0f, 1.0f);
     float ft = std::clamp(float(frame - s) / 60.0f, 0.0f, 1.0f);
-    SDL_Color c{160, 192, 64, u8(255 * std::min(1.0f, 2 * t2))}; // u8(t2 x 256) in 0x80 units: full from t2 = 0.5
+    SDL_Color c{160, 192, 64, alpha_u8(int(t2 * 128.0f) & 0xFF)}; // int(t2 x 128) in 0x80 units
     float split = float(int((1 - t2) * 30));
-    text(r, fonts, f, 320, 224 - split, msg, "sw_20", 1.25f, 1.25f, c, text::HAlign::Center, text::VAlign::Middle);
+    text(r, fonts, f, 320, 224 - split, msg, "sw_20", 1.25f, 1.25f, c, text::HAlign::Center, text::VAlign::Middle, kGameText);
     if (split > 0)
-        text(r, fonts, f, 320, 224 + split, msg, "sw_20", 1.25f, 1.25f, c, text::HAlign::Center, text::VAlign::Middle);
+        text(r, fonts, f, 320, 224 + split, msg, "sw_20", 1.25f, 1.25f, c, text::HAlign::Center, text::VAlign::Middle,
+             kGameText);
     if (time >= 0) {
         SDL_Color tc{160, 192, 64, u8(255 * ft)};
         text(r, fonts, f, 320, 140, Hud::format_time(time), "sw_20", 1.25f, 1.25f, tc, text::HAlign::Center, text::VAlign::Middle);
     }
+}
+
+// --- ConceptExamMessage ----------------------------------------------------------
+
+namespace {
+
+// SimpleExamMessages' update, then its timer's count: one call each a step.
+struct ExamMessageState {
+    int state = 0, timer = -1;
+    ee::F fade;
+    bool held = false, done = false;
+    void step(bool stay) {
+        const ee::F k = ee::F::raw(ConceptExamMessage::kFadeStepBits), one(1.0f), zero(0.0f);
+        switch (state) {
+        case 0: // started: the fade from 0, and on into state 1 in the same step
+            state = 1;
+            fade = zero;
+            [[fallthrough]];
+        case 1:
+            fade += k;
+            if (fade >= one) timer = ConceptExamMessage::kHold, state = 2;
+            break;
+        case 2:
+            if (timer > 0) break;
+            fade = one;
+            if (stay) held = true; // (state 2 again every step)
+            else state = 3;
+            break;
+        case 3:
+            fade -= k;
+            if (fade < zero) done = true, timer = 120, state = 4; // (the timer: Geneva Europe 100, nothing reads it)
+            break;
+        default: break;
+        }
+        if (timer >= 0) --timer;
+    }
+};
+
+} // namespace
+
+ConceptExamMessage::Look ConceptExamMessage::at(int step, bool stay) {
+    Look l;
+    if (step < start_step()) return l;
+    ExamMessageState m;
+    for (int i = start_step(); i < step && !m.done && !m.held; ++i) m.step(stay); // (held: nothing changes after)
+    if (m.done) return l;
+    l.shown = true;
+    l.held = m.held;
+    l.fade = m.fade.host();
+    return l;
+}
+
+int ConceptExamMessage::fade_in_steps() {
+    static const int n = [] {
+        ExamMessageState m;
+        int i = 0;
+        while (m.state < 2) m.step(false), ++i;
+        return i;
+    }();
+    return n;
+}
+
+int ConceptExamMessage::fade_out_steps() {
+    static const int n = [] {
+        ExamMessageState m;
+        m.state = 3;
+        m.fade = ee::F(1.0f);
+        int i = 0;
+        while (!m.done) m.step(false), ++i;
+        return i;
+    }();
+    return n;
+}
+
+int ConceptExamMessage::alpha128(float fade) {
+    // EE: fade x 128 (exact, a power of two), converted toward zero, the low byte.
+    return int(std::trunc(double(fade) * 128.0)) & 0xFF;
+}
+
+int ConceptExamMessage::split(float fade) {
+    return int((1.0 - double(fade)) * 30.0); // (a double, converted toward zero)
+}
+
+SDL_FRect ConceptExamMessage::text_frame(const SDL_FRect& dst, bool wide) {
+    if (!wide) return dst;
+    const float w = dst.h * 4.0f / 3.0f;
+    return {dst.x + (dst.w - w) / 2, dst.y, w, dst.h};
+}
+
+void ConceptExamMessage::draw(SDL_Renderer* r, text::GameFonts& fonts, const Look& look, const std::string& msg,
+                              const SDL_FRect& dst, bool wide) {
+    if (!look.shown) return;
+    const int a = alpha128(look.fade);
+    // The wash subtracted from the frame (blend 0x42, as GT3's licence FAIL); wide: the original's -107 for 855, the
+    // whole 16:9 screen. (An alpha above 0x80, the fade-in's last step, is drawn full.)
+    subtract_wash(r, dst, 160, 160, 255, a >> 1);
+    // Wide: the original's 0.75 x scale on its stretched 16:9 picture is the frame's own 4:3 shape on ours.
+    Frame f{text_frame(dst, wide)};
+    const SDL_Color c{160, 192, 64, alpha_u8(a)};
+    const int s = split(look.fade);
+    text(r, fonts, f, 320, float(224 + s), msg, "sw_20", 1.5f, 1.5f, c, text::HAlign::Center, text::VAlign::Middle,
+         kGameText);
+    if (s != 0)
+        text(r, fonts, f, 320, float(224 - s), msg, "sw_20", 1.5f, 1.5f, c, text::HAlign::Center,
+             text::VAlign::Middle, kGameText);
 }
 
 // --- QuickMenu -------------------------------------------------------------------
@@ -362,7 +567,8 @@ bool QuickMenu::load(const menu::flow::FileReader& read, SDL_Renderer* r, text::
         return false;
     }
     renderer_ = std::make_unique<menu::MenuRenderer>(r);
-    if (fonts.loaded()) renderer_->set_text_drawer(menu::make_game_font_drawer(fonts));
+    fonts_ = fonts.loaded() ? &fonts : nullptr;
+    if (fonts_) renderer_->set_text_drawer(menu::make_game_font_drawer(fonts));
     return true;
 }
 
@@ -380,6 +586,8 @@ bool QuickMenu::add_page_layout(const Vfs& vfs, SDL_Renderer* r, const std::stri
     }
     inset_renderer_ = std::make_unique<menu::MenuRenderer>(r);
     inset_renderer_->set_scene(&*inset_);
+    if (fonts_) inset_renderer_->set_text_drawer(menu::make_game_font_drawer(*fonts_)); // (a Concept briefing's text line)
+    inset_age_ = 0;
     return true;
 }
 
@@ -430,6 +638,7 @@ QuickMenu::Choice QuickMenu::update(u16 held, double dt) {
     while (acc_ >= 1.0 / 60.0 && n < 8) {
         acc_ -= 1.0 / 60.0;
         ++n;
+        ++inset_age_;
         Choice c = tick(held);
         if (!c.empty() && out.empty()) out = c;
         if (!out.empty()) break; // the caller acts on it before the next frame
@@ -535,7 +744,7 @@ std::vector<ResultRow> result_menu_list(ResultList kind, bool finished, std::vec
 }
 
 bool practice_regrids(std::span<const u32> best) {
-    return !best.empty() && best[0] < kPracticeNoTime; // (a time below GT3's "no time")
+    return !best.empty() && best[0] < kPracticeNoTime; // (0x12E968, 0x133B40: a time below GT3's "no time")
 }
 
 std::vector<int> practice_grid(std::span<const u32> best) {
@@ -557,7 +766,7 @@ std::vector<int> practice_grid(std::span<const u32> best) {
 void practice_list_times(std::vector<ResultRow>& rows, std::span<const u32> best) {
     for (ResultRow& r : rows) {
         const size_t e = size_t(r.car + 1); // the entry: 0 the player, k opponent k - 1
-        r.time = menu_time_text(r.car >= -1 && e < best.size() ? best[e] : kPracticeNoTime);
+        r.time = menu_time_text(r.car >= -1 && e < best.size() ? best[e] : kPracticeNoTime); // (fn_0023B930)
     }
 }
 
@@ -565,9 +774,23 @@ void QuickMenu::draw(SDL_Renderer*, const SDL_FRect& dst) {
     if (!ctl_ || !renderer_) return;
     std::vector<menu::ElementDraw> list = ctl_->draw_list();
     // Code-filled widgets: named texts, class texts, then the list (quick_menu_column).
+    // The layouts list six rows with their places ("no1" .. "no6"), GT3's whole field. In a bigger one the sixth is the player's
+    // when they are further down, with their place.
+    size_t last = size_t(kQuickMenuRows) - 1;
+    if (rows_.size() > size_t(kQuickMenuRows)) {
+        const auto mine = std::find_if(rows_.begin(), rows_.end(), [](const ResultRow& w) { return w.player; });
+        const bool placed = std::any_of(list.begin(), list.end(), [](const menu::ElementDraw& d) {
+            return d.element && d.element->name == "no6" && (d.element->type & menu::Element::kText);
+        });
+        if (mine != rows_.end() && placed) last = std::max(last, size_t(mine - rows_.begin()));
+    }
     for (menu::ElementDraw& d : list) {
         if (!d.element || d.kind != menu::ElementDraw::Kind::Element) continue;
         const std::string& n = d.element->name;
+        if (last >= size_t(kQuickMenuRows) && n == "no6" && (d.element->type & menu::Element::kText)) {
+            d.text = std::make_shared<const std::string>(std::to_string(last + 1));
+            continue;
+        }
         if (auto it = texts_.find(n); it != texts_.end()) {
             d.text = std::make_shared<const std::string>(it->second);
             continue;
@@ -580,7 +803,8 @@ void QuickMenu::draw(SDL_Renderer*, const SDL_FRect& dst) {
         int i = -1;
         const QmColumn col = quick_menu_column(*d.element, i);
         if (col == QmColumn::None) continue;
-        const ResultRow* r = size_t(i) < rows_.size() ? &rows_[size_t(i)] : nullptr;
+        const size_t at = i == kQuickMenuRows - 1 ? last : size_t(i);
+        const ResultRow* r = at < rows_.size() ? &rows_[at] : nullptr;
         d.text = std::make_shared<const std::string>(!r                      ? std::string()
                                                      : col == QmColumn::Name ? r->name
                                                      : col == QmColumn::Time ? r->time
@@ -598,7 +822,17 @@ void QuickMenu::draw(SDL_Renderer*, const SDL_FRect& dst) {
     if (inset_ && on_root() && !inset_->file().pages.empty()) {
         menu::SceneOptions io;
         io.show_items = false;
-        inset_renderer_->draw(0, io, ro, dst);
+        // Its texts with their style's effects from the page's start (a Concept briefing's tips line is a marquee).
+        std::vector<menu::ElementDraw> parts;
+        for (const menu::DrawItem& it : inset_->draw_list(0, io)) {
+            menu::ElementDraw d;
+            d.scene = &*inset_;
+            d.element = it.element;
+            d.widget = it.widget;
+            if (it.element && it.element->text) menu::flow::text_effects(d, *it.element, inset_age_);
+            parts.push_back(d);
+        }
+        inset_renderer_->draw_elements(parts, ro, dst);
     }
 }
 

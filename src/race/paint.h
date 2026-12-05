@@ -11,9 +11,11 @@
 // the position of its colour id in its model's list.
 //
 // Opponent colours come from the event record (+0x110: u32 colour id per
-// opponent slot, 0xFFFFFFFF = choose at race start). Unset ones are drawn in
-// entry order with a weighted random pick that avoids colours close to those
-// already taken, using the game's RNG (base/game_random.h).
+// pool entry, 0xFFFFFFFF = choose at race start; race/pool_draw.h). Unset ones
+// are drawn in entry order with a weighted random pick that avoids colours
+// close to those already taken, using the game's RNG (base/game_random.h).
+// The cars keep them for the whole race (its practice, retries, replays), and
+// a championship's field keeps them for every round.
 
 #include "base/bytes.h"
 #include "base/game_random.h"
@@ -24,6 +26,10 @@
 
 namespace gt3r {
 class Vfs;
+}
+namespace gt3r::data {
+class CarDatabase;
+struct ModCar;
 }
 
 namespace gt3r::race {
@@ -36,11 +42,27 @@ public:
     u32 rgb(u32 id) const; // bytes R, G, B (0 when unknown)
     int index_of(const std::string& model, u32 id) const; // -1 if absent
     u32 id_at(const std::string& model, int index) const;  // 0xFFFFFFFF if out of range
+    // Lists the mod cars' paints under their paint_key, so a mod car's chosen paint and the opponents' draw work
+    // as for disc cars: their own ([paints]), with mod_paint_id ids and the files' colours, else their body's.
+    void add_mod_cars(const data::CarDatabase& db);
 
 private:
     std::map<u64, std::vector<u32>> models_;
     std::map<u32, u32> rgb_;
 };
+
+// Mod cars' own paints ([paints]) get ids of their own: kModPaint | car << 12 | paint, car = the
+// car's place in CarDatabase::mod_cars(). GT Mode gives them the same ids (GtData::color_id).
+constexpr u32 kModPaint = 0xF0000000u;
+u32 mod_paint_id(size_t mod_car, int paint);
+
+// The name a car's colour list is kept under (its custom colours and liveries too, race/custom_paints.h): its
+// model (the disc's carcolor.db), or for a mod car "mod:<car label>" (mod cars may share a body with a disc car
+// or with each other). `car` may be a variant's label.
+std::string paint_key(const data::CarDatabase& db, const std::string& car, const std::string& model);
+inline constexpr const char* kModPaintKey = "mod:";
+// The mod car of a paint key, null for a disc model's (or a mod car not installed).
+const data::ModCar* mod_car_of_key(const data::CarDatabase& db, const std::string& key);
 
 // The race module's generator state (base/game_random.h); a race takes
 // race_info_random(), which the opponent pool draw has used before it.
@@ -49,6 +71,7 @@ using PaintRng = GameRandom;
 struct PaintEntry {
     std::string model;
     u32 id = 0xFFFFFFFFu; // fixed colour id, or unset
+    bool operator==(const PaintEntry&) const = default;
 };
 
 // Assigns every unset entry a colour (in list order) and returns the paint

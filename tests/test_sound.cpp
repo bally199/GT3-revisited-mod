@@ -183,6 +183,45 @@ TEST(sound_mixer_bus_gains) {
     CHECK(m.bus_gain(VoiceBus::Music) == 1.0f && m.bus_gain(VoiceBus::Effects) == 1.0f);
 }
 
+TEST(sound_mixer_volume_at_once_and_spare_voices) {
+    // A constant looping sample, hard left.
+    Bytes loop;
+    put_frame(loop, 1, 0x06);
+    put_frame(loop, 1, 0x03);
+    VoiceParams p;
+    p.data = std::make_shared<const Bytes>(loop);
+    p.vol_l = 0x3FFF;
+    p.vol_r = 0;
+    // Eased (the default): half the level 20 samples after the change is still on its way down.
+    // At once: the next sample has it.
+    for (bool ramp : {true, false}) {
+        VoiceMixer m;
+        m.set_master_volume(1.0f);
+        m.set_volume_ramp(ramp);
+        CHECK(m.volume_ramp() == ramp);
+        const VoiceId v = m.key_on(p);
+        std::vector<s16> out(2 * 2000);
+        m.mix(out.data(), 2000);
+        const int full = out[2 * 1999];
+        m.set_volume(v, 0x2000, 0);
+        m.mix(out.data(), 20);
+        const int after = out[2 * 19];
+        if (ramp) CHECK(after > full * 3 / 4);
+        else CHECK(std::abs(after - full / 2) <= 2);
+    }
+    // key_on hands out 46 voices; the two spares are keyed only by key_on_spare.
+    VoiceMixer m;
+    for (int i = 0; i < VoiceMixer::kVoices; ++i) CHECK(m.key_on(p).valid());
+    CHECK(m.key_on(p).valid()); // (a 47th steals one of the 46, never a spare)
+    CHECK(m.active_voices() == VoiceMixer::kVoices);
+    const VoiceId s0 = m.key_on_spare(0, p), s1 = m.key_on_spare(1, p);
+    CHECK(s0.valid() && s1.valid() && m.playing(s0) && m.playing(s1));
+    CHECK(!m.key_on_spare(2, p).valid());
+    CHECK(m.active_voices() == VoiceMixer::kAllVoices);
+    const VoiceId again = m.key_on_spare(0, p); // cuts what spare 0 played
+    CHECK(again.valid() && !m.playing(s0) && m.playing(again));
+}
+
 TEST(sound_mixer_pitch) {
     // A repeating 4-frame square wave (2 frames high, 2 low): period 112
     // samples at unity pitch. Game pitch 0x2000 is 88.2 kHz, i.e. SPU2 pitch
@@ -291,6 +330,34 @@ TEST(sound_engine_model) {
     CHECK(m.active_voices() == 0);
 }
 
+// A race's cars share their engine banks (EngineBanks): each file parsed once, and the same banks as a car's own.
+TEST(sound_engine_banks_shared) {
+    Disc* disc = test::any_region_disc();
+    if (!disc) SKIP("needs GT3R_DISC");
+    Vfs vfs(&disc->volume());
+    EngineBanks banks;
+    EngineSound own, first, second;
+    CHECK(own.load(vfs, 1, 0));
+    CHECK(first.load(vfs, 1, 0, nullptr, {}, &banks));
+    const size_t files = banks.size();
+    CHECK(second.load(vfs, 1, 0, nullptr, {}, &banks));
+    CHECK(files > 0 && banks.size() == files);
+    CHECK(first.engine_bank() && first.engine_bank() == second.engine_bank());
+    CHECK(first.exhaust_bank() == second.exhaust_bank());
+    CHECK(own.engine_bank() && own.engine_bank() != first.engine_bank());
+    if (own.engine_bank() && first.engine_bank()) CHECK(*own.engine_bank()->adpcm == *first.engine_bank()->adpcm);
+    EngineUnit wind, wind2, missing;
+    CHECK(wind.load(vfs, EngineUnit::kWindBank, nullptr, &banks));
+    CHECK(wind2.load(vfs, EngineUnit::kWindBank, nullptr, &banks));
+    CHECK(wind.bank() && wind.bank() == wind2.bank());
+    const size_t with_wind = banks.size();
+    std::string err;
+    CHECK(!missing.load(vfs, "sound/no-such-bank", &err, &banks));
+    CHECK(!err.empty() && banks.size() == with_wind); // a missing file is not kept
+    banks.clear(); // the next start's: the cars keep theirs
+    CHECK(first.loaded() && first.engine_bank() == second.engine_bank());
+}
+
 // The output device setting on SDL's dummy driver (one device): a device that isn't connected
 // plays on the default; a named one opens explicitly; choosing the default again moves back.
 TEST(sound_output_device_choice) {
@@ -319,5 +386,27 @@ TEST(sound_output_device_choice) {
             std::this_thread::sleep_for(std::chrono::milliseconds(10));
         CHECK(named.output_device_id() != SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK);
     }
+    SDL_QuitSubSystem(SDL_INIT_AUDIO);
+}
+
+// A refused first open (seen on Android early in the app's life) is retried: an engine made
+// while no device can open stays without one, then opens it once one can, on retry().
+TEST(sound_output_open_retry) {
+    if (SDL_WasInit(SDL_INIT_AUDIO)) SKIP("audio already initialized");
+    bool init = false;
+    {
+        AudioEngine audio; // SDL audio is down: the open fails, the streams stay
+        CHECK(!audio.ok());
+        SDL_SetHint(SDL_HINT_AUDIO_DRIVER, "dummy");
+        init = SDL_InitSubSystem(SDL_INIT_AUDIO);
+        SDL_ResetHint(SDL_HINT_AUDIO_DRIVER);
+        if (init) {
+            audio.retry();
+            for (int i = 0; i < 200 && !audio.ok(); ++i) std::this_thread::sleep_for(std::chrono::milliseconds(10));
+            CHECK(audio.ok());
+            CHECK(audio.output_device_id() == SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK);
+        }
+    }
+    if (!init) SKIP("no SDL dummy audio driver");
     SDL_QuitSubSystem(SDL_INIT_AUDIO);
 }

@@ -4,6 +4,7 @@
 // (Race screen code map: docs/dev/RACE.md.)
 
 #include "app/screen_race_impl.h"
+#include "base/frame_clock.h"
 
 #include "sim/exact/race_record.h"
 
@@ -102,7 +103,7 @@ bool RaceScreen::can_play(const Replay& r, std::string* why) {
         if (why) *why = "This replay cannot be played on this disc.";
         return false;
     }
-    if (r.exact->program != exact_data_->fingerprint()) {
+    if (!race::record_program_data(exact_data_, r.exact->program)) {
         if (why) *why = "This replay was recorded with another version of the game and cannot be played.";
         return false;
     }
@@ -163,6 +164,7 @@ void RaceScreen::save_current_replay() {
 // The course name over the replay's start is drawn whatever ITEM says (presentation §B3).
 void RaceScreen::draw_replay_items(App& app, Ui& ui, const SDL_FRect& rect) {
     HudData d = hud_data(0);
+    if (field_ && !two_player_) followed_car_hud(d);
     d.live = false;
     d.wrong_way = d.auto_drive = false;
     d.countdown = d.finish_t = -1;
@@ -176,6 +178,79 @@ void RaceScreen::draw_replay_items(App& app, Ui& ui, const SDL_FRect& rect) {
         draw_event_icons(app, 0); // a gap's car picture
     }
     hud_.draw_title(ui.renderer(), d, vp);
+}
+
+// A field replay's HUD reads the car the cameras follow (presentation §D9): GT3's race display
+// takes every part from the current camera's target car, set every frame. Time lines: the lap count, the lap clock, Best (the entry's) and Total
+// (the entry's lap sum, plus the running lap until it finishes) are the followed car's; Last and
+// the lap-time list are the laps posted while each car was followed (lap_list_of). Following an
+// opponent, also its gauges, lamps, odometers, steering, pedals, tyres, position, name and the
+// map's own-car dot.
+void RaceScreen::followed_car_hud(HudData& d) {
+    const int car = replay_focus_ >= 0 && replay_focus_ < field_->opponents() ? replay_focus_ : -1;
+    const RaceField::LapInfo li = field_->car_laps(car);
+    const LapList& laps = lap_lists_[0];
+    d.last_lap = laps.recent.empty() ? -1 : laps.recent.back();
+    d.finished = li.finished;
+    if (car >= 0) {
+        d.lap = li.started ? li.laps + 1 : 0;
+        d.lap_time = li.current;
+        d.best_lap = li.entry_best;
+        d.wrong_way = li.wrong_way;
+    }
+    d.total_time = li.finished ? li.entry_total : li.entry_total + std::max(0.0, d.lap_time);
+    if (car < 0) return;
+    const std::vector<RaceField::Standing> st = field_->standings();
+    for (size_t k = 0; k < st.size(); ++k)
+        if (st[k].car == car) d.position = int(k) + 1;
+    // The meters.
+    const sim::VehicleState s = interpolate(field_->opponent_prev_state(car), field_->opponent_state(car), step_.alpha());
+    const sim::VehicleSetup& su = field_->opponent_setup(car);
+    d.speed_kmh = s.speed_kmh;
+    d.rpm = s.engine_rpm;
+    d.gear = s.gear;
+    d.rev_limiter = s.rev_limiter;
+    d.rev_limit_rpm = su.rev_limit_rpm;
+    d.shift_rpm = su.upshift_rpm > 0 ? su.upshift_rpm : su.rev_limit_rpm - 500;
+    d.has_turbo = su.has_turbo;
+    if (opp_top_kmh_.size() != size_t(field_->opponents())) opp_top_kmh_.assign(size_t(field_->opponents()), -1.0f);
+    float& top = opp_top_kmh_[size_t(car)];
+    if (top < 0) top = hud_top_speed_kmh(car_setup_from_database(db_, field_->opponent_label(car)));
+    d.top_speed_kmh = top;
+    d.automatic = true; // (ours: the computer shifts for itself)
+    d.hint_gear = -1, d.hint_blink = false; // replays show no recommended gear (§D2)
+    d.handbrake_lamp = false;
+    d.tcs_lamp = 0, d.asm_lamp = 0, d.clutch_engaged = true;
+    d.throttle = d.brake = d.steer = 0;
+    d.show_tires = false;
+    d.boost = 0;
+    if (const sim::VehicleTelemetry* t = field_->opponent_telemetry(car)) {
+        d.boost = t->boost;
+        if (t->tcs_status >= 0) {
+            d.tcs_lamp = t->tcs_status;
+            d.asm_lamp = t->asm_status > 0 ? 1 : 0;
+            d.clutch_engaged = t->clutch_locked;
+        }
+        if (t->steer_pct > -1000) {
+            d.steer = -float(t->steer_pct) / 100.0f;
+            d.throttle = t->throttle_pedal, d.brake = t->brake_pedal;
+        }
+        if (t->wear_on) {
+            d.show_tires = true;
+            for (int w = 0; w < 4; ++w) d.tire_levels[size_t(w)] = t->wear_level[size_t(w)];
+        }
+    }
+    const std::optional<sim::EngineCondition> c = field_->opponent_condition(car);
+    d.odometer_km = c ? 2.0 * double(c->odometer) / 1000.0 : 0.0;
+    d.oil_lamp = c && sim::oil_worn(c->oil_m);
+    d.trip_m = size_t(car) < opp_trip_m_.size() ? opp_trip_m_[size_t(car)] : 0.0;
+    d.car_name = car_display_name(field_->opponent_label(car));
+    // The map: the followed car's dot over the others, in the own-car colour.
+    d.others.clear();
+    for (int i = 0; i < field_->opponents(); ++i)
+        if (i != car) d.others.push_back({field_->opponent_state(i).position.x, field_->opponent_state(i).position.z});
+    d.others.push_back({render_state_.position.x, render_state_.position.z});
+    d.player_x = s.position.x, d.player_z = s.position.z;
 }
 
 // A run's or replay's start (presentation §B3): the title's clock (the long form for a run from
@@ -220,7 +295,7 @@ void RaceScreen::apply_replay_settings(App& app, const ReplaySettings& rs) {
     if (target_changed && field_ && !attract_ && !backdrop_) {
         const std::vector<ReplayFocus::Car> cars = focus_cars();
         if (rs.mode != 2) follow(replay_focus_ + 1, -1, 1);
-        focus_.reset_interest(replay_focus_ + 1, rs.current_target(), cars, u32(SDL_GetPerformanceCounter()));
+        focus_.reset_interest(replay_focus_ + 1, rs.current_target(), cars, u32(frame_clock::counter()));
     }
 }
 
@@ -230,7 +305,7 @@ void RaceScreen::apply_replay_settings(App& app, const ReplaySettings& rs) {
 // presentation §G3); the start's dissolve from the last picture (§G16).
 void RaceScreen::restart_director() {
     director_.setup();
-    director_.seed(u32(SDL_GetPerformanceCounter())); // the game seeds it from a clock value
+    director_.seed(u32(frame_clock::counter())); // the game seeds it from a clock value
     director_.clear_look();
     cut_clock_.setup(replay_settings_.level, attract_ || backdrop_ ? 0.0f : replay_settings_.music_cuts);
     cut_acc_ = 0;
@@ -302,7 +377,10 @@ void RaceScreen::avant_garde_frame() {
     const bool field = field_ && !two_player_ && (replaying_ || attract_);
     std::vector<ReplayDirector::FieldCar> cars;
     const int own_mounts = car_visual_ ? int(car_visual_->mounts().size()) : 0;
-    cars.push_back({track_->distance_of(render_state_.position), lap_count(), render_state_.speed_kmh / 3.6f, own_mounts});
+    // Distance and lap from the same physics step, as the opponents' (the drawn car's distance and the
+    // counter disagree for a frame at the line).
+    const sim::VehicleState& own = vehicle_->state();
+    cars.push_back({track_->distance_of(own.position), lap_count(), own.speed_kmh / 3.6f, own_mounts});
     if (field)
         for (int i = 0; i < field_->opponents(); ++i) {
             const sim::VehicleState& o = field_->opponent_state(i);
@@ -313,7 +391,7 @@ void RaceScreen::avant_garde_frame() {
     const ReplayDirector::Cut cut =
         director_.avant_garde_cut(cars, field ? replay_focus_ + 1 : 0,
                                   field && view_settings().current_target() == ReplayFocus::Auto,
-                                  cut_clock_.shot_length(), request, hold, u32(SDL_GetPerformanceCounter()));
+                                  cut_clock_.shot_length(), request, hold, u32(frame_clock::counter()));
     if (field) follow(cut.car, cut.pair ? focus_.partner(cut.car) : -1, 1);
     if (cut.dissolve > 0) start_dissolve(cut.dissolve);
     if (debug_)
@@ -330,11 +408,11 @@ void RaceScreen::step_dissolve() { dissolve_.step(); }
 // The pad during a replay (presentation §G3; the original's race input maps only Up, Down,
 // Left, Right, Cross, Circle, L1 and R1 there). View modes 0, 3 and 2 with TARGET MANUAL: Up /
 // Down the next / previous car; modes 0, 2 and 3: Cross the driver's view on / off (the view
-// the player last drove with, on the followed car); mode 1: Cross, Circle, L1 and R1 a new cut,
-// Up / Down the level of the music's marked sections, Right / Left the music-timed cuts on /
-// off (§G3). Nothing changes the view mode: REPLAY OPTIONS does. The buttons are the pad's
-// own (the menu pad, a DualShock 2's), not the race layout's actions: a trigger bound to
-// accelerate is still R2 here.
+// the player last drove with, on the followed car; demonstrations too, play mode 2); mode 1:
+// Cross, Circle, L1 and R1 a new cut, Up / Down the level of the music's marked sections,
+// Right / Left the music-timed cuts on / off (§G3). Nothing changes the view mode: REPLAY
+// OPTIONS does. The buttons are the pad's own (the menu pad, a DualShock 2's), not the race
+// layout's actions: a trigger bound to accelerate is still R2 here.
 void RaceScreen::replay_pad(const MenuInput& m) {
     const ReplaySettings& vs = view_settings();
     if (vs.mode == 1) {
@@ -351,7 +429,7 @@ void RaceScreen::replay_pad(const MenuInput& m) {
         if (m.pressed(PadButton::Up)) focus_step_ = 1;
         else if (m.pressed(PadButton::Down)) focus_step_ = -1;
     }
-    if (m.pressed(PadButton::Cross) && (replaying_ || race_preview_)) {
+    if (m.pressed(PadButton::Cross) && (replaying_ || demo_replay() || race_preview_)) {
         driver_view_ = !driver_view_;
         camera_.set_mode(driver_view_ ? drive_camera_ : CameraMode::Tv);
         if (!driver_view_) { // back to the replay cameras: a new shot
@@ -365,9 +443,11 @@ void RaceScreen::replay_pad(const MenuInput& m) {
 // player's car (alone), the interest scores from the target, the replay cameras (not the
 // driver's view).
 void RaceScreen::begin_replay_focus() {
+    close_photo(); // (a new replay starts with its own cameras)
+    photo_history_.clear();
     focus_.begin();
     replay_focus_ = -1;
-    replay_partner_ = -1;
+    replay_partner_ = onboard_partner_ = -1;
     aim_from_ = aim_from_partner_ = -1;
     aim_left_ = aim_total_ = 0;
     focus_acc_ = 0;
@@ -375,7 +455,7 @@ void RaceScreen::begin_replay_focus() {
     focus_cut_ = false;
     driver_view_ = false;
     attract_car_frames_ = 0;
-    if (field_) focus_.reset_interest(0, view_settings().current_target(), focus_cars(), u32(SDL_GetPerformanceCounter()));
+    if (field_) focus_.reset_interest(0, view_settings().current_target(), focus_cars(), u32(frame_clock::counter()));
 }
 
 // The field for the focus: the player's car first, then the opponents, with their race places.
@@ -400,6 +480,8 @@ std::vector<ReplayFocus::Car> RaceScreen::focus_cars() const {
 // The cameras follow `car` (0 the player's, i the opponent i - 1) and aim between it and
 // `partner` (-1 none), moving there from the last target over min(frames, 60) frames.
 void RaceScreen::follow(int car, int partner, int frames) {
+    // (A new target while the aim still moves re-arms the shot: fn_001FF490's answer, modes 0, 2 and 3.)
+    if (aim_left_ > 0 && view_settings().mode != 1) director_.reset();
     if (frames > 1) {
         aim_from_ = replay_focus_ + 1, aim_from_partner_ = replay_partner_;
         aim_total_ = aim_left_ = std::min(frames, 60);
@@ -408,9 +490,10 @@ void RaceScreen::follow(int car, int partner, int frames) {
     }
     if (car - 1 != replay_focus_ || partner != replay_partner_)
         LOG_INFO("Replay cameras: car %d, partner %d (race time %.1f s)", car, partner, field_ ? field_->race_time() : 0.0);
+    const bool new_car = car - 1 != replay_focus_;
     replay_focus_ = car - 1;
     replay_partner_ = partner;
-    director_.target_set();
+    director_.target_set(new_car);
 }
 
 // One 60 Hz frame of the followed car's logic by view mode (presentation §G3).
@@ -441,8 +524,12 @@ void RaceScreen::step_replay_focus() {
         if (next >= 0 && next != followed) {
             follow(next, focus_.partner(next), 120);
             focus_.set_hold(next, 120);
-            if (manual) director_.car_changed(120.0 / 60.0, true); // a new shot for the new car
-            else director_.target_switched();
+            if (manual) { // a new shot for the new car
+                director_.car_changed(60.0 / 60.0, true);
+                director_.reset();
+            } else {
+                director_.target_switched();
+            }
         } else if (focus_.battle_changed(followed)) {
             follow(followed, focus_.partner(followed), 120);
             focus_.set_hold(followed, 120);
@@ -459,8 +546,9 @@ void RaceScreen::step_replay_focus() {
         if (next >= 0 && next != followed) {
             follow(next, -1, 15);
             focus_.set_hold(next, 15);
-            if (manual) { // a new shot for the new car, with a 1 s dissolve (presentation §G16)
+            if (manual) { // a 1 s dissolve (presentation §G16), and a new shot when the car is outside this one
                 director_.car_changed(step != 0 ? 15.0 / 60.0 : 0.0, step == 0);
+                if (start_hold()) director_.reset();
                 start_dissolve(1.0f);
             }
         }
@@ -480,7 +568,7 @@ void RaceScreen::update_replay_focus(double dt) {
         }
         if (focus_acc_ > 1.0) focus_acc_ = 0;
     }
-    if (driver_view_ && (replaying_ || race_preview_)) { // (view mode 1 keeps its own cameras)
+    if (driver_view_ && (replaying_ || demo_replay() || race_preview_)) { // (view mode 1 keeps its own cameras)
         const CameraMode want = view_settings().mode != 1 ? drive_camera_ : CameraMode::Tv;
         if (camera_.mode() != want) camera_.set_mode(want);
     }
@@ -502,20 +590,52 @@ void RaceScreen::aim_replay_camera() {
     auto aim_of = [&](int car, int partner) { return partner >= 0 ? (pos(car) + pos(partner)) * 0.5f : pos(car); };
     const int car = replay_focus_ + 1, partner = replay_partner_ >= 0 && replay_partner_ < n ? replay_partner_ : -1;
     render::Vec3 aim = aim_of(car, partner);
-    if (aim_left_ > 0 && aim_total_ > 0 && aim_from_ >= 0 && aim_from_ < n) {
-        const float t = float(aim_left_) / float(aim_total_), e = t * t * (3.0f - 2.0f * t);
+    director_.set_settled_aim(aim);
+    // The move's part left, between its 60 Hz frames too (at another frame rate its steps would
+    // come unevenly, and the camera's lead on the aim would show them).
+    const bool moving = aim_left_ > 0 && aim_total_ > 0;
+    const float left = moving ? std::clamp(float((double(aim_left_) - focus_acc_) / double(aim_total_)), 0.0f, 1.0f) : 0.0f;
+    if (moving && aim_from_ >= 0 && aim_from_ < n) {
+        const float t = left, e = t * t * (3.0f - 2.0f * t);
         const int from_partner = aim_from_partner_ >= 0 && aim_from_partner_ < n ? aim_from_partner_ : -1;
         aim = aim * (1.0f - e) + aim_of(aim_from_, from_partner) * e;
     }
     director_.set_pair(partner >= 0);
-    if (partner < 0) {
-        camera_.set_replay_aim(aim, nullptr, nullptr, 0);
+    // The zoom spring's inward pull follows the aim's move (1 with a pair, fn_001FF5F8).
+    director_.set_aim_progress(partner >= 0 || !moving ? 1.0f : 1.0f - left);
+    // Mode 2's on-board cut stays on the car it took when the battle ends meanwhile.
+    if (!director_.on_partner()) onboard_partner_ = partner;
+    const int ride = onboard_partner_ >= 0 && onboard_partner_ < n ? onboard_partner_ : -1;
+    ReplayDirector::Pair pair;
+    if (partner >= 0) pair = {pos(car), pos(partner)};
+    sim::VehicleState rs;
+    float length = 0;
+    if (ride >= 0) {
+        rs = state(ride);
+        length = ride == 0 ? vehicle_->setup().length : field_->opponent_setup(ride - 1).length;
+    }
+    camera_.set_replay_aim(aim, partner >= 0 ? &pair : nullptr, ride >= 0 ? &rs : nullptr, length);
+}
+
+void RaceScreen::update_race_camera(const PadState& pad, double dt) {
+    const bool opponent = (replaying_ || attract_) && field_ && replay_focus_ >= 0 && replay_focus_ < field_->opponents();
+    if ((replaying_ || attract_) && field_) aim_replay_camera();
+    if (opponent) {
+        const sim::VehicleState fs =
+            interpolate(field_->opponent_prev_state(replay_focus_), field_->opponent_state(replay_focus_), step_.alpha());
+        camera_.set_track_distance(track_->distance_of(fs.position));
+        camera_.set_lap(field_->opponent_lap_count(replay_focus_));
+        const CarVisual* v = size_t(replay_focus_) < opp_visuals_.size() ? opp_visuals_[size_t(replay_focus_)].get() : nullptr;
+        if (v) camera_.set_replay_mounts(&v->mounts());
+        bind_camera_car(camera_, camera_car_, v);
+        camera_.update(fs, field_->opponent_setup(replay_focus_), pad, dt);
         return;
     }
-    const ReplayDirector::Pair pair{pos(car), pos(partner)};
-    const sim::VehicleState ps = state(partner);
-    const float length = partner == 0 ? vehicle_->setup().length : field_->opponent_setup(partner - 1).length;
-    camera_.set_replay_aim(aim, &pair, &ps, length);
+    camera_.set_track_distance(track_->distance_of(render_state_.position));
+    camera_.set_lap(lap_count());
+    if (car_visual_) camera_.set_replay_mounts(&car_visual_->mounts());
+    bind_camera_car(camera_, camera_car_, car_visual_.get());
+    camera_.update(render_state_, vehicle_->setup(), pad, dt);
 }
 
 // View mode 1's look (presentation §G6) belongs to its cuts (ReplayDirector::roll_look); our
@@ -556,11 +676,20 @@ void RaceScreen::apply_post_pass(render::DrawOptions& o) const {
 // a demonstration, the attract demo and the quick menu's race (play modes 1-3), on courses with
 // Env0 flag 0x100; never live, in the 2P halves or the licence menu's preview box (callers).
 // The lens from Env0, focused at the camera's distance but no nearer than Env0's.
-void RaceScreen::apply_depth_of_field(render::DrawOptions& o) const {
+bool RaceScreen::replay_dof_on() const {
     const SunParams& e = sun_.params();
     const bool replay = replaying_ || attract_ || demo_ || backdrop_;
     const bool live_look = replay_look_ && live_view(); // [video] replay_look
-    if ((!replay && !live_look) || !e.has_env || !e.dof || dof_off_) return;
+    return (replay || live_look) && e.has_env && e.dof && !dof_off_;
+}
+
+void RaceScreen::apply_depth_of_field(render::DrawOptions& o) const {
+    const SunParams& e = sun_.params();
+    // Photo mode: none (its renders' lens makes the photo's depth of field, race::photo_lens); the
+    // video export: none (its renders through the replay's lens make it, begin_export_render).
+    if (photo_ || export_ || ss_active()) return; // (Super Sampled PS2: its renders' lens too)
+    if (!replay_dof_on()) return;
+    const bool live_look = replay_look_ && live_view();
     render::DrawOptions::DepthOfField& d = o.dof;
     d.on = true;
     d.pyramid = dof_pyramid_;

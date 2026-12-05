@@ -6,7 +6,9 @@
 #include "disc/volume.h"
 #include "game/gt_mode.h"
 #include "game/gt_save.h"
+#include "game/data/mod_cars.h"
 #include "game/gt_setting.h"
+#include "race/custom_paints.h"
 #include "race/pool_draw.h"
 #include "race/time_text.h"
 #include "base/file.h"
@@ -303,6 +305,7 @@ TEST(gtmode_save_text_roundtrip) {
     s.championship.next = 1;
     s.championship.entrants = {"a", "b"};
     s.championship.points = {10, 6, 4};
+    s.championship.paints = {3, -1};
 
     s.machine.t400 = 12.345;
     s.machine.car400 = "r34_gtr_v_99";
@@ -349,8 +352,18 @@ TEST(gtmode_save_text_roundtrip) {
     CHECK(t.race_best == s.race_best && t.prizes_given == s.prizes_given);
     CHECK(t.championship.active() && t.championship.races == s.championship.races &&
           t.championship.points == s.championship.points && t.championship.entrants == s.championship.entrants);
+    CHECK(t.championship.paints == s.championship.paints);
     // Stable output.
     CHECK(save_to_text(t) == text);
+    {
+        // A championship saved before its paints were kept (or before its first round ran): none, drawn by the next round.
+        GameState u = s;
+        u.championship.paints.clear();
+        const std::string old = save_to_text(u);
+        CHECK(old.find("champ Galtezza_e_0500 1 2 Galtezza_e_0501 Galtezza_e_0502 2 a b 10 6 4\n") != std::string::npos);
+        GameState v = load_from_text(old);
+        CHECK(v.championship.active() && v.championship.entrants == s.championship.entrants && v.championship.paints.empty());
+    }
     // Damaged / foreign files are rejected.
     bool threw = false;
     try {
@@ -677,6 +690,66 @@ TEST(gtmode_disc_trade) {
     CHECK(guest.state().garage.size() == 1 && guest.state().garage[0].wheel == "some_wheel");
 }
 
+// Settings > General > New cars (issue 252): bought, prize and save-editor cars start with ASM / TCS at Level 0 when
+// the player picks Off; stock (GT3's) by default; a trade keeps the friend's levels. Settings never make a car tuned.
+TEST(gtmode_disc_new_car_aids) {
+    NEED_DATA();
+    struct Reset {
+        ~Reset() { set_new_car_aids({}); }
+    } reset;
+    CHECK(!parse_new_car_aid_off("") && !parse_new_car_aid_off("stock") && parse_new_car_aid_off("OFF"));
+    GtMode guest(data);
+    guest.state().credits = 10000000;
+    CHECK(guest.buy_car("r34_gtr_v_99") == 0); // stock: as GT3 delivers it
+    const GarageCar stock = guest.state().garage[0];
+    CHECK(setting_text(guest, stock, stock, "elec_ascc") == "Level 10");
+    CHECK(setting_text(guest, stock, stock, "elec_tcsc") == "Level 5");
+
+    set_new_car_aids({true, true});
+    GtMode gt(data);
+    gt.state().credits = 10000000;
+    CHECK(gt.buy_car("r34_gtr_v_99") == 0);
+    const GarageCar bought = gt.state().garage[0];
+    CHECK(setting_text(gt, bought, bought, "elec_ascc") == "Level 0");
+    CHECK(setting_text(gt, bought, bought, "elec_tcsc") == "Level 0");
+    // The Setting page's lowest steps: ASM word 1, TCS word 11 of 11 (TCS off). Still a normal car (GT3 reads parts).
+    CHECK(bought.settings.ascc[0] == 1 && bought.settings.tcs == 11);
+    CHECK(!gt.tuned(bought));
+    CHECK(gt.add_prize_car("r34_gtr_v_99", -1, "test") == 0);
+    CHECK(setting_text(gt, gt.state().garage[0], gt.state().garage[0], "elec_tcsc") == "Level 0");
+    CHECK(gt.buy_guest_car(stock) == 0);
+    CHECK(setting_text(gt, gt.state().garage[0], gt.state().garage[0], "elec_ascc") == "Level 10");
+    // Only ASM off: TCS keeps its stock level.
+    set_new_car_aids({true, false});
+    CHECK(gt.add_car("r34_gtr_v_99", 0) == 0);
+    CHECK(setting_text(gt, gt.state().garage[0], gt.state().garage[0], "elec_ascc") == "Level 0");
+    CHECK(setting_text(gt, gt.state().garage[0], gt.state().garage[0], "elec_tcsc") == "Level 5");
+    set_new_car_aids({true, true});
+
+    // Every car: only the two words change, and only where the Setting page has a slider for them.
+    int lowered = 0;
+    for (const data::Car& c : data->db.cars()) {
+        if (gt.add_car(c.label, 0) < 0) continue;
+        const GarageCar& g = gt.state().garage[0];
+        const std::optional<GarageCar> made = gt.make_car(c.label);
+        CHECK(made.has_value());
+        if (!made) break;
+        sim::CarSettings rest = g.settings;
+        rest.ascc[0] = made->settings.ascc[0], rest.tcs = made->settings.tcs;
+        CHECK(std::memcmp(&rest, &made->settings, sizeof rest) == 0);
+        if (slider_enabled(gt, g, "slider_elec_ascc")) CHECK(setting_text(gt, g, g, "elec_ascc") == "Level 0");
+        else CHECK(g.settings.ascc[0] == made->settings.ascc[0]);
+        if (slider_enabled(gt, g, "slider_elec_tcsc")) {
+            CHECK(setting_text(gt, g, g, "elec_tcsc") == "Level 0");
+            ++lowered;
+        } else {
+            CHECK(g.settings.tcs == made->settings.tcs);
+        }
+        gt.remove_car(0);
+    }
+    CHECK(lowered > 0);
+}
+
 TEST(gtmode_disc_tune_shop) {
     NEED_DATA();
     GtMode gt(data);
@@ -714,6 +787,15 @@ TEST(gtmode_disc_tune_shop) {
     CHECK(all == 10500 + 13500 + 16500 + 22500 + 27500 + 47500);
     CHECK(gt.buy_all_tires());
     CHECK(gt.can_buy_all_tires() == Check::AlreadyHaveTires);
+    // Change Parts fits one end only (issue 317): front super-hard (58) keeps the soft rear, then rear
+    // medium (72) keeps that front.
+    GarageCar& rc = *gt.state().ride_car();
+    CHECK(gt.fit_goods(rc, 58));
+    CHECK(rc.parts[size_t(part_slot(28))] == find_part(data->db, "r34_gtr_v_99", 58)->id);
+    CHECK(rc.parts[size_t(part_slot(29))] == find_part(data->db, "r34_gtr_v_99", 74)->id);
+    CHECK(gt.fit_goods(rc, 72));
+    CHECK(rc.parts[size_t(part_slot(28))] == find_part(data->db, "r34_gtr_v_99", 58)->id);
+    CHECK(rc.parts[size_t(part_slot(29))] == find_part(data->db, "r34_gtr_v_99", 72)->id);
     // Wash / oil / wheels.
     s64 c1 = gt.state().credits;
     CHECK(gt.wash() && gt.change_oil());
@@ -785,6 +867,40 @@ TEST(gtmode_disc_game_complete_prize) {
     CHECK(gt.award_prizes("L0B0000").empty() && gt.state().garage.size() == 1); // once
 }
 
+// Every prize set of the disc is earned by the results that win it, with no check (the save
+// editor's Receive prize cars, public issue 210), on every release: none at the start;
+// everything but the 100 % completion set with every GT-mode result won, every licence gold and
+// every time trial cleared; all of them with the arcade won too. Each set's car comes once.
+TEST(gtmode_disc_earned_prizes) {
+    Disc* disc = test::any_region_disc();
+    if (!disc) SKIP("needs GT3R_DISC");
+    Vfs vfs(&disc->volume());
+    auto data = std::make_shared<GtData>();
+    CHECK(data->load([&](const std::string& p) { return vfs.read(p); }));
+    GtMode gt(data);
+    GameState& s = gt.state();
+    CHECK(gt.earned_prizes().empty());
+    size_t sets = 0;
+    for (const PrizeSet& p : data->prizes) sets += !p.cars.empty();
+    CHECK(sets >= 90);
+    for (const std::string& c : data->race_codes) s.race_best[c] = 0;
+    for (LicenseTestRecord& t : s.license_tests) t.medal = Medal::Gold, t.best_time = 1;
+    s.arcade.at_best_rank.fill(0);
+    std::vector<const PrizeSet*> due = gt.earned_prizes();
+    CHECK(due.size() == sets - 1 && gt.completion() < 1);
+    for (const PrizeSet* p : due) CHECK(p->name != "achieve_complete");
+    for (int i = 0; i < gt.arcade_course_count(); ++i) s.arcade.best[size_t(2 * gt.arcade_course_count() + i)] = 0;
+    CHECK(gt.completion() == 1 && gt.earned_prizes().size() == sets);
+    std::vector<int> got = gt.award_earned_prizes();
+    CHECK(got.size() == sets && s.garage.size() == sets && s.prize_cars == sets && s.prizes_given.size() == sets);
+    CHECK(gt.earned_prizes().empty() && gt.award_earned_prizes().empty());
+    // The A licence's car, as its check gives it (gt_mode §9: one candidate).
+    const PrizeSet* a = data->prize_set("L0A0000");
+    CHECK(a && a->cars.size() == 1);
+    for (int g : got)
+        if (a && s.garage[size_t(g)].origin == a->name) CHECK(s.garage[size_t(g)].car == data->prize_candidate(a->cars[0]).car);
+}
+
 TEST(gtmode_disc_entry_rules) {
     NEED_DATA();
     GtMode gt(data);
@@ -811,6 +927,59 @@ TEST(gtmode_disc_entry_rules) {
     // Dirt events need dirt tires.
     auto dirt = gt.rules("Dtahiticircuit_0001");
     CHECK(dirt && dirt->dirt_tires);
+}
+
+// Public issue 331: the Roadster Endurance (car class 3, normal cars only) refused a stock Miata
+// whose settings had been changed. GT3's tuned test (0x2362B8) reads only the parts: settings
+// never count, a part upgrade does, and so does a stock part above its first stage (the tuner
+// cars).
+TEST(gtmode_disc_normal_car_rule) {
+    NEED_DATA();
+    if (!data->db.event("Eroadster_n_0001") || !data->db.car("roadster_rs_00") || !data->db.car("spoon_s2000_00"))
+        SKIP("needs the Roadster Endurance, the Miata LS and the Spoon S2000");
+    GtMode gt(data);
+    gt.state().credits = 10000000;
+    for (int i = 0; i < 6 * 8; ++i) gt.state().license_tests[size_t(i)].medal = Medal::Gold;
+    auto r = gt.rules("Eroadster_n_0001");
+    CHECK(r && r->car_class == 3 && r->regulation == "reg_roadster");
+    CHECK(gt.buy_car("roadster_rs_00") == 0);
+    GarageCar& miata = gt.state().garage[size_t(gt.state().ride)];
+    CHECK(gt.can_enter("Eroadster_n_0001") == Check::Ok);
+    // Settings off the stock ones: still a normal car.
+    miata.settings.brake_front += 1;
+    miata.settings.tcs = 0;
+    CHECK(!gt.tuned(miata));
+    CHECK(gt.can_enter("Eroadster_n_0001") == Check::Ok);
+    // A sports muffler fitted: tuned, refused.
+    CHECK(gt.buy_part(37) && gt.fit_part(37));
+    CHECK(gt.tuned(miata));
+    CHECK(gt.check_entry("Eroadster_n_0001", miata).car_class);
+    CHECK(gt.can_enter("Eroadster_n_0001") == Check::RegulationViolation);
+    // Back on the stock muffler: a normal car again.
+    CHECK(gt.fit_part(36));
+    CHECK(!gt.tuned(miata));
+    // Public issue 620: tires never count. On the PS2 the stock Roadster on sports or racing
+    // tires still enters (checked in PCSX2 on the NTSC-U v1.10 disc).
+    const data::Car* stock = data->db.car(miata.car);
+    const size_t front_tire = size_t(part_slot(int(data::TableId::FrontTire)));
+    const size_t rear_tire = size_t(part_slot(int(data::TableId::RearTire)));
+    CHECK(gt.buy_part(57) && gt.fit_part(57)); // sports
+    CHECK(miata.parts[front_tire] != stock->parts[front_tire] && miata.parts[rear_tire] != stock->parts[rear_tire]);
+    CHECK(!gt.tuned(miata));
+    CHECK(gt.can_enter("Eroadster_n_0001") == Check::Ok);
+    CHECK(gt.buy_part(63) && gt.fit_part(63)); // racing soft
+    CHECK(miata.parts[front_tire] != stock->parts[front_tire] && miata.parts[rear_tire] != stock->parts[rear_tire]);
+    CHECK(!gt.tuned(miata));
+    CHECK(gt.can_enter("Eroadster_n_0001") == Check::Ok);
+    // Racing tires and a muffler: the muffler still makes it tuned.
+    CHECK(gt.fit_part(37));
+    CHECK(gt.can_enter("Eroadster_n_0001") == Check::RegulationViolation);
+    CHECK(gt.fit_part(36));
+    // A tuner car as it comes counts as tuned (its stock parts are above the first stage).
+    const data::Car* spoon = data->db.car("spoon_s2000_00");
+    CHECK(GtMode::tuned(data->db, spoon->label, spoon->parts));
+    const data::Car* s2000 = data->db.car("s2000_a_99");
+    CHECK(s2000 && !GtMode::tuned(data->db, s2000->label, s2000->parts));
 }
 
 TEST(gtmode_disc_licenses) {
@@ -953,6 +1122,67 @@ TEST(gtmode_disc_ps2_save_roundtrip) {
         threw = true;
     }
     CHECK(threw);
+}
+
+// The paint words of the exported cars (issue 308): the color's id, which the original looks up without a check, then its
+// place in the model's list. The gear words are 16-bit.
+TEST(gtmode_disc_ps2_save_paints) {
+    Disc* disc = test::any_region_disc();
+    if (!disc) SKIP("needs GT3R_DISC");
+    Vfs vfs(&disc->volume());
+    auto data = std::make_shared<GtData>(); // (its own: a mod car is added to it)
+    CHECK(data->load([&](const std::string& p) { return vfs.read(p); }));
+    const std::string label = "r34_gtr_v_99";
+    if (data->game == GameKind::Concept || !data->db.car(label)) SKIP("a Gran Turismo 3 disc");
+    // Every car has a paint list, and every paint an id.
+    for (const data::Car& c : data->db.cars()) {
+        const int n = data->color_count(c.label);
+        CHECK(n > 0);
+        for (int k = 0; k < n; ++k) CHECK(data->color_id(c.label, k) != 0 && data->color_id(c.label, k) != 0xFFFFFFFFu);
+    }
+    const int n = data->color_count(label);
+    CHECK(n > 2);
+    const size_t cars = 0x130;
+    auto words = [&](const GtMode& gt) {
+        const Bytes p = ps2_payload(export_ps2_save(gt.state(), *data));
+        return std::pair<u32, int>(rd32(p, cars + 0x08), int(rd32(p, cars + 0x0C)));
+    };
+    GtMode gt(data);
+    gt.state().credits = 1000000000; // (yen on NTSC-J)
+    CHECK(gt.buy_car(label, 2) == 0);
+    CHECK(words(gt) == std::make_pair(data->color_id(label, 2), 2));
+    const Bytes p = ps2_payload(export_ps2_save(gt.state(), *data));
+    CHECK(gt.state().garage[0].settings.gears[7] == -999 && rd32(p, cars + 0x10C) == 0xFC19);
+    CHECK(import_ps2_save(export_ps2_save(gt.state(), *data), *data).garage[0].settings.gears == gt.state().garage[0].settings.gears);
+    // A custom color is the disc paint whose finish it takes; one that is gone is the first.
+    race::CarColors colors;
+    CHECK(colors.load(vfs));
+    race::CustomPaints custom(colors);
+    race::CustomPaint paint;
+    paint.model = data->db.model_of(*data->db.car(label)), paint.rgb = 0x123456, paint.finish = 1;
+    int index = -1;
+    CHECK(custom.add(paint, nullptr, &index) && index == n);
+    gt.state().garage[0].color = index;
+    CHECK(words(gt) == std::make_pair(data->color_id(label, 0), 0));
+    race::set_custom_paints(std::make_shared<race::CustomPaints>(custom));
+    CHECK(words(gt) == std::make_pair(data->color_id(label, 1), 1));
+    race::set_custom_paints(nullptr);
+    // A mod car stays out of the file; the ride car is still the ride car.
+    std::string err;
+    auto def = data::parse_mod_car("[car]\nlabel = syn_mod\nname = Mod\ndonor = r34_gtr_v_99\n", &err);
+    CHECK(def && data::add_mod_car(data->db, *def, &err));
+    data->db.rebuild();
+    CHECK(gt.add_car("syn_mod", 0) == 0); // (newest first)
+    CHECK(gt.state().garage.size() == 2 && gt.state().ride == 1);
+    const Bytes file = export_ps2_save(gt.state(), *data);
+    CHECK(rd32(file, 4) == 0x112BC + 0x204 * 1 + 0x44 * (gt.state().wheels.size() + 1));
+    const GameState s = import_ps2_save(file, *data);
+    CHECK(s.garage.size() == 1 && s.garage[0].car == label && s.ride == 0);
+    gt.state().garage[0].car = "gone_mod"; // (a mod no longer installed)
+    CHECK(import_ps2_save(export_ps2_save(gt.state(), *data), *data).garage.size() == 1);
+    gt.state().garage[0].car = "syn_mod";
+    gt.ride(0);
+    CHECK(import_ps2_save(export_ps2_save(gt.state(), *data), *data).ride == -1);
 }
 
 // Verified against a new game saved by the original (PCSX2): exporting the imported
@@ -1369,6 +1599,42 @@ TEST(gtmode_disc_demo_tuned_save) {
     CHECK(write_save(out, gt.state()));
 }
 
+// The auto-level slider (gt_mode §14, 0x1662F0): each change rebuilds the gear sliders' ranges from the reference final
+// as it is at that moment, then the reference follows the final; so with a final changed since the reference was set,
+// the first change ranges around the old reference and the next around the final. A page opening builds them from the
+// reference as it then is.
+TEST(gtmode_disc_gear_auto_level_ranges) {
+    NEED_DATA();
+    GtMode gt(data);
+    gt.state().credits = 2000000;
+    CHECK(gt.buy_car("r34_gtr_v_99") == 0);
+    CHECK(gt.buy_part(22) && gt.fit_part(22)); // fully customizable transmission
+    GarageCar& real = *gt.state().ride_car();
+    const int r0 = real.ref_final;
+    real.settings.final_drive = r0 + 200; // a final committed without an auto-level change
+    const int f = real.settings.final_drive;
+    GarageCar work = real;
+    auto hi1 = [&](int level, int ref) {
+        sim::CarSettings c = work.settings;
+        c.gear_slider = level, c.final_drive = ref;
+        CHECK(sim::apply_gear_slider(gt.db(), work.parts, c));
+        return c.gears[1] * 9 / 8;
+    };
+    auto range_hi1 = [&] {
+        std::optional<SliderRange> r = slider_range(gt, real, work, "slider_gear_ratio_1");
+        return r ? r->sub_end - 1 : -1;
+    };
+    const int level = work.settings.gear_slider;
+    CHECK(range_hi1() == hi1(level, r0));
+    CHECK(slider_set(gt, real, work, "slider_gear_auto_level", level - 1, ""));
+    CHECK(work.ref_final == f && range_hi1() == hi1(level - 1, r0));
+    CHECK(slider_set(gt, real, work, "slider_gear_auto_level", level - 2, ""));
+    CHECK(range_hi1() == hi1(level - 2, f) && hi1(level - 2, f) != hi1(level - 2, r0));
+    CHECK(work.settings.gears[1] <= hi1(level - 2, f));
+    work.range_ref_final = 0; // the page opens again
+    CHECK(range_hi1() == hi1(level - 2, f));
+}
+
 TEST(gtmode_disc_setting_files) {
     NEED_DATA();
     GtMode gt(data);
@@ -1448,7 +1714,9 @@ TEST(gtmode_disc_change_parts_rows) {
     CHECK(row(*vitz, "parts_eng_turbine") == pt("STAGE_1") && row(*vitz, "parts_eng_inter_cooler") == pt("NO_EQUIP"));
     // Tyres; on a dirt event the dirt tyres when owned, else "----".
     CHECK(row(*vitz, "parts_tir_f") == pt("TIRE_NORMAL") && row(*vitz, "parts_tir_r") == pt("TIRE_NORMAL"));
-    CHECK(gt.fit_goods(*vitz, 63));
+    CHECK(gt.fit_goods(*vitz, 63)); // one end at a time, as Change Parts fits them
+    CHECK(row(*vitz, "parts_tir_f") == pt("TIRE_SOFT") && row(*vitz, "parts_tir_r") == pt("TIRE_NORMAL"));
+    CHECK(gt.fit_goods(*vitz, 74));
     CHECK(row(*vitz, "parts_tir_f") == pt("TIRE_SOFT") && row(*vitz, "parts_tir_r") == pt("TIRE_SOFT"));
     CHECK(row(*vitz, "parts_tir_f", true) == "----" && row(*vitz, "parts_tir_r", true) == "----");
     vitz->owned.set(66);

@@ -28,9 +28,12 @@ std::string save_to_text(const GameState& s);
 GameState load_from_text(const std::string& text);
 
 // The user data folder (with a trailing separator): SDL_GetPrefPath, or the executable's
-// folder in portable mode (portable.ini beside it), or GT3R_DATA_DIR when set; the app keeps
-// mods, config, saves and replays there.
+// folder in portable mode (portable.ini beside it; on macOS the folder holding gt3r.app first),
+// or GT3R_DATA_DIR when set; the app keeps mods, config, saves and replays there.
 std::string user_data_dir();
+// The folder holding a macOS app bundle whose base path (SDL_GetBasePath) is `base`
+// (".../gt3r.app/Contents/Resources/"), with a trailing '/'; "" when `base` is not a bundle's.
+std::string app_bundle_folder(const std::string& base);
 bool write_save(const std::string& path, const GameState& s, std::string* error = nullptr);
 // nullopt when there is no save at `path` or it cannot be read (damaged, or from a newer
 // version); `error` says which, host_path_exists() tells them apart.
@@ -48,6 +51,12 @@ GameState import_ps2_save(ByteSpan file, const GtData& data);
 // GAMEDATA file from a state (fields this reimplementation does not track
 // are written as a new game has them).
 Bytes export_ps2_save(const GameState& s, const GtData& data);
+
+// A Gran Turismo Concept disc's game save (concept §11: version 100.x, its own blocks) goes through the same
+// calls: import_ps2_save, export_ps2_save and the file-level ones below read and write the save of the disc's game.
+// The save directory (and data file) of the disc's release: ps2_game_dir(region) for Gran Turismo 3, a Concept
+// release's own (BESCES-50858GAMEDATA for the European Tokyo-Geneva).
+std::string ps2_save_name(const GtData& data);
 
 // The original's memory-card save directory for the game file (gt_mode §12.2):
 // BASCUS-97102GAMEDATA/ {BASCUS-97102GAMEDATA, icon.sys, icon0.ico, thumbnail}. Each release

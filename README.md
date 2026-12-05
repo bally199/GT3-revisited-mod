@@ -1,46 +1,117 @@
 # GT3 Revisited
 
 An open-source reimplementation of the *Gran Turismo 3 A-Spec* engine for
-modern platforms: **Windows, macOS, Linux, Android, iOS and Meta Quest (VR)**.
+modern platforms: **Windows, macOS, Linux, Android, iOS, Meta Quest and PC VR**.
 
-GT3 Revisited contains **no game data or assets**. It needs a
-disc image (`.iso` or `.chd`) that you made from your own copy of the game. At runtime
-it reads the image directly and decodes the assets. Nothing is extracted to
-disk or redistributed.
+[Download the latest release](../../releases/latest) ·
+[Installing](#installing) · [FAQ](#faq) · [Modding](docs/MODDING.md) ·
+[Controllers](docs/INPUT.md) · [Discussions](../../discussions)
 
-> **Status: the whole game is playable.** Everything in the original is
-> implemented: GT Mode (dealers, garage, tuning, licenses, championships,
-> endurance races with pit stops, endings), Arcade (single race, time trial,
-> free run, 2-player split screen), AI opponents, replays with the TV
-> cameras, the Replay Theater and Analyzer, movies, music and sound, all from
-> your disc. The physics is verified against the original. The remaining
-> differences are small and listed [below](#differences-from-the-original).
+You need a disc image (`.iso` or `.chd`) of your own copy of the game. Nothing
+from the game is included here. Cars, courses, menus, movies and music are
+loaded from your image at runtime and never extracted to disk.
 
-## What you get
+## What is this?
 
-| | |
-|---|---|
-| **The game** | GT Mode, Arcade, licenses, 2P battle, Replay Theater, Options: the game's own menus, text (every language on the disc), fonts, movies and soundtrack |
-| **Faithful racing** | physics, AI, cameras, HUD, replays, lighting, reflections, smoke and sounds reimplemented from the original's behaviour and compared side by side with it |
-| **Online battle** | the arcade's i.LINK Battle rebuilt for the internet and LANs: up to 6 players, session codes, no port forwarding |
-| **Quick race** | any of the game's events with any car, nothing to unlock; custom races: any course and laps, your own lineup of opponents (any car, color and skill) and your place on the grid, saved by name |
-| **Saves** | any number of named saves; import from and export to the PS2 original |
-| **Modern display** | any resolution and aspect ratio, widescreen, high refresh rates (or a 60 fps limit), MSAA, dynamic resolution, or the original 640×448 look |
-| **VR** | Meta Quest: the menus on a large virtual screen, races in stereo from the driver's seat, Touch controllers (sticks and analog triggers, or grab a steering wheel) |
-| **Controllers** | keyboard, any gamepad, wheels and pedals, all remappable; analog pressure buttons, DualSense adaptive triggers, Xbox impulse triggers, wheel force feedback, tilt steering, touch controls on phones and tablets (move, resize or hide each one) |
-| **Mods** | replace any game file, add music, add new cars (electric ones too) to the dealers |
+A native C++ port of GT3. Each part of the game was ported or rewritten to run
+on modern hardware:
 
-## How it's built
+- **Physics, AI and race rules** are ported from GT3 routine by routine, in
+  the same order of operations, with the PS2's single-precision float rounding
+  reproduced in software. They're checked step by step against the original,
+  with identical results on x86-64 and ARM.
+- **Rendering** is a native renderer on Vulkan and Metal through SDL_GPU, with
+  OpenGL ES for GPUs without Vulkan. GT3's models, courses, lighting,
+  reflections and effects are drawn at your resolution and aspect ratio, not
+  upscaled from 640×448. Physics ticks at GT3's 60 Hz, and frames between
+  ticks are interpolated for higher refresh rates.
+- **Menus, GT Mode, the HUD, cameras, replays and sound** are rewritten to
+  match the original, using the disc's own layouts, text, fonts and audio.
 
-GT3 Revisited is an independent reimplementation. The disc's file formats
-are documented in [FORMATS](docs/FORMATS.md) and
-[docs/formats/](docs/formats/), and how the game behaves is described per
-system in [docs/behaviour/](docs/behaviour/) (physics, AI, GT Mode, menus,
-race presentation, sound, music), with implementation notes in
-[docs/dev/](docs/dev/). It is verified against the original, side by side
-and with automated tests. It contains no game data or assets; all game
-content is read from your own disc at runtime. The rules for contributions
-are in [CONTRIBUTING](CONTRIBUTING.md).
+Open your disc image to start at the opening movie and title screen, as on a
+PS2.
+
+## Features
+
+- The full game: GT Mode, Arcade, licenses, championships, endurance races
+  with pit stops, 2-player split screen, the Replay Theater
+- Any resolution, widescreen, high refresh rates and MSAA, or the original
+  640×448 if you prefer it
+- Online races for up to 16 players on PC, Mac, Linux, Android and Quest, with
+  a session code and no port forwarding. The host can fill the grid with CPU
+  cars up to 32 in all and set car rules, and everyone picks tires and tunes
+  their car in the lobby. Players without someone's mod car can download it
+  from the lobby.
+- VR on the Meta Quest (standalone, no PC) and PC VR headsets: stereo 3D with
+  head tracking, the HUD in front of you, and the menus on a big screen
+- Phones and tablets: touch controls you can move and resize, tilt steering,
+  or a controller
+- Wheels with force feedback, DualSense adaptive triggers, Xbox impulse
+  triggers, and every control remappable
+- Quick race: any event with any car, nothing to unlock. In a custom race you
+  pick the track, the laps, up to 31 opponents with their cars, colors and
+  skill, and your grid slot.
+- Custom cameras: build your own race views in the camera editor (chase, hood,
+  cockpit) with your own field of view and mirror, and share them
+- NTSC-U, PAL and NTSC-J discs, the *Gran Turismo Concept* discs, and modded
+  discs like GT3: Concept
+- Playable on budget phones, 90 fps on the Quest 3, and an OpenGL ES renderer
+  for old PCs without Vulkan
+
+### Mods
+
+- Texture packs at any resolution. Dump the game's textures from the Mods
+  screen, edit them, and reload them live without restarting. You can convert
+  PCSX2 texture packs too.
+- New cars at the dealers, in the arcade and online, electric ones too
+- Your own GT Mode events and championships with the Event creator, with a
+  pool of up to 32 opponents per race, shared as a .zip
+- Your own music as race songs (MP3, FLAC, WAV or Ogg)
+- Import and export saves for a real PS2 or PCSX2 memory card, plus a save
+  editor
+
+### Smaller stuff
+
+- Extra views: bumper with no mirror, far chase, free look on the right stick,
+  and the driver's view of any car in replays
+- mph or km/h on any disc
+- Skip songs from the pause menu, or with a button combo mid-race
+- Full detail on distant cars, and the showroom's detailed wheels in races
+- Replay effects (blur, heat haze, vignette) on or off
+- A Car database with torque curves, a Movie theater and a Music jukebox
+- Background input, for playing with the game on a second monitor
+- A disc library for switching discs, and a save folder you can sync between
+  devices
+- In-game updates, Discord status, F12 screenshots
+
+All of it is optional. Turn it off and it's GT3 as it was.
+
+## FAQ
+
+**Is it an emulator or a recomp?** Neither. It's a native port with no PS2
+code in it at runtime ([What is this?](#what-is-this)).
+
+**Do I need a PS2 BIOS?** No, just your disc image.
+
+**Will it run on my PC or phone?** Probably. Most PCs from the last 15 years,
+Apple Silicon Macs (macOS 12 or later), Android 7 or later and iOS 16 or later.
+On phones the defaults are lighter settings.
+
+**Can I play online with friends on other devices?** Yes. PC, Mac, Linux,
+Android and Quest players can race together, on any region's GT3 disc
+([Online](#online)).
+
+**Can I use my PCSX2 texture packs and saves?** Yes. Convert packs from the
+Mods screen, and import saves or PCSX2 memory cards from the Load game page
+([Saves](#saves)).
+
+**Is it finished?** The whole game is playable. The few differences from the
+original are [listed below](#differences-from-the-original).
+
+**Found a bug?** Open an [issue](../../issues) and attach the log (Settings →
+Disc & saves → Show the log).
+
+**Is it free?** Yes. It's open source, with no account and nothing to buy.
 
 ## Installing
 
@@ -74,6 +145,13 @@ certificate, so the first launch needs one extra step:
   SideQuest / Meta Quest Developer Hub). Copy your disc image into the
   headset's **Download** folder over USB. The game is in the library under
   **Unknown Sources**. Details: [VR](docs/dev/VR.md).
+- **PC VR** (Windows x64, Quest Link, SteamVR or any other OpenXR runtime): use
+  `gt3r-windows-x64-vr.zip` in place of the Windows package. Start your headset's
+  software first; with no headset the game opens in its window. With both Meta's
+  software and SteamVR installed, **Settings → VR → Headset software** picks one.
+  Wheels, pads and VR controllers all drive, and the window shows what the headset
+  shows. Bind **Recenter view** to a wheel button in **Settings → Controls**, or
+  press F9. Details: [VR](docs/dev/VR.md).
 - **iPhone and iPad** (iOS 16 or later): there is no package, because an iOS
   app has to be signed for the device it runs on. Build it on a Mac and install
   it with Xcode and your own Apple ID; a free account is enough
@@ -85,17 +163,25 @@ Direct links to the newest release, always the same:
 [gt3r-macos-arm64.zip](https://github.com/matt-pulsipher/GT3-revisited/releases/latest/download/gt3r-macos-arm64.zip),
 [gt3r-linux-x86_64.tar.gz](https://github.com/matt-pulsipher/GT3-revisited/releases/latest/download/gt3r-linux-x86_64.tar.gz),
 [gt3r-android.apk](https://github.com/matt-pulsipher/GT3-revisited/releases/latest/download/gt3r-android.apk),
-[gt3r-quest.apk](https://github.com/matt-pulsipher/GT3-revisited/releases/latest/download/gt3r-quest.apk).
+[gt3r-quest.apk](https://github.com/matt-pulsipher/GT3-revisited/releases/latest/download/gt3r-quest.apk),
+[gt3r-windows-x64-vr.zip](https://github.com/matt-pulsipher/GT3-revisited/releases/latest/download/gt3r-windows-x64-vr.zip).
 The game's **Download update** uses them.
+
+**Nightly builds**: the [nightly](../../releases/tag/nightly) prerelease holds
+the newest `master` that passed its tests, rebuilt each day it changes, for
+trying fixes before they are released. It may have bugs the releases don't. It
+plays online with the releases of its x.y, uses the same settings and saves, and
+tells you when a newer release is out, but not about newer nightlies. On Android,
+going back from a nightly to an older release means uninstalling first.
 
 Or build it yourself ([Building](#building)); a build from source needs none
 of the steps above.
 
 ## Running
 
-You need a disc image of *Gran Turismo 3 A-Spec*. The NTSC-U releases
-(SCUS-97102 and the PBPX-95503 bundle disc) are verified; other regions are
-untested ([COMPATIBILITY](docs/COMPATIBILITY.md)). Use a `.iso` image or a `.chd`
+You need a disc image of *Gran Turismo 3 A-Spec* or *Gran Turismo Concept*.
+The NTSC-U, PAL and NTSC-J releases of GT3 are verified; the list, and the
+Concept discs, are in [COMPATIBILITY](docs/COMPATIBILITY.md). Use a `.iso` image or a `.chd`
 created from it with `chdman createdvd`.
 
 ```bash
@@ -109,9 +195,11 @@ You can also drag the `.iso` or `.chd` onto the window. On Android and the Quest
 **Open disc image** and pick the file ([android/README.md](android/README.md)). On
 iOS, **Open disc image** shows the Files app's picker: the image can be anywhere it
 reaches (On My iPhone, a network share, another app's folder) and is read where it
-is, never copied. The path is remembered, with the last five discs you opened. If the remembered disc
+is, never copied. Every disc you open joins the disc library (**Discs...** in the main menu,
+or Settings > Disc & saves), which remembers what each one is; picking another disc there
+goes straight to its title menu. If the remembered disc
 is missing at startup (moved, or on a drive that isn't connected), the first
-screen says which file failed and offers the recent discs that still exist.
+screen says which file failed and offers the library's discs that are there.
 
 The game starts like GT3: the opening movie (skip with Cross/Start), then the
 title menu. Press **Select** on the title menu, or click/tap the **GT3R
@@ -126,16 +214,17 @@ game:
 | Mods | enable or disable installed mods |
 | Music jukebox | the soundtrack from your disc |
 | Quick race | any event with any car, or a custom race with your own grid of opponents |
+| Event creator | make your own GT Mode events (docs/MODDING.md "Adding events") |
 | Time trial | any car on any course; saved replays |
 | Movie theater | the game's movies |
-| Car database | specs, torque curves, upgrades and events |
+| Car database | specs, torque curves, upgrades and events; export cars as mods, sell a car's stock wheels at the wheel shop |
 | Save editor | change a GT Mode save (below) |
-| Change disc image... | recent discs, or browse |
+| Discs... | your disc library: switch discs, or add one |
 | Developer options | asset browser, viewers and test screens for working on the project |
 | Quit | |
 
 Keys: **F11** toggles fullscreen and **F12** saves a screenshot to
-`screenshots/` in the user data folder.
+`screenshots/` in the user data folder. In PC VR, **F9** recenters the view.
 
 ### User data folder
 
@@ -150,24 +239,26 @@ Settings, saves, replays, mods and screenshots live in:
   Revisited** and in Finder when the device is connected (the Mods screen's
   **Open folder** goes there); a copy of the disc image can go there too
 
-If a `portable.ini` file sits next to the executable, all user data is kept
-beside it instead. Saves and replays can go in another folder of your choice
-([Saves](#saves)).
+If a `portable.ini` file sits next to the executable (on macOS, next to
+`gt3r.app`), all user data is kept beside it instead. Saves and replays can go
+in another folder of your choice ([Saves](#saves)).
 
 | In the folder | |
 |---|---|
 | `config.ini` | settings (below) |
-| `saves/` | GT Mode saves (below), unless Settings chooses another save folder |
-| `replays/` | saved replays (`.gt3replay`), listed by the Replay Theater and Time trial; in the save folder too |
+| `saves/` | GT Mode saves (below), unless Settings chooses another save folder; a folder per region and per disc of its own ([COMPATIBILITY](docs/COMPATIBILITY.md#the-disc-library)) |
+| `replays/` | saved replays (`.gt3replay`), listed by the Replay Theater and Time trial; in the save folder too, by disc as `saves/` |
 | `mods/` | installed mods ([MODDING](docs/MODDING.md)) |
 | `music/` | your own race music (below), unless Settings chooses another folder |
 | `music_playlist.txt` | your songs' playlist (their order and check marks) |
 | `music_songs.txt` | your songs as the last scan found them, and how loud each is (so the next start has them at once) |
 | `screenshots/` | F12 screenshots |
+| `gt3r.log` | this session's log, for bug reports (Settings → Disc & saves → **Show the log**); after a crash it ends with why the game closed. Your home folder shows as `~` and your user name as `<user>`; it stops at a few MB |
+| `gt3r.prev.log` | the session before this one's log (the one that crashed, once you start the game again) |
 
 ### Your music
 
-Your own MP3, FLAC and WAV files can play as race songs: choose their folder
+Your own MP3, FLAC, WAV and Ogg files can play as race songs: choose their folder
 in **Settings → Audio → Music folder** (or copy them into `music/`) and they
 play in place of the disc's. The **Both** and **Original** tabs in the game's
 **Options → Favorite Music List** mix them with the disc's or go back to it. In
@@ -186,7 +277,9 @@ are only there:
 | Section / key | Values | |
 |---|---|---|
 | `[game] disc` | path | disc opened at startup |
-| `[game] recent1`..`recent5` | paths | recently opened discs, newest first |
+| `[game] recent1`..`recent32` | paths | the disc library, most recently opened first |
+| `[disc_library]` | | what each library disc is, as of when it was last opened |
+| `[game] new_car_asm`, `new_car_tcs` | `stock` / `off` | the ASM and TCS of cars you buy or win in GT Mode (and the save editor's, and GT Concept's garage cars): stock (default), as the game delivers them, or off, Level 0 on the car's Setting page. The car still counts as a normal car in events (Settings → General → New cars) |
 | `[app] start` | `game` / `hub` | start with the game, or in Developer options |
 | `[video] fullscreen` | `on` / `off` | desktop window mode (F11) |
 | `[video] aspect` | `16:9` / `4:3` / `fill` | the game's picture: 16:9 (default), 4:3 like on a 4:3 TV, or the whole screen (races use its full width; menus and movies stay 4:3) |
@@ -202,6 +295,9 @@ are only there:
 | `[video] showroom_wheels` | `on` / `off` | close cars in races get the car menus' detailed rims and tires; `off`: GT3's race wheels. Default on, off for phones and tablets |
 | `[video] sharp_menu_models` | `on` / `off` | cars and prizes in the menus at the screen's resolution; `off`: at the game's own 640x448, like the menu art. Default on; phones and tablets keep license cards and trophies at 640x448 |
 | `[video] heat_haze` | `on` / `off` | GT3's heat shimmer over some trackside camera shots in replays, on some courses. Default off |
+| `[video] depth_of_field` | `off` / `standard` / `high` | GT3's soft focus in replays and demos, on some courses. `standard`: GT3's own blur; `high`: smoother on sharp screens, slower. Default off on phones and tablets, high elsewhere |
+| `[video] replay_vignette` | `on` / `off` | GT3's darker picture corners in replays and demos, on some courses. Default on |
+| `[video] replay_trail` | `on` / `off` | GT3's fading afterimage after some camera cuts in replays. Default on |
 | `[video] gpu` | `auto` / `gles` / `gles_driver` / `0` | the 3D renderer: `auto` = SDL_GPU (Vulkan, Metal), or OpenGL ES where the GPU has no Vulkan (Windows, Linux); `gles` = OpenGL ES first; `gles_driver` = the same on Windows with the graphics driver's OpenGL ES rather than ANGLE; `0` = 2D-only (restart required). Settings offers only the kinds of OpenGL ES that open on the computer |
 | `[video] original_res` | `on` / `off` | *(file)* races at the PS2's 640×448 in a 4:3 frame |
 | `[video] original_filter` | `nearest` / `bilinear` | *(file)* upscaling filter for `original_res` |
@@ -214,10 +310,12 @@ are only there:
 | `[music] show_song` | `on` / `off` | the race song on the pause screen, with L1 / R1 to skip (default on) |
 | `[music] next_race` | `next` / `same` | next (default): a new song every time, as GT3 does; same: a race, restart or replay starts with the song the last one ended on, from its start (Settings → Audio → Next race starts with) |
 | `[music] race_song` | text | the race song playing last (`disc:` or `yours:` and its id), for `next_race = same` |
-| `[race] views` | `all` / `gt3` | race views: GT3's plus bumper without mirror and far chase, or GT3's only |
-| `[race] camera_shake` | `on` / `off` | GT3's in-car vibration |
+| `[race] views` | `all` / `gt3` | race views: GT3's plus bumper without mirror and far chase, or GT3's only (Settings → Cameras); your own cameras follow either |
+| `[race] camera_shake` | `on` / `off` | GT3's in-car vibration (Settings → Cameras) |
+| `[custom_camera<n>]` | `id`, `name`, `enabled`, `mount`, `x` `y` `z`, `yaw` `pitch` `roll`, `body_roll`, `fov`, `car`, `hud`, `mirror`, `mirror_x` `mirror_y` `mirror_size` | your own race cameras, one section each in the camera button's order (Settings → Cameras; made in its camera editor). `mount` (the editor's Anchor): `follow` / `body` / `hood` (seated by the car's own shape) / `incar` (the driver's seat); `body_roll` 0..100: how much the view rolls with the car's body roll (0 level); `car`: `shown` / `hidden` (shown fades the car out while a camera on or in it looks back across it). Keys: [race/custom_cameras.h](src/race/custom_cameras.h). Export all cameras / Export this camera write the same sections to a camera file (`.ini`) that Import cameras adds from, on any device. In a VR headset a camera sets where you sit and which way you face; you look up, down and around with your head |
+| `[cameras] preview_course`, `preview_car`, `preview_paint` | labels, paint index | the camera editor's race: the course and car of your last race |
 | `[race] units` | `kmh` / `mph` | speed unit in races and menus (absent: the disc's, mph on the North American disc, km/h on the European and Japanese ones) |
-| `[race] split` | `auto` / `horizontal` / `vertical` | *(file)* 2P split (default: as GT3) |
+| `[race] split` | `auto` / `horizontal` / `vertical` | 2P split: as GT3 (default; top and bottom, side by side when GT3's Options set 16:9), top and bottom, or side by side (Settings → General → Split screen) |
 | `[race] analog_response` | `linear` / `original` | sticks, triggers, wheels, touch and tilt: a linear response (default) or GT3's DualShock 2 curves (Settings → Controls) |
 | `[input] background` | `on` / `off` | desktop: controllers and wheels keep driving the game while another window is in front, e.g. on a second monitor (default off; Settings → Controls). The keyboard works only in the game's window |
 | `[player1]`, `[player2]` | `controller` (auto, a device name, or keyboard), `keyboard`, `race`, `rumble` (auto, modern, gt3); `phone_vibration` (player 1, Android) | see [INPUT](docs/INPUT.md#controller) |
@@ -225,9 +323,9 @@ are only there:
 | `[ffb]` | see [INPUT](docs/INPUT.md) | DualSense/Xbox triggers and wheel force feedback |
 | `[touch]` | see [INPUT](docs/INPUT.md#touch-controls-phones-and-tablets) | on-screen controls on phones and tablets; Customize layout moves, resizes and hides each one |
 | `[online] server` | host name | relay server (default `gt3r.gameversions.com`; set in the lobby) |
-| `[online] update_check` | `on` / `off` | ask the relay server for a newer version at startup (Settings → Online) |
+| `[online] update_check` | `on` / `off` | ask the relay server for a newer version at startup (Settings → General) |
 | `[options]` | | the game's own Options menu (set in game); ours: `music_source` (`original` / `custom` / `both`; unset: `custom`) and `music_mix` (Both's `order` / `shuffle`), the music list's tabs |
-| `[mods]` | | see [MODDING](docs/MODDING.md) |
+| `[mods.<disc key>]`, `[mods]` | | each disc's mod choices, and earlier versions' ([MODDING](docs/MODDING.md)) |
 
 ### Saves
 
@@ -248,14 +346,16 @@ game's save folder** goes back to them. Play on one device at a time: two
 devices saving the same game at once leave the sync app two copies of it.
 
 **Save editor** (main menu) changes a save of the disc's region: credits,
-prize money, the day, races and wins, the endings seen; the garage (add any car
-of the game in any paint, remove a car, choose the active car, set a car's
-paint, odometer, engine, oil and dirt); each license test's medal; each
+prize money, the day, races, wins and trophies, the endings seen; the garage
+(add any car of the game in any paint, remove a car, choose the active car, set
+a car's paint, odometer, engine, oil and dirt); each license test's medal; each
 race's best place and the championships won; the arcade's courses and car
 levels. Numbers change with Left/Right or a number pad (keyboard digits work
 too). Nothing is written until **Save** (Start); leaving with changes asks
-first. The game being played takes the changes at once. Medals, results and
-cars are set as chosen: the prize cars they would have won are not given.
+first. The game being played takes the changes at once. Medals and results are
+set as chosen; **Receive prize cars** (on the Licenses and Races pages) then
+gives the prize cars they have earned and the save has not received yet, each
+picked the way the game picks it.
 
 **Saves from and to the PS2 original:** on the Load game and File Operation
 pages, "FROM A FILE" imports a save from anywhere (a GT3 Revisited `.sav` or
@@ -267,8 +367,10 @@ edited one imports like any other save. Home → Trade and the arcade's Load Gar
 friend's save the same way. Each release of the original reads only its own
 save, and saves go to and from your disc's: `BASCUS-97102GAMEDATA` (NTSC-U,
 both discs), `BESCES-50294GAMEDATA` (PAL) or `BISCPS-15009GAMEDATA`
-(NTSC-J). `gt3tool` converts on the command line too (it needs your disc for
-the game data):
+(NTSC-J). A Gran Turismo Concept disc's saves work the same way, under that
+release's own name (`BESCES-50858GAMEDATA` for the European Tokyo-Geneva; the
+others are in [docs/COMPATIBILITY.md](docs/COMPATIBILITY.md)). `gt3tool`
+converts on the command line too (it needs your disc for the game data):
 
 ```text
 gt3tool save-import <iso> <ps2 save> <saves folder>/name.sav
@@ -298,8 +400,8 @@ writing to it. Details: [GT_MODE](docs/dev/GT_MODE.md#saves).
 
 ### Online
 
-**Online battle** (main menu, or Arcade → i.LINK Battle) races up to six
-players, each on their own machine:
+**Online battle** (main menu, or Arcade → i.LINK Battle) races up to 16
+players, each on their own machine, with CPU cars up to 32 cars in all:
 
 - **Create a session** shows a code such as `ABCD-EFGH`; the others choose
   **Join with a code** and type it. No port forwarding is needed: players
@@ -313,8 +415,13 @@ players, each on their own machine:
   class lists' cars (raced as the arcade does), and every other car by its weight
   per power, as GT3 classes garage cars.
 - The host's **Car rules** limit the cars: class, production or race cars,
-  drivetrain, NA or turbo, stock cars only, a power limit, mod cars. The car
-  page can list only the cars allowed.
+  drivetrain, NA or turbo, stock cars only, stock settings only, which tires, a
+  power limit, mod cars. The car page can list only the cars allowed. The host can also turn on
+  **Tire wear**.
+- Each player chooses their car's **My tires** (the sets the tune shop sells for it;
+  an arcade car's racing or drift tires too) and can change its **Car setup** in
+  the lobby, within the ranges its parts allow, as in GT Mode's settings menu.
+  The lobby remembers them per car; a GT Mode garage car keeps its own.
 - A GT Mode car races only with parts and settings the game's tune shop and
   settings menu can give it; any other setup (an edited save, say) is refused.
 - **Stability control (ASM)** and **Traction control (TCS)** are your own
@@ -323,6 +430,11 @@ players, each on their own machine:
   everywhere.
 - Every lobby page works with a mouse, touch or a VR controller's pointer too.
 - Mod cars are offered to the other players as checked downloads.
+- Players on any Gran Turismo 3 release (NTSC-U, PAL or NTSC-J) race together.
+  Any other disc, such as a Gran Turismo Concept release or a modified copy,
+  races only against the same disc: the host turns other players away and
+  names both discs. A Gran Turismo Concept disc races online on its own
+  physics.
 - The other players can see your IP address, as in any peer-to-peer game.
 - **Updates.** At startup the game asks the relay server whether a newer
   version exists. That is one small message with the game's version and
@@ -335,11 +447,24 @@ players, each on their own machine:
     shows "Update required to play online" when you open Online battle.
   - Offline play is never blocked. Host / Join by address needs the same
     version on both machines.
-  - Turn the startup check off under Settings → Online ("Check for updates at
+  - Turn the startup check off under Settings → General ("Check for updates at
     startup", or `[online] update_check = off`). **Check now** there asks on
     demand; **Download update** and **Release notes** are there too.
 
 How it works, and how to run your own relay: [ONLINE](docs/dev/ONLINE.md).
+
+### Discord
+
+Your Discord profile can show that you're playing GT3 Revisited, with what
+you're doing: "Arcade race · Tsukuba Circuit", then your car, lap and place.
+It's off until you turn on **Show what you're playing** under Settings → General
+(`[discord] status = on`).
+
+- The game talks only to the Discord app on the same computer. It sends
+  nothing when Discord is closed, and nothing over the internet itself.
+- Windows, macOS and Linux (including Discord's Flatpak and Snap packages).
+  Phones and Meta Quest headsets don't have it.
+- `[discord] app_id` shows the status as another Discord application.
 
 ### Mods
 
@@ -348,7 +473,10 @@ the .zip onto the window on a computer), turns them on and off, and removes
 them. Mods live in `mods/` in the user data folder; **Open folder** opens it
 (on Android and iOS, in the Files app). A mod can replace any file of the game, add
 music, or add cars, defined in small text files, that appear at the dealers,
-in the arcade and online. See [MODDING](docs/MODDING.md).
+in the arcade and online. Texture packs replace the game's textures with PNG
+pictures at any size: **Save textures** saves the disc's textures to start from,
+and **PCSX2 pack** turns a texture pack made for PCSX2 into a mod. The car and
+course viewers export models for Blender. See [MODDING](docs/MODDING.md).
 
 ## Differences from the original
 
@@ -359,8 +487,9 @@ in the arcade and online. See [MODDING](docs/MODDING.md).
 - **Physics** runs at 60 steps a second on every disc, with the rules of the
   disc's release; races, replays and the disc's demonstrations play out as in
   the game ([PHYSICS](docs/dev/PHYSICS.md), European and Japanese discs:
-  [COMPATIBILITY](docs/COMPATIBILITY.md)). Electric mod cars race on their donor
-  car's engine for now ([MODDING](docs/MODDING.md)).
+  [COMPATIBILITY](docs/COMPATIBILITY.md)). Electric mod cars race with an
+  electric drive of our own, which GT3 has no counterpart of
+  ([MODDING](docs/MODDING.md)).
 - A few presentation details are measured from captures rather than
   specified exactly, and a few effects that come from PS2 microcode are
   approximated ([RACE](docs/dev/RACE.md#known-gaps),
@@ -368,6 +497,21 @@ in the arcade and online. See [MODDING](docs/MODDING.md).
 - Added on top, all optional: the main menu, Quick race, extra race views,
   widescreen and high refresh rates, touch controls, modern controller
   features and mods.
+
+## How it's built
+
+The disc's file formats are documented in [FORMATS](docs/FORMATS.md) and
+[docs/formats/](docs/formats/), and how the game behaves is described per
+system in [docs/behaviour/](docs/behaviour/) (physics, AI, GT Mode, menus,
+race presentation, sound, music), with implementation notes in
+[docs/dev/](docs/dev/). The specifications behind those pages, with the
+original program's addresses, are in [docs/specs/](docs/specs/), and the
+method in [REVERSE_ENGINEERING](docs/REVERSE_ENGINEERING.md). The engine is
+verified against the original, side by side, with automated tests and with a
+harness that runs the original's routines from your own disc against ours
+([DIFF_HARNESS](docs/dev/DIFF_HARNESS.md)). It contains no game data or assets; all game
+content is read from your own disc at runtime. The rules for contributions
+are in [CONTRIBUTING](CONTRIBUTING.md).
 
 ## Building
 
@@ -421,6 +565,7 @@ read [CONTRIBUTING](CONTRIBUTING.md) before sending changes.
 
 ```text
 gt3r [disc.iso] [--hub] [--screen <id>] [--browse <vol path>] [--shot <out.png>]
+     [--visible] [--headless] [--pace <n>|display|off]
      [--msaa <n>] [--render-scale <s>] [--no-gpu] [--gles] [--gles-driver] [--help]
 ```
 
@@ -431,7 +576,9 @@ gt3r [disc.iso] [--hub] [--screen <id>] [--browse <vol path>] [--shot <out.png>]
   `database`, `saveeditor`, or a developer tool (`browser`, `gt3menu`, `cars`,
   `courses`, `menu`, `text`, `sound`, `viewer`, ...).
 - `--browse <path>` opens the asset browser on a file in `GT3.VOL`.
-- `--shot out.png` saves a screenshot after a few frames and exits.
+- `--shot out.png` saves a screenshot after a few frames and exits. Scripted runs like this one
+  run without a window; `--visible` shows it, `--headless` hides any run
+  ([TESTING](docs/dev/TESTING.md#scripted-runs)).
 
 On Android and iOS, put one argument per line in `args.txt` in the user data folder.
 
@@ -445,6 +592,8 @@ gt3tool info    <iso>                      identify the disc
 gt3tool ls      <iso> [dir]                list GT3.VOL
 gt3tool extract <iso> <prefix> <outdir>    extract files (decompressed)
 gt3tool tex     <iso> <vol-path> <outdir>  textures to PNG
+gt3tool tex-dump <iso> <outdir>            every texture, named for texture packs
+gt3tool model   <iso> <vol-path> <outdir> --gltf  a car, wheel or prize model as .glb
 gt3tool wav     <iso> <vol-path> <out.wav> music to WAV
 gt3tool bgm     <iso>                      list soundtrack
 gt3tool car     <iso> <label>              a car's catalogue specs
@@ -461,6 +610,10 @@ Run `gt3tool` without arguments for the full list.
 - [FORMATS](docs/FORMATS.md): the disc's file formats
 - [docs/behaviour/](docs/behaviour/): how the original game behaves, per
   system (physics, AI, GT Mode, menus, race presentation, sound, music)
+- [docs/specs/](docs/specs/): the research specifications, with program
+  addresses; [REVERSE_ENGINEERING](docs/REVERSE_ENGINEERING.md): the method,
+  [RE_TOOLKIT](docs/dev/RE_TOOLKIT.md) and [DIFF_HARNESS](docs/dev/DIFF_HARNESS.md):
+  the analysis scripts and the comparison harness
 - [INPUT](docs/INPUT.md): controller support and binding syntax
 - [MUSIC](docs/MUSIC.md): playing your own music in races
 - [MODDING](docs/MODDING.md): making and installing mods
@@ -491,11 +644,21 @@ original program's code in any form.
   ([third_party/fonts/barlow/OFL.txt](third_party/fonts/barlow/OFL.txt)).
   It is compiled into the executable; the game's menus use the fonts from
   your disc.
+- [PromptFont](https://shinmera.com/promptfont) v1.10 by Yukari "Shinmera"
+  Hafner (based on Xolonium by Severin Meyer), the controller and keyboard
+  button icons on our own screens: Copyright 2018-2023 Yukari Hafner, SIL Open
+  Font License 1.1
+  ([third_party/fonts/promptfont/OFL.txt](third_party/fonts/promptfont/OFL.txt)).
+  It is compiled into the executable.
 - [stb_truetype](https://github.com/nothings/stb) v1.26 by Sean Barrett,
-  public domain (or MIT), rasterises that font.
+  public domain (or MIT), rasterises these fonts.
 - [dr_mp3, dr_flac and dr_wav](https://github.com/mackron/dr_libs) by David
-  Reid, public domain (or MIT-0), decode your own music
-  ([third_party/dr_libs](third_party/dr_libs)).
+  Reid, public domain (or MIT-0), and [stb_vorbis](https://github.com/nothings/stb)
+  v1.24 by Sean Barrett, public domain (or MIT), decode your own music and mods'
+  ([third_party/dr_libs](third_party/dr_libs), [third_party/stb](third_party/stb)).
+- [xxHash](https://github.com/Cyan4973/xxHash) v0.8.3 by Yann Collet, BSD
+  2-Clause License, names the disc's textures as PCSX2 does, for PCSX2 texture
+  packs ([third_party/xxhash](third_party/xxhash)).
 - [SDL 3](https://libsdl.org) and [zlib](https://zlib.net), zlib License,
   fetched at build time (Windows builds ship `SDL3.dll`).
 - [libchdr](https://github.com/rtissera/libchdr) v0.3.0, BSD 3-Clause, reads
@@ -504,6 +667,8 @@ original program's code in any form.
   [THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md), which the Windows, macOS and Linux packages ship.
 - The [Khronos](https://github.com/KhronosGroup/OpenGL-Registry) OpenGL ES 3.0
   headers (`third_party/khronos`), MIT and Apache 2.0, for the OpenGL ES renderer.
+- The [Khronos OpenXR loader](https://github.com/KhronosGroup/OpenXR-SDK),
+  Apache 2.0, in the PC VR package with its license (`LICENSE-OpenXR.txt`).
 - [ANGLE](https://chromium.googlesource.com/angle/angle), BSD 3-Clause, built
   with vcpkg: Windows packages ship `libEGL.dll` and `libGLESv2.dll` with its
   license (`LICENSE-ANGLE.txt`).

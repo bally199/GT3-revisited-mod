@@ -26,6 +26,8 @@ public:
     // Every animation on its first frame, fading to the second, weight 1; held when the first
     // frame holds.
     void reset();
+    // reset() for the animations of `group` only (every group when < 0); the others keep their state.
+    void reset(int group);
     // Advances (seconds > 0) or rewinds (seconds < 0) the animations of `group` (every group when
     // < 0) that are not held.
     void update(float seconds, int group = -1);
@@ -77,6 +79,8 @@ public:
     u32 min_alpha(u32 r) const;
     // Recolours the records whose animations changed colour since the last call; returns them.
     std::vector<u32> refresh();
+    // Stops recolouring texture record `index` (a texture pack replaced it).
+    void erase(u32 index);
 
 private:
     struct Record {

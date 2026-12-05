@@ -36,6 +36,11 @@
 //              zero-padded to kVersionQuerySize                                        -> VersionInfo
 //   VersionInfo S -> game  ver latest, ver min_online (0.0.0: none), str release page URL (at
 //              most kMaxReleaseUrl characters, so the reply is never larger than the query)
+//              [, str game id: the query's game tag, when it had one]
+// Game tag (optional; docs/dev/ONLINE.md "Other games on one relay"): any request may end with
+// str id, ver (another game's id and version) after its own fields, before the padding. The
+// relay then answers and enforces that game's versions instead of its main game's; a request
+// without one (the padding's zero byte reads as an empty id) is the main game's.
 // A request with another protocol version gets Error(Version) in its own version's header
 // (the Error layout is the same in every version), so an old game can show "update".
 // Relayed data: "GT3R", u64 key, then one game datagram ("GT3N..."), forwarded unchanged
@@ -58,6 +63,9 @@ constexpr u16 kDefaultRelayPort = 47631;
 constexpr size_t kMinRequest = 64;    // requests are padded to this (every reply to an unverified source is smaller)
 constexpr size_t kVersionQuerySize = 160; // a VersionQuery is padded to this; its VersionInfo is smaller
 constexpr size_t kMaxReleaseUrl = 128;    // the release page URL a server hands out (VersionInfo fits the query)
+constexpr size_t kMaxGameId = 32;         // a game tag's id: 1 to 32 of a-z 0-9 . _ -
+// A VersionQuery with a game tag is padded to this, so its VersionInfo (with the id) is smaller.
+constexpr size_t kTaggedVersionQuerySize = kVersionQuerySize + 1 + kMaxGameId + 6;
 constexpr size_t kRvHeader = 7;       // magic + version + type
 
 enum class Rv : u8 {
@@ -82,7 +90,7 @@ enum class Rv : u8 {
 // A Reservation's state.
 enum class RvSlot : u8 { Granted = 0, Queued = 1, Released = 2, Refused = 3 };
 constexpr u16 kWaitUnknown = 0xFFFF;
-constexpr int kMaxLinks = kMaxPlayers * (kMaxPlayers - 1) / 2; // relayed pairs in one race (15)
+constexpr int kMaxLinks = kMaxPlayers * (kMaxPlayers - 1) / 2; // relayed pairs in one race (120)
 
 enum class RvError : u8 { BadRequest = 1, NotFound = 2, Version = 3, Busy = 4, Denied = 5, UpdateRequired = 6 };
 
@@ -98,6 +106,8 @@ const char* platform_name(RvPlatform p); // "windows", ... ("unknown" for anythi
 // - the update notice shows when the server's latest release is newer: latest > x.y.z for a
 //   release, latest >= x.y.z for a suffixed build (a 0.2.0-dev build is older than the 0.2.0
 //   release) (update_available);
+// - players race together through a relay when their x.y match: the releases of one x.y line
+//   race each other, another x.y does not (same_online_line);
 // - 0.0.0 is "unknown": a min_online of 0.0.0 allows everything, a latest of 0.0.0 is no release.
 struct GameVersion {
     u16 major = 0, minor = 0, patch = 0;
@@ -111,6 +121,8 @@ std::optional<GameVersion> parse_game_version(std::string_view text);
 int compare_core(const GameVersion& a, const GameVersion& b); // x.y.z only: < 0, 0, > 0
 bool meets_minimum(const GameVersion& ours, const GameVersion& min_online);
 bool update_available(const GameVersion& ours, const GameVersion& latest);
+// The same x.y (0.9.0 and 0.9.3: yes; 0.8.2 and 0.9.0: no). An unknown version (0.0.0) matches any.
+bool same_online_line(const GameVersion& a, const GameVersion& b);
 void put_version(Writer& w, const GameVersion& v); // u16 major, minor, patch
 GameVersion get_version(Reader& r);
 
@@ -127,6 +139,17 @@ void rv_pad(Writer& w, size_t size = kMinRequest); // zero padding up to `size`
 bool rv_parse(ByteSpan data, Rv& type, Reader& body);
 // The version of a control datagram (0: not one).
 u16 rv_version(ByteSpan data);
+
+// Another game on the same relay (docs/dev/ONLINE.md "Other games on one relay").
+struct GameTag {
+    std::string id;      // valid_game_id
+    GameVersion version; // that game's (x.y.z)
+};
+bool valid_game_id(std::string_view id);
+void put_game_tag(Writer& w, const GameTag& tag); // str id, ver
+// The tag at the reader's position (a copy: `r` itself does not move). nullopt: none (the
+// padding, the end of the datagram) or not a valid one.
+std::optional<GameTag> get_game_tag(Reader r);
 
 void put_u64(Writer& w, u64 v);
 u64 get_u64(Reader& r);

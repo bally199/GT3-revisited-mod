@@ -6,12 +6,15 @@
 #include "net/protocol.h"
 #include "base/file.h"
 #include "base/sha256.h"
+#include "disc/disc.h"
 #include "disc/volume.h"
+#include "formats/model/gltf.h"
 #include "formats/png_writer.h"
 #include "game/data/car_database.h"
 #include "game/mod_package.h"
 #include "game/gt_mode.h"
 #include "game/gt_state.h"
+#include "game/gt_parts.h"
 #include "game/net_car.h"
 #include "net/geoip.h"
 #include "net/relay_server.h"
@@ -30,7 +33,16 @@
 #include <filesystem>
 #include <functional>
 #include <map>
+#include <memory>
+#include <set>
 #include <thread>
+
+#if defined(__APPLE__)
+#include <netinet/in.h>
+#include <sys/resource.h>
+#include <sys/socket.h>
+#include <unistd.h>
+#endif
 
 using namespace gt3r;
 
@@ -219,6 +231,97 @@ TEST(net_resolve) {
     CHECK(a.port() == 7 && a.to_string() == "[::1]:7");
 }
 
+#if defined(__APPLE__)
+namespace {
+// A plain IPv4 socket on `port` (0 = any) on every interface, as another program might hold one: its fd, or -1.
+int hold_ipv4(u16 port, u16* got = nullptr) {
+    int fd = ::socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+    if (fd < 0) return -1;
+    sockaddr_in s{};
+    s.sin_family = AF_INET;
+    s.sin_addr.s_addr = htonl(INADDR_ANY);
+    s.sin_port = htons(port);
+    socklen_t len = sizeof s;
+    if (::bind(fd, reinterpret_cast<sockaddr*>(&s), len) != 0 || getsockname(fd, reinterpret_cast<sockaddr*>(&s), &len) != 0) {
+        ::close(fd);
+        return -1;
+    }
+    if (got) *got = ntohs(s.sin_port);
+    return fd;
+}
+} // namespace
+#endif
+
+TEST(net_host_port_held_for_ipv4) {
+#if !defined(__APPLE__)
+    SKIP("macOS only");
+#else
+    // macOS does not check a dual-stack bind against IPv4 sockets: a host on a port another program holds for IPv4
+    // would never hear its IPv4 guests. Many held ports make a collision likely when it can happen.
+    rlimit lim{};
+    getrlimit(RLIMIT_NOFILE, &lim);
+    const rlim_t want = std::min<rlim_t>(lim.rlim_max, 4096);
+    if (lim.rlim_cur < want) {
+        lim.rlim_cur = want;
+        setrlimit(RLIMIT_NOFILE, &lim);
+        getrlimit(RLIMIT_NOFILE, &lim);
+    }
+    const int kHeld = std::min(1500, int(lim.rlim_cur) / 2 - 100), kHosts = std::min(400, kHeld / 3);
+    if (kHosts < 20) SKIP("too few file descriptors");
+    std::vector<int> fds;
+    std::set<u16> held;
+    for (int i = 0; i < kHeld; ++i) {
+        u16 p = 0;
+        int fd = hold_ipv4(0, &p);
+        if (fd < 0) break;
+        fds.push_back(fd);
+        held.insert(p);
+    }
+    if (held.empty()) SKIP("no UDP sockets here");
+    {
+        // A named port held for IPv4 is refused, like any port in use.
+        net::UdpSocket named;
+        std::string err;
+        CHECK(!named.open(*held.begin(), &err));
+        CHECK(!named.is_open() && !err.empty());
+        // Any free port never is one of them.
+        std::vector<std::unique_ptr<net::UdpSocket>> hosts;
+        int on_held = 0;
+        for (int i = 0; i < kHosts; ++i) {
+            auto h = std::make_unique<net::UdpSocket>();
+            if (!h->open(0)) break;
+            on_held += int(held.count(h->local_port()));
+            hosts.push_back(std::move(h));
+        }
+        CHECK(int(hosts.size()) == kHosts);
+        CHECK(on_held == 0);
+        // The host keeps its port for IPv4 too, and hears an IPv4 guest on 127.0.0.1.
+        net::UdpSocket& host = *hosts.front();
+        const u16 port = host.local_port();
+        CHECK(hold_ipv4(port) < 0);
+        net::Address to;
+        CHECK(net::resolve("127.0.0.1", port, to));
+        net::UdpSocket guest;
+        CHECK(guest.open_for(to));
+        const u8 hello[3] = {1, 2, 3};
+        CHECK(guest.send_to(to, ByteSpan(hello, sizeof hello)));
+        net::Address from;
+        u8 buf[16];
+        size_t n = 0;
+        settle([&] { return (n = host.recv_from(from, buf, sizeof buf)) != 0; });
+        CHECK(n == 3 && from.port() == guest.local_port());
+        // A named free port works (the one a fresh IPv4 socket got, now let go).
+        u16 free_port = 0;
+        int probe = hold_ipv4(0, &free_port);
+        CHECK(probe >= 0);
+        if (probe >= 0) ::close(probe);
+        net::UdpSocket free_host;
+        CHECK(free_host.open(free_port) && free_host.local_port() == free_port);
+    }
+    for (int fd : fds) ::close(fd);
+#endif
+}
+
 static void session_flow(float loss) {
     FakeClock clock;
     net::Session host, c1, c2;
@@ -367,6 +470,91 @@ TEST(net_mesh_direct_links) {
     CHECK(pump({&host, &c1, &c2}, [&] { return c2.remote(1) && c2.remote(1)->snap.tick == 20; }));
 }
 
+// The host's CPU cars (docs/dev/ONLINE.md "CPU cars"): the lineup and descriptors reach everyone, the grid holds their ids
+// around the players, their states, finishes and contacts travel from and to the host, and no client can speak for one.
+TEST(net_cpu_cars_session) {
+    FakeClock clock;
+    net::Session host, c1, c2;
+    if (!three(host, c1, c2)) SKIP("no UDP sockets here");
+    std::vector<net::Session*> all{&host, &c1, &c2};
+    CHECK(pump(all, [&] { return c1.link(2).direct && c2.link(1).direct; }));
+    net::Settings st;
+    st.course = "trialmt";
+    net::Settings::CpuCar a, b;
+    a.paint = 3, a.skill = 2;
+    for (size_t k = 0; k < a.driver.size(); ++k) a.driver[k] = u8(10 + k);
+    b.paint = 1, b.skill = 0;
+    b.driver[0] = 70;
+    st.cpu = {a, b};
+    st.cpu_place = 1;
+    host.set_settings(st);
+    const Bytes info_a{1, 2, 3}, info_b{4, 5};
+    host.set_cpu_car_info(0, info_a);
+    host.set_cpu_car_info(1, info_b);
+    CHECK(pump(all, [&] {
+        return c1.settings().cpu.size() == 2 && c2.car_info(net::kCpuId + 1) && c1.car_info(net::kCpuId);
+    }));
+    CHECK(c1.settings().cpu == st.cpu && c1.settings().cpu_place == 1);
+    CHECK(*c1.car_info(net::kCpuId) == info_a && *c2.car_info(net::kCpuId + 1) == info_b);
+    // A roster change keeps them (the roster drops the descriptors of players who left).
+    c1.set_ready(true), c2.set_ready(true);
+    CHECK(pump(all, [&] { return host.all_ready(); }));
+    CHECK(pump(all, [&] { return c2.player(1) && c2.player(1)->ready; }));
+    CHECK(c2.car_info(net::kCpuId) && *c2.car_info(net::kCpuId) == info_a);
+    // The grid: one CPU car ahead of the players, the other behind them.
+    host.load();
+    CHECK(pump(all, [&] { return c1.grid().size() == 5 && c2.grid().size() == 5; }));
+    const std::vector<u8> grid{u8(net::kCpuId), 0, 1, 2, u8(net::kCpuId + 1)};
+    CHECK(host.grid() == grid && c1.grid() == grid && c2.grid() == grid);
+    CHECK(c1.link(net::kCpuId).known && c1.link(net::kCpuId).rtt_ms == c1.link(0).rtt_ms);
+    // States: the host's CPU cars reach every client; a client's state never passes for a CPU car's.
+    for (u32 t = 1; t <= 10; ++t) {
+        net::CarSnapshot s;
+        s.player = net::kCpuId;
+        s.tick = t;
+        s.motion.pos = {fbits(float(t)), 0, 0};
+        host.send_cpu_state(s);
+        s.player = net::kCpuId + 1;
+        c1.send_state(s); // (a client cannot)
+        for (net::Session* x : all) x->poll();
+    }
+    CHECK(pump(all, [&] {
+        return c1.remote(net::kCpuId) && c2.remote(net::kCpuId) && c2.remote(net::kCpuId)->snap.tick == 10 && c2.remote(1) &&
+               c2.remote(1)->snap.tick == 10;
+    }));
+    CHECK(c2.remote(net::kCpuId)->snap.motion.pos[0] == fbits(10.0f));
+    CHECK(!c2.remote(net::kCpuId + 1) && !host.remote(net::kCpuId + 1));
+    drain(host), drain(c1), drain(c2);
+    // A CPU car's finish, from the host.
+    host.send_cpu_finish(net::kCpuId + 1, 100.5, 33.25);
+    std::vector<net::Event> f2;
+    CHECK(pump(all, [&] {
+        for (auto& e : drain(c2)) f2.push_back(e);
+        return has(f2, net::Event::Kind::Finish);
+    }));
+    for (const net::Event& e : f2)
+        if (e.kind == net::Event::Kind::Finish) CHECK(e.player == net::kCpuId + 1 && e.time == 100.5 && e.best == 33.25);
+    // Contacts: a client's hit on a CPU car goes to the host; a CPU car's hit on a player comes from the host as that car's;
+    // a client cannot send one as a CPU car.
+    net::Event::Hit hit{7, 1.0f, 2.0f, 300.0f, -400.0f};
+    c2.send_contact(net::kCpuId, hit);
+    host.send_contact(1, hit, net::kCpuId + 1);
+    c1.send_contact(2, hit, net::kCpuId);
+    std::vector<net::Event> eh, e1, e2;
+    CHECK(pump(all, [&] {
+        for (auto& e : drain(host)) eh.push_back(e);
+        for (auto& e : drain(c1)) e1.push_back(e);
+        for (auto& e : drain(c2)) e2.push_back(e);
+        return has(eh, net::Event::Kind::Contact) && has(e1, net::Event::Kind::Contact) && has(e2, net::Event::Kind::Contact);
+    }));
+    for (const net::Event& e : eh)
+        if (e.kind == net::Event::Kind::Contact) CHECK(e.target == net::kCpuId && e.player == 2 && e.contact.jx == 300.0f);
+    for (const net::Event& e : e1)
+        if (e.kind == net::Event::Kind::Contact) CHECK(e.target == 1 && e.player == net::kCpuId + 1 && e.contact.jz == -400.0f);
+    for (const net::Event& e : e2)
+        if (e.kind == net::Event::Kind::Contact) CHECK(e.target == 2 && e.player == 1);
+}
+
 TEST(net_mesh_relay_fallback) {
     // Punching blocked (symmetric NAT): the pair gives up and the host relays their states.
     FakeClock clock;
@@ -438,8 +626,8 @@ TEST(net_old_protocol_told_to_update) {
         while (size_t n = old.recv_from(from, buf, sizeof buf)) reply.append(reinterpret_cast<const char*>(buf), n);
         return reply.find("update") != std::string::npos;
     }));
-    CHECK(reply.find("update required: the host has a newer version of the game (online protocol 4, yours 3)") !=
-          std::string::npos);
+    CHECK(reply.find("update required: the host has a newer version of the game (online protocol " +
+                     std::to_string(net::kProtocolVersion) + ", yours 3)") != std::string::npos);
     CHECK(host.players().size() == 1); // not let in
     // The other way round: a newer game is told the host must update.
     CHECK(net::protocol_mismatch(net::kProtocolVersion + 1).find("the host needs to update") != std::string::npos);
@@ -461,6 +649,71 @@ TEST(net_session_rejects_when_racing) {
     }));
     CHECK(!late.active());
     CHECK(host.players().size() == 2);
+}
+
+TEST(net_session_disc_must_match) {
+    // The host lets in only players whose disc matches its own: a Gran Turismo 3 release joins a Gran Turismo 3 host
+    // whatever its region, another disc is turned away with both discs named, and a host on that disc lets it in.
+    FakeClock clock;
+    const net::OnlineDisc gtc{"files:8d5d67d9bdd40790", "Gran Turismo Concept (SCES-50858)"};
+    net::Session host, gt3, other;
+    if (!host.host(0, "Host", "a", 0)) SKIP("no UDP sockets here");
+    const std::string addr = "127.0.0.1:" + std::to_string(host.port());
+    gt3.join(addr, "One", "b", 0);
+    CHECK(pump({&host, &gt3}, [&] { return gt3.my_id() == 1; }));
+    other.set_disc(gtc);
+    other.join(addr, "Two", "c", 0);
+    std::vector<net::Event> ev;
+    CHECK(pump({&host, &gt3, &other}, [&] {
+        for (auto& e : drain(other)) ev.push_back(e);
+        return has(ev, net::Event::Kind::Rejected);
+    }));
+    std::string why;
+    for (const net::Event& e : ev)
+        if (e.kind == net::Event::Kind::Rejected) why = e.text;
+    CHECK(why == "the host plays a Gran Turismo 3 release, you Gran Turismo Concept (SCES-50858); discs must match");
+    CHECK(!other.active() && host.players().size() == 2);
+    // A host on that disc: the same disc joins, a Gran Turismo 3 release does not.
+    net::Session chost, same, plain;
+    chost.set_disc(gtc), same.set_disc(gtc);
+    CHECK(chost.host(0, "Host", "a", 0));
+    const std::string caddr = "127.0.0.1:" + std::to_string(chost.port());
+    same.join(caddr, "Same", "b", 0);
+    CHECK(pump({&chost, &same}, [&] { return same.my_id() == 1; }));
+    plain.join(caddr, "Plain", "c", 0);
+    ev.clear();
+    CHECK(pump({&chost, &same, &plain}, [&] {
+        for (auto& e : drain(plain)) ev.push_back(e);
+        return has(ev, net::Event::Kind::Rejected);
+    }));
+    CHECK(chost.players().size() == 2);
+}
+
+TEST(net_online_disc_identity) {
+    // Which discs race together (docs/dev/ONLINE.md "Discs").
+    DiscInfo us, pal, mod, gtc, patched;
+    us.serial = "PBPX_955.03", us.verified = true, us.digest = "164c486ca0a61886";
+    pal.serial = "SCES_502.94", pal.verified = true, pal.region = Region::Europe, pal.digest = "075246ad42a4b418";
+    CHECK(game::online_disc(&us, GameKind::Gt3).id == "gt3" && game::online_disc(&pal, GameKind::Gt3).id == "gt3");
+    // A disc the game does not know (a mod under its own serial): its files.
+    mod.serial = "SCEF_502.94", mod.region = Region::Europe, mod.digest = "0123456789abcdef";
+    CHECK(game::online_disc(&mod, GameKind::Gt3).id == "files:0123456789abcdef");
+    CHECK(game::online_disc(&mod, GameKind::Gt3).name == "an unrecognized disc (SCEF-50294)");
+    // Two versions of it: both named the same, told apart.
+    CHECK(net::disc_mismatch({"files:1", "an unrecognized disc (SCEF-50294)"}, {"files:2", "an unrecognized disc (SCEF-50294)"}) ==
+          "the host plays another version of an unrecognized disc (SCEF-50294); discs must match");
+    // A known release whose files were changed.
+    patched = pal, patched.modified = true, patched.digest = "fedcba9876543210";
+    patched.description = "Gran Turismo 3 A-Spec (PAL)";
+    CHECK(game::online_disc(&patched, GameKind::Gt3).id == "files:fedcba9876543210");
+    CHECK(game::online_disc(&patched, GameKind::Gt3).name == "a modified copy of Gran Turismo 3 A-Spec (PAL) (SCES-50294)");
+    // A Gran Turismo Concept release.
+    gtc.serial = "SCES_508.58", gtc.digest = "8d5d67d9bdd40790", gtc.data.game = GameKind::Concept;
+    CHECK(game::online_disc(&gtc, GameKind::Concept).id == "files:8d5d67d9bdd40790");
+    CHECK(game::online_disc(&gtc, GameKind::Concept).name == "Gran Turismo Concept (SCES-50858)");
+    // No disc image (the files alone).
+    CHECK(game::online_disc(nullptr, GameKind::Gt3).id == "gt3");
+    CHECK(game::online_disc(nullptr, GameKind::Concept).id != "gt3");
 }
 
 TEST(net_remote_car_prediction) {
@@ -1025,6 +1278,53 @@ TEST(net_car_info_reaches_everyone) {
     CHECK(pump({&host, &c1, &c2}, [&] { return c2.car_info(1) && *c2.car_info(1) == (Bytes{7, 7}); }));
 }
 
+// The car extras (game::OnlineCarExtra, net::Msg::CarExtra) travel as car descriptors do; a game that does not send
+// them leaves none.
+TEST(net_car_extra_reaches_everyone) {
+    FakeClock clock;
+    net::Session host, c1, c2;
+    if (!host.host(0, "Host", "a", 0)) SKIP("no UDP sockets here");
+    std::string addr = "127.0.0.1:" + std::to_string(host.port());
+    host.set_car_extra(Bytes{1, 2});
+    c1.join(addr, "One", "b", 0);
+    c1.set_car_extra(Bytes{4}); // before the Welcome: sent once joined
+    bool swapped = pump({&host, &c1}, [&] { return host.car_extra(1) && c1.car_extra(0); });
+    CHECK(swapped);
+    if (!swapped) return;
+    CHECK(*host.car_extra(1) == (Bytes{4}) && *c1.car_extra(0) == (Bytes{1, 2}));
+    c2.join(addr, "Two", "c", 0); // (sends none, as an older game)
+    CHECK(pump({&host, &c1, &c2}, [&] { return c2.car_extra(0) && c2.car_extra(1); }));
+    CHECK(c1.car_extra(2) == nullptr && host.car_extra(2) == nullptr);
+    c1.set_car_extra(Bytes{7, 7});
+    CHECK(pump({&host, &c1, &c2}, [&] { return c2.car_extra(1) && *c2.car_extra(1) == (Bytes{7, 7}); }));
+}
+
+TEST(net_online_car_extra_wire) {
+    game::OnlineCarExtra e;
+    std::optional<game::OnlineCarExtra> d = game::decode_online_car_extra(game::encode_online_car_extra(e));
+    CHECK(d && *d == e);
+    e.wheel = "mesh_racer";
+    e.wheel_package = std::string(64, 'b');
+    e.wheel_package_size = 123456;
+    d = game::decode_online_car_extra(game::encode_online_car_extra(e));
+    CHECK(d && *d == e);
+    Bytes later = game::encode_online_car_extra(e);
+    later.push_back(42); // a later game's additions
+    CHECK(game::decode_online_car_extra(later).has_value());
+    // Malformed: truncated, another version, a bad label or hash, a package without a wheel or size.
+    const Bytes b = game::encode_online_car_extra(e);
+    CHECK(!game::decode_online_car_extra(ByteSpan(b.data(), b.size() - 2)));
+    Bytes v = b;
+    v[0] = 2;
+    CHECK(!game::decode_online_car_extra(v));
+    for (auto bad : {+[](game::OnlineCarExtra& x) { x.wheel = "../x"; }, +[](game::OnlineCarExtra& x) { x.wheel_package = "zz"; },
+                     +[](game::OnlineCarExtra& x) { x.wheel.clear(); }, +[](game::OnlineCarExtra& x) { x.wheel_package_size = 0; }}) {
+        game::OnlineCarExtra x = e;
+        bad(x);
+        CHECK(!game::decode_online_car_extra(game::encode_online_car_extra(x)));
+    }
+}
+
 TEST(net_garage_car_spec_disc) {
     // A garage car rebuilt from its descriptor on "another machine" is GT Mode's own spec.
     Disc* disc = test::test_disc();
@@ -1202,6 +1502,15 @@ Bytes tiny_glb(u32 texture_dim = 0) {
     return glb;
 }
 
+struct ModPackageFileFinder {
+    const game::ModPackage& p;
+    Bytes operator()(const std::string& path) const {
+        for (const game::ModPackage::File& f : p.files)
+            if (f.path == path) return f.data;
+        return {};
+    }
+};
+
 game::ModPackage ev_package(const std::string& extra = "") {
     game::ModPackage p;
     p.label = "online_test_ev";
@@ -1247,6 +1556,25 @@ TEST(net_mod_package_validation_disc) {
         p.files[0].data.assign(ini.begin(), ini.end());
         refuses(p, "online_test_ev", "donor not on this disc");
     }
+    // A menu model and a race model (issue 412): both bodies go, and a key that no scene draws
+    // (`file`, overridden by both) names no file.
+    {
+        game::ModPackage p = ev_package("[model]\nrace = models/race.glb\n");
+        p.files.push_back({"models/race.glb", tiny_glb()});
+        ok = game::validate_mod_package(p, db, "online_test_ev", &err);
+        if (!ok) std::printf("  file + race package refused: %s\n", err.c_str());
+        CHECK(ok);
+        p.files.pop_back();
+        refuses(p, "online_test_ev", "race body missing");
+        p = ev_package("[model]\nmenu = models/menu.glb\nrace = models/race.glb\n");
+        p.files[1].path = "models/menu.glb";
+        p.files.push_back({"models/race.glb", tiny_glb()});
+        ok = game::validate_mod_package(p, db, "online_test_ev", &err);
+        if (!ok) std::printf("  menu + race package refused: %s\n", err.c_str());
+        CHECK(ok);
+        p.files.push_back({"models/body.glb", tiny_glb()});
+        refuses(p, "online_test_ev", "body no scene draws");
+    }
     // Install: the files land in mods/dl-<hash>/ and nowhere else.
     std::string dir = test::temp_path("mods").string();
     std::string hash = sha256_hex(game::serialize_mod_package(good));
@@ -1255,6 +1583,13 @@ TEST(net_mod_package_validation_disc) {
     if (where) {
         CHECK(read_host_file(*where + "/cars/online_test_ev.ini").has_value());
         CHECK(read_host_file(*where + "/models/body.glb").has_value());
+        // The body as our own encoding: it loads the same.
+        if (std::optional<Bytes> body = read_host_file(*where + "/models/body.glb")) {
+            const ModPackageFileFinder find{good};
+            const scene::Model sent = load_glb(find("models/body.glb")), kept = load_glb(*body);
+            CHECK(sent.meshes.size() == kept.meshes.size() && sent.textures.size() == kept.textures.size());
+            for (size_t i = 0; i < sent.textures.size() && i < kept.textures.size(); ++i) CHECK(sent.textures[i].rgba == kept.textures[i].rgba);
+        }
         std::optional<Bytes> mi = read_host_file(*where + "/mod.ini");
         CHECK(mi && std::string(mi->begin(), mi->end()).find("priority = -100") != std::string::npos);
     }
@@ -1375,7 +1710,7 @@ TEST(net_car_rules_disc) {
     CHECK(game::car_meets_rules(r34, f, r, &why));
     r.car_class = 0;
     CHECK(game::car_meets_rules(r34, f, r, &why));
-    // A garage car counts as tuned only when its parts or settings differ from the stock car's.
+    // A garage car counts as tuned by GT3's own test (GtMode::tuned): its parts, not its settings.
     game::OnlineCar garage = r34;
     garage.kind = game::OnlineCar::Kind::Garage;
     garage.parts = db.car("r34_gtr_v_99")->parts;
@@ -1383,8 +1718,21 @@ TEST(net_car_rules_disc) {
     r = {};
     r.stock_only = true;
     CHECK(game::car_meets_rules(garage, game::online_car_facts(db, nullptr, garage), r, &why));
-    garage.settings.final_drive += 100;
+    // Settings off the stock ones: still a stock car (the setup check judges their range on its own).
+    garage.settings.tcs = 0, garage.settings.downforce_front += 5;
+    CHECK(!game::online_car_facts(db, nullptr, garage).tuned);
+    garage.settings = sim::stock_settings(db, "r34_gtr_v_99", garage.parts);
+    auto muffler = game::find_part(db, "r34_gtr_v_99", 37); // sports muffler
+    CHECK(muffler.has_value());
+    if (muffler) garage.parts[size_t(game::part_slot(int(data::TableId::Muffler)))] = muffler->id;
     CHECK(!game::car_meets_rules(garage, game::online_car_facts(db, nullptr, garage), r, &why));
+    // A factory tuner car as it comes is tuned too.
+    if (const data::Car* spoon = db.car("spoon_s2000_00")) {
+        game::OnlineCar tuner = garage;
+        tuner.car = spoon->label, tuner.parts = spoon->parts;
+        tuner.settings = sim::stock_settings(db, spoon->label, spoon->parts);
+        CHECK(!game::car_meets_rules(tuner, game::online_car_facts(db, nullptr, tuner), r, &why));
+    }
     // A mod car this machine lacks passes what needs the car; mods off refuses it.
     game::OnlineCar mod;
     mod.kind = game::OnlineCar::Kind::Mod;
@@ -1493,11 +1841,30 @@ TEST(net_settings_carry_rules) {
     st.allow_mods = false;
     st.car_class = 2, st.category = 1, st.drive = 4, st.aspiration = 2;
     st.ghost_ping_ms = 0;
+    st.tires = 0x0083;
+    st.tire_wear = true;
+    st.stock_settings = true;
     host.set_settings(st);
     CHECK(pump({&host, &c1}, [&] { return c1.settings().max_ps == 350; }));
+    CHECK(c1.settings().tires == 0x0083 && c1.settings().tire_wear && c1.settings().stock_settings);
     CHECK(c1.settings().stock_only && !c1.settings().allow_mods && c1.settings().ghost_ping_ms == 0);
     CHECK(c1.settings().car_class == 2 && c1.settings().category == 1 && c1.settings().drive == 4 &&
           c1.settings().aspiration == 2);
+}
+
+TEST(net_hello_caps) {
+    // The host knows what each player's game supports (tire wear): a game from before it sends nothing.
+    FakeClock clock;
+    net::Session host, c1, c2;
+    if (!host.host(0, "Host", "a", 0)) SKIP("no UDP sockets here");
+    const std::string addr = "127.0.0.1:" + std::to_string(host.port());
+    c1.join(addr, "One", "b", 0);
+    c2.set_caps(0);
+    c2.join(addr, "Two", "c", 0);
+    CHECK(pump({&host, &c1, &c2}, [&] { return host.player(1) && host.player(2); }));
+    CHECK(host.player(0) && (host.player(0)->caps & net::kCapTireWear));
+    CHECK(host.player(1) && host.player(1)->caps == net::kCaps);
+    CHECK(host.player(2) && host.player(2)->caps == 0);
 }
 
 // --- cheat warnings --------------------------------------------------------------------
@@ -1807,12 +2174,14 @@ static double relayed_race(bool pair_channels) {
 TEST(net_relay_traffic_per_link) {
     // Every pair on its own channel (a race once punching settled): one stream each way.
     double link = relayed_race(true);
-    // The busiest legitimate channel: the host still forwarding four other players' states to a
-    // player (their pair channels not up yet). The racing guard sits at about twice that.
+    // The busiest legitimate channel here: the host still forwarding four other players' states to a
+    // player (their pair channels not up yet), five cars' in all. The racing guard holds a full field's
+    // (net::kMaxRaceCars: every other car's states on one channel) with room, under twice that.
     double busiest = relayed_race(false);
     double guard = net::RelayServer::Limits{}.channel_bytes_per_s;
     CHECK(busiest > link * 3);
-    CHECK(busiest * 1.6 < guard && busiest * 2.5 > guard);
+    const double full_field = busiest / 5 * (net::kMaxRaceCars - 1);
+    CHECK(full_field * 1.1 < guard && full_field * 2 > guard);
 }
 
 namespace {
@@ -1834,6 +2203,7 @@ struct SlotHost {
     std::string code;
     u64 token = 0;
     net::GameVersion version; // sent in every request
+    std::optional<net::GameTag> tag; // added to every request when set
     net::RvSlot state{};
     int links = 0, position = 0, wait_s = -1;
     std::string text;
@@ -1844,6 +2214,7 @@ struct SlotHost {
     void send(net::Rv type, double now, const std::function<void(net::Writer&)>& fill) {
         net::Writer w = net::rv_request(type, srv.cookie_for(addr, now), version);
         fill(w);
+        if (tag) net::put_game_tag(w, *tag);
         net::rv_pad(w);
         srv.receive(addr, w.data, now);
     }
@@ -2255,6 +2626,10 @@ TEST(net_version_compare) {
     CHECK(!net::update_available(ver("0.3.0"), ver("0.2.0")));
     CHECK(net::update_available(ver("0.2.0-dev"), ver("0.2.0")) && !net::update_available(ver("0.3.0-dev"), ver("0.2.0")));
     CHECK(!net::update_available(ver("0.1.0"), net::GameVersion{})); // no release announced
+    // Who races whom through a relay: the same x.y.
+    CHECK(net::same_online_line(ver("0.9.0"), ver("0.9.3")) && net::same_online_line(ver("0.9.3-dev"), ver("0.9.0")));
+    CHECK(!net::same_online_line(ver("0.8.2"), ver("0.9.0")) && !net::same_online_line(ver("1.9.0"), ver("0.9.0")));
+    CHECK(net::same_online_line(net::GameVersion{}, ver("0.9.0")) && net::same_online_line(ver("0.9.0"), net::GameVersion{}));
     // Wire: 6 bytes, the suffix stays home.
     net::Writer w;
     net::put_version(w, ver("1.2.3-dev"));
@@ -2568,6 +2943,115 @@ TEST(net_relay_unconfigured_allows_all) {
     CHECK(srv.stats().outdated == 0);
 }
 
+TEST(net_relay_same_line_join) {
+    // A player joins only a host of the same x.y. Older: told to update (UpdateRequired when the
+    // host has the latest line, else Denied with both versions); newer: Denied, the host must update.
+    net::RelayServer srv;
+    net::RelayServer::Limits lim;
+    lim.ip_msgs_burst = 1000; // every test host is 127.0.0.1, at one instant
+    srv.set_limits(lim);
+    use_mailboxes(srv);
+    srv.set_versions(versions("0.9.2", "0.8.0", kUrl));
+    double t = 1e6;
+    auto error = [&](SlotHost& p, u8* code, std::string* text) {
+        Bytes b;
+        if (!p.reply(net::Rv::Error, &b)) return false;
+        net::Rv type;
+        net::Reader r(b);
+        net::rv_parse(b, type, r);
+        *code = r.u8_();
+        *text = r.str();
+        return r.ok();
+    };
+    auto lookup = [&](SlotHost& p, const std::string& code) {
+        p.send(net::Rv::Lookup, t, [&](net::Writer& w) { w.str(code), w.u16_(net::kProtocolVersion), net::put_endpoints(w, {}); });
+    };
+    SlotHost h(srv), old_host(srv);
+    h.version = ver("0.9.1");
+    CHECK(h.reg(200, t));
+    old_host.version = ver("0.8.3"); // an older line still hosts: min_online is 0.8.0
+    CHECK(old_host.reg(201, t));
+    // The same line, any patch: joins.
+    for (const char* v : {"0.9.0", "0.9.1", "0.9.2", "0.9.7"}) {
+        SlotHost j(srv);
+        j.version = ver(v);
+        lookup(j, h.code);
+        CHECK(j.reply(net::Rv::HostInfo));
+    }
+    SlotHost j8(srv);
+    j8.version = ver("0.8.0");
+    lookup(j8, old_host.code);
+    CHECK(j8.reply(net::Rv::HostInfo));
+    CHECK(srv.stats().other_line == 0);
+    u8 code = 0;
+    std::string text;
+    // Older than a host on the latest line: the update dialog (the latest release).
+    lookup(j8, h.code);
+    CHECK(error(j8, &code, &text) && code == u8(net::RvError::UpdateRequired) && text == "update required to play online");
+    // Older than a host that is not on the latest line: both versions (updating to the latest would not match it).
+    srv.set_versions(versions("0.10.0", "0.8.0", kUrl));
+    lookup(j8, h.code);
+    CHECK(error(j8, &code, &text) && code == u8(net::RvError::Denied) &&
+          text == "the host has version 0.9.1 (you have 0.8.0): update to join");
+    // Newer than the host: the host must update.
+    SlotHost j10(srv);
+    j10.version = ver("0.10.0");
+    lookup(j10, h.code);
+    CHECK(error(j10, &code, &text) && code == u8(net::RvError::Denied) &&
+          text == "the host has version 0.9.1 (you have 0.10.0): the host needs to update");
+    lookup(j10, old_host.code);
+    CHECK(error(j10, &code, &text) && code == u8(net::RvError::Denied));
+    CHECK(srv.stats().other_line == 4 && srv.stats().outdated == 1 && srv.stats().pending == 5);
+    // Another game: its tag's versions decide, the same way.
+    SlotHost gh(srv), gj(srv);
+    gh.version = gj.version = ver("0.9.1"); // the engine's (the header): not what counts
+    gh.tag = net::GameTag{"example", ver("0.1.0")};
+    CHECK(gh.reg(202, t));
+    gj.tag = net::GameTag{"example", ver("0.2.0")};
+    lookup(gj, gh.code);
+    CHECK(error(gj, &code, &text) && code == u8(net::RvError::Denied) &&
+          text == "the host has version 0.1.0 (you have 0.2.0): the host needs to update");
+    gj.tag = net::GameTag{"example", ver("0.1.4")};
+    lookup(gj, gh.code);
+    CHECK(gj.reply(net::Rv::HostInfo));
+    CHECK(srv.stats().other_line == 4 && srv.stats().games[net::RelayServer::kUnlisted].other_line == 1);
+}
+
+TEST(net_relay_same_line_client) {
+    // The game's side: an older line's player gets the update dialog; a newer one gets the reason.
+    FakeClock clock;
+    net::RelayServer srv;
+    if (!srv.open(0)) SKIP("no UDP sockets here");
+    srv.set_versions(versions("0.9.0", "0.8.0", kUrl));
+    std::string server = "127.0.0.1:" + std::to_string(srv.port());
+    net::Session h;
+    h.set_game_version(ver("0.9.0"));
+    CHECK(h.host_via(server, "H", "a", 0));
+    CHECK(pump_rv(srv, {&h}, [&] { return !h.code().empty(); }));
+    for (const char* v : {"0.8.4", "0.10.0", "0.9.3"}) {
+        net::Session j;
+        j.set_game_version(ver(v));
+        CHECK(j.join_code(server, h.code(), "J", "b", 0));
+        std::vector<net::Event> ev;
+        CHECK(pump_rv(srv, {&h, &j}, [&] {
+            for (auto& e : drain(j)) ev.push_back(e);
+            return has(ev, net::Event::Kind::Disconnected) || has(ev, net::Event::Kind::Joined);
+        }));
+        std::string text;
+        for (const net::Event& e : ev)
+            if (e.kind == net::Event::Kind::Disconnected) text = e.text;
+        if (std::string(v) == "0.8.4") {
+            CHECK(j.update_required() && text == "update required to play online: version 0.9.0");
+        } else if (std::string(v) == "0.10.0") {
+            CHECK(!j.update_required() && text == "the host has version 0.9.0 (you have 0.10.0): the host needs to update");
+        } else {
+            CHECK(has(ev, net::Event::Kind::Joined) && !j.update_required());
+        }
+        j.close();
+        pump_rv(srv, {&h}, [&] { return h.players().size() == 1; });
+    }
+}
+
 TEST(net_relay_update_required_client) {
     // The game below the relay's min_online: hosting and joining end at once with the reason,
     // and the session remembers the latest version and the page for the lobby.
@@ -2669,6 +3153,316 @@ TEST(net_version_check_roundtrip) {
     CHECK(got >= 1 && got <= 3);
 }
 
+// --- other games on one relay (docs/dev/ONLINE.md "Other games on one relay") ----------
+
+namespace {
+
+net::GameTag game_tag(const char* id, const char* version) { return {id, ver(version)}; }
+
+Bytes tagged_query(const net::GameTag& tag, size_t pad = net::kTaggedVersionQuerySize) {
+    net::Writer w = net::rv_request(net::Rv::VersionQuery, 0, ver("0.1.0"));
+    w.u8_(u8(net::RvPlatform::Linux));
+    net::put_game_tag(w, tag);
+    net::rv_pad(w, pad);
+    return w.data;
+}
+
+} // namespace
+
+TEST(net_game_tag_wire) {
+    CHECK(net::valid_game_id("other") && net::valid_game_id("a.b_c-9") && net::valid_game_id(std::string(net::kMaxGameId, 'x')));
+    for (const char* bad : {"", "Other", "o ther", "o/t", "\xc3\xa9"}) CHECK(!net::valid_game_id(bad));
+    CHECK(!net::valid_game_id(std::string(net::kMaxGameId + 1, 'x')));
+    net::Writer w;
+    net::put_game_tag(w, game_tag("other", "1.2.3"));
+    net::Reader r(w.data);
+    std::optional<net::GameTag> t = net::get_game_tag(r);
+    CHECK(t && t->id == "other" && t->version.number() == "1.2.3");
+    CHECK(r.remaining() == w.data.size()); // the reader passed in does not move
+    // The padding (an empty id), the end of the datagram, a cut or invalid tag: none.
+    Bytes zeros(16, 0);
+    CHECK(!net::get_game_tag(net::Reader(zeros)) && !net::get_game_tag(net::Reader(ByteSpan{})));
+    Bytes cut(w.data.begin(), w.data.end() - 1);
+    CHECK(!net::get_game_tag(net::Reader(cut)));
+    net::Writer bad;
+    net::put_game_tag(bad, game_tag("Other", "1.0.0"));
+    CHECK(!net::get_game_tag(net::Reader(bad.data)));
+    // The tagged query's padding leaves room for the longest answer with the id.
+    CHECK(net::kRvHeader + 12 + 1 + net::kMaxReleaseUrl + 1 + net::kMaxGameId <= net::kTaggedVersionQuerySize);
+}
+
+TEST(net_relay_versions_per_game) {
+    net::RelayServer srv;
+    net::RelayServer::Limits lim;
+    lim.ip_msgs_burst = 1000; // every test host is 127.0.0.1, at one instant
+    srv.set_limits(lim);
+    use_mailboxes(srv);
+    net::RelayServer::Versions v = versions("0.9.0", "0.9.0", kUrl);
+    v.games["other"] = versions("0.2.0", "0.1.0", "https://example.org/other/releases/latest").main();
+    CHECK(net::check_relay_versions(v));
+    srv.set_versions(v);
+    double t = 1e6;
+    SlotHost q(srv);
+    auto info = [&](const Bytes& query, net::GameVersion* latest, net::GameVersion* min_online, std::string* url,
+                    std::string* echo) {
+        g_mail[q.addr.to_string()].clear();
+        srv.receive(q.addr, query, t);
+        Bytes a;
+        if (!q.reply(net::Rv::VersionInfo, &a) || a.size() > query.size()) return false;
+        net::Rv type;
+        net::Reader r(a);
+        net::rv_parse(a, type, r);
+        *latest = net::get_version(r), *min_online = net::get_version(r), *url = r.str();
+        *echo = r.remaining() ? r.str() : "";
+        return r.ok();
+    };
+    net::GameVersion latest, min_online;
+    std::string url, echo;
+    // Untagged: the main game's, as before (no id after the page).
+    CHECK(info(version_query(ver("0.1.0"), net::RvPlatform::Linux), &latest, &min_online, &url, &echo));
+    CHECK(latest.number() == "0.9.0" && min_online.number() == "0.9.0" && url == kUrl && echo.empty());
+    // Tagged: that game's, with its id.
+    CHECK(info(tagged_query(game_tag("other", "0.1.0")), &latest, &min_online, &url, &echo));
+    CHECK(latest.number() == "0.2.0" && min_online.number() == "0.1.0" && url == "https://example.org/other/releases/latest" &&
+          echo == "other");
+    // A game the relay does not list: none (0.0.0 / 0.0.0 / no page), with its id.
+    CHECK(info(tagged_query(game_tag("unknown", "0.1.0")), &latest, &min_online, &url, &echo));
+    CHECK(!latest.known() && !min_online.known() && url.empty() && echo == "unknown");
+    // The longest page and id: a query padded only to the untagged size gets nothing (the reply would be larger), one padded
+    // to the tagged size its answer.
+    const std::string longest_id(net::kMaxGameId, 'x');
+    net::RelayServer::Versions longest = v;
+    longest.games[longest_id] = versions("0.2.0", "0.1.0", "").main();
+    longest.games[longest_id].release_url = "https://" + std::string(net::kMaxReleaseUrl - 8, 'a');
+    CHECK(net::check_relay_versions(longest));
+    srv.set_versions(longest);
+    g_mail[q.addr.to_string()].clear();
+    srv.receive(q.addr, tagged_query({longest_id, ver("0.1.0")}, net::kVersionQuerySize), t);
+    CHECK(!q.reply(net::Rv::VersionInfo));
+    CHECK(info(tagged_query({longest_id, ver("0.1.0")}), &latest, &min_online, &url, &echo) && echo == longest_id);
+    srv.set_versions(v);
+
+    // Enforcement: a tagged request is held to its game's min_online by the tag's version; the header's does not count.
+    auto refused_with = [&](SlotHost& h, const char* want_latest) {
+        Bytes b;
+        if (!h.reply(net::Rv::Error, &b)) return false;
+        net::Rv type;
+        net::Reader r(b);
+        net::rv_parse(b, type, r);
+        if (r.u8_() != u8(net::RvError::UpdateRequired)) return false;
+        r.str();
+        return net::get_version(r).number() == want_latest && r.ok();
+    };
+    u64 token = 500;
+    {
+        SlotHost h(srv); // the main game's version in the header, its own game's below that game's minimum
+        h.version = ver("0.9.0"), h.tag = game_tag("other", "0.0.9");
+        h.send(net::Rv::Register, t, [&](net::Writer& w) { net::put_u64(w, ++token), net::put_endpoints(w, {}); });
+        CHECK(refused_with(h, "0.2.0") && srv.stats().sessions == 0);
+    }
+    SlotHost h(srv), j(srv), old(srv), main_old(srv), stranger(srv);
+    h.version = j.version = old.version = ver("0.1.0"); // below the main game's 0.9.0
+    h.tag = j.tag = game_tag("other", "0.1.0");
+    CHECK(h.reg(++token, t)); // its own game's minimum met
+    CHECK(srv.stats().sessions == 1);
+    j.send(net::Rv::Lookup, t, [&](net::Writer& w) { w.str(h.code), w.u16_(net::kProtocolVersion), net::put_endpoints(w, {}); });
+    CHECK(j.reply(net::Rv::HostInfo));
+    j.send(net::Rv::Bind, t, [&](net::Writer& w) { fill_bind(w, net::pair_key(h.token, 1, 2), h.code, h.token, 1, 2); });
+    CHECK(j.reply(net::Rv::Bound));
+    CHECK(h.reserve(1, t) && h.state == net::RvSlot::Granted);
+    h.release(t);
+    old.tag = game_tag("other", "0.0.1");
+    old.send(net::Rv::Lookup, t, [&](net::Writer& w) { w.str(h.code), w.u16_(net::kProtocolVersion), net::put_endpoints(w, {}); });
+    CHECK(refused_with(old, "0.2.0"));
+    old.send(net::Rv::Bind, t, [&](net::Writer& w) { fill_bind(w, net::pair_key(h.token, 1, 3), h.code, h.token, 1, 3); });
+    CHECK(refused_with(old, "0.2.0"));
+    // Untagged, the same header version is the main game's and below its minimum.
+    main_old.version = ver("0.1.0");
+    main_old.send(net::Rv::Lookup, t, [&](net::Writer& w) { w.str(h.code), w.u16_(net::kProtocolVersion), net::put_endpoints(w, {}); });
+    CHECK(refused_with(main_old, "0.9.0"));
+    // A game the relay does not list: every version may play.
+    stranger.version = ver("0.0.1"), stranger.tag = game_tag("unknown", "0.0.1");
+    CHECK(stranger.reg(++token, t));
+    // A reload that drops the game: its requests have no minimum, the main game's stays.
+    srv.set_versions(versions("0.9.0", "0.9.0", kUrl));
+    SlotHost old_host(srv);
+    old_host.version = ver("0.1.0"), old_host.tag = game_tag("other", "0.0.1");
+    CHECK(old_host.reg(++token, t));
+    old.send(net::Rv::Lookup, t, [&](net::Writer& w) { w.str(old_host.code), w.u16_(net::kProtocolVersion), net::put_endpoints(w, {}); });
+    CHECK(old.reply(net::Rv::HostInfo));
+    // (still only into a host of its own x.y: net_relay_same_line_join)
+    old.send(net::Rv::Lookup, t, [&](net::Writer& w) { w.str(h.code), w.u16_(net::kProtocolVersion), net::put_endpoints(w, {}); });
+    CHECK(old.reply(net::Rv::Error) && srv.stats().games[net::RelayServer::kUnlisted].other_line == 1);
+}
+
+TEST(net_relay_sessions_per_game) {
+    // A code is found only by players of the game that registered it (like an unknown code for the others: a refusal
+    // tells nothing); counts are kept per game, the main game's as before.
+    net::RelayServer srv;
+    net::RelayServer::Limits lim;
+    lim.ip_msgs_burst = 1000;
+    srv.set_limits(lim);
+    use_mailboxes(srv);
+    net::RelayServer::Versions v = versions("0.9.0", "0.0.0", kUrl);
+    v.games["other"] = versions("0.1.0", "0.0.0", "").main();
+    srv.set_versions(v);
+    double t = 1e6;
+    u64 token = 900;
+    auto lookup = [&](SlotHost& who, const std::string& code) {
+        who.send(net::Rv::Lookup, t, [&](net::Writer& w) { w.str(code), w.u16_(net::kProtocolVersion), net::put_endpoints(w, {}); });
+        if (who.reply(net::Rv::HostInfo)) return true;
+        return false;
+    };
+    SlotHost main_host(srv), other_host(srv), main_player(srv), other_player(srv), third_player(srv), stranger_host(srv);
+    for (SlotHost* h : {&main_host, &other_host, &main_player, &other_player, &third_player, &stranger_host}) h->version = ver("0.9.0");
+    other_host.tag = other_player.tag = game_tag("other", "0.1.0");
+    third_player.tag = game_tag("third", "1.0.0");
+    stranger_host.tag = game_tag("third", "1.0.0");
+    CHECK(main_host.reg(++token, t) && other_host.reg(++token, t) && stranger_host.reg(++token, t));
+    // The main game's code: its own players only (a client from before game tags is the main game's).
+    CHECK(lookup(main_player, main_host.code));
+    CHECK(!lookup(other_player, main_host.code) && !lookup(third_player, main_host.code));
+    // Another game's code: that game's players only.
+    CHECK(lookup(other_player, other_host.code));
+    CHECK(!lookup(main_player, other_host.code) && !lookup(third_player, other_host.code));
+    CHECK(lookup(third_player, stranger_host.code));
+    // The refusal is the unknown code's.
+    {
+        Bytes b;
+        main_player.send(net::Rv::Lookup, t, [&](net::Writer& w) { w.str(other_host.code), w.u16_(net::kProtocolVersion), net::put_endpoints(w, {}); });
+        CHECK(main_player.reply(net::Rv::Error, &b));
+        net::Rv type;
+        net::Reader r(b);
+        net::rv_parse(b, type, r);
+        CHECK(r.u8_() == u8(net::RvError::NotFound) && r.str() == "no session with that code");
+    }
+    // Counts: sessions of every game first, then each listed game's own and the unlisted ones together.
+    srv.receive(main_player.addr, version_query(ver("0.9.0"), net::RvPlatform::MacOS), t);
+    srv.receive(other_player.addr, tagged_query(game_tag("other", "0.1.0")), t);
+    srv.receive(other_player.addr, tagged_query(game_tag("other", "0.1.0")), t);
+    srv.receive(third_player.addr, tagged_query(game_tag("made.up", "0.1.0")), t);
+    net::RelayServer::Stats st = srv.stats();
+    CHECK(st.sessions == 3 && st.version_queries == 1 && st.queries_by_platform[int(net::RvPlatform::MacOS)] == 1);
+    CHECK(st.games.size() == 2 && st.games["other"].sessions == 1 && st.games["other"].version_queries == 2);
+    CHECK(st.games[net::RelayServer::kUnlisted].sessions == 1 && st.games[net::RelayServer::kUnlisted].version_queries == 1);
+}
+
+TEST(net_relay_versions_file_games) {
+    net::RelayServer::Versions v = versions("0.1.0", "0.0.0", ""); // the flags
+    v.games["stale"] = versions("9.0.0", "9.0.0", "").main();
+    CHECK(net::parse_relay_versions("latest = 0.9.0\nmin_online = 0.9.0\nrelease_url = https://e.org/a\n"
+                                    "\n[other]\nlatest = 0.2.0\n min_online = 0.1.0 \nrelease_url = https://e.org/b/{asset}\n"
+                                    "[third.game]\nlatest = 1.0.0\n",
+                                    v));
+    CHECK(v.latest.number() == "0.9.0" && v.min_online.number() == "0.9.0" && v.release_url == "https://e.org/a");
+    CHECK(v.games.size() == 2 && !v.games.count("stale")); // the file's alone
+    CHECK(v.games["other"].latest.number() == "0.2.0" && v.games["other"].min_online.number() == "0.1.0" &&
+          v.games["other"].release_url == "https://e.org/b/{asset}");
+    CHECK(v.games["third.game"].latest.number() == "1.0.0" && !v.games["third.game"].min_online.known() &&
+          v.games["third.game"].release_url.empty()); // a game's keys left out: none (not the main game's)
+    // A file without games leaves none; keys before the first [id] are the main game's.
+    CHECK(net::parse_relay_versions("latest = 0.9.1\n", v) && v.games.empty() && v.latest.number() == "0.9.1");
+    net::RelayServer::Versions w = v;
+    std::string err;
+    for (const char* bad : {"[Other]\n", "[o ther]\n", "[]\n", "[other\n", "[other]\n[other]\n",
+                            "[other]\nlatest = 0.1.0\nmin_online = 0.2.0\n", "[other]\nrelease_url = ftp://x\n",
+                            "[other]\ncolor = red\n"}) {
+        err.clear();
+        CHECK(!net::parse_relay_versions(bad, w, &err) && !err.empty());
+        CHECK(w.latest.number() == v.latest.number() && w.games.empty()); // unchanged
+    }
+    CHECK(net::parse_relay_versions("[other]\nlatest = 0.1.0\nmin_online = 0.2.0\n", w, &err) == false &&
+          err.find("[other]") != std::string::npos);
+}
+
+TEST(net_version_check_game_tag) {
+    // A check with a game tag: that game's versions; a relay that answers without the id (one
+    // without games: tested by answering untagged here) counts as no answer.
+    net::RelayServer srv;
+    if (!srv.open(0)) SKIP("no UDP sockets here");
+    net::RelayServer::Versions v = versions("0.9.0", "0.9.0", kUrl);
+    v.games["other"] = versions("0.2.0", "0.1.0", "https://example.org/other").main();
+    srv.set_versions(v);
+    const std::string server = "127.0.0.1:" + std::to_string(srv.port());
+    auto run = [&](std::optional<net::GameTag> tag) {
+        net::VersionCheck check;
+        check.start(server, ver("0.1.0"), net::RvPlatform::MacOS, 3000, tag);
+        std::optional<net::VersionCheck::Result> r;
+        CHECK(settle([&] {
+            srv.step(1);
+            return (r = check.take()).has_value();
+        }));
+        return r.value_or(net::VersionCheck::Result{});
+    };
+    net::VersionCheck::Result r = run(game_tag("other", "0.1.0"));
+    CHECK(r.answered && r.latest.number() == "0.2.0" && r.min_online.number() == "0.1.0" && r.url == "https://example.org/other");
+    r = run(game_tag("unknown", "0.1.0"));
+    CHECK(r.answered && !r.latest.known() && !r.min_online.known() && r.url.empty());
+    r = run(std::nullopt);
+    CHECK(r.answered && r.latest.number() == "0.9.0");
+    // A relay without games (an answer with no id): no answer for the tagged game.
+    net::UdpSocket fake;
+    CHECK(fake.open(0));
+    net::VersionCheck check;
+    check.start("127.0.0.1:" + std::to_string(fake.local_port()), ver("0.1.0"), net::RvPlatform::MacOS, 3000, game_tag("other", "0.1.0"));
+    std::optional<net::VersionCheck::Result> res;
+    CHECK(settle([&] {
+        u8 buf[512];
+        net::Address from;
+        while (size_t n = fake.recv_from(from, buf, sizeof buf)) {
+            CHECK(n == net::kTaggedVersionQuerySize);
+            net::Writer a = net::rv_begin(net::Rv::VersionInfo);
+            net::put_version(a, ver("0.9.0")), net::put_version(a, ver("0.9.0")), a.str(kUrl);
+            fake.send_to(from, a.data);
+        }
+        return (res = check.take()).has_value();
+    }));
+    CHECK(res && !res->answered && !res->latest.known() && res->error.find("no versions for this game") != std::string::npos);
+}
+
+TEST(net_session_game_tag) {
+    // A session with a game tag: the relay holds it to its game's versions, its header carries the
+    // engine's version (what a relay without games checks).
+    FakeClock clock;
+    net::RelayServer srv;
+    if (!srv.open(0)) SKIP("no UDP sockets here");
+    net::GameVersion above = net::this_game_version();
+    above.suffix.clear();
+    ++above.major;
+    net::RelayServer::Versions v;
+    v.latest = v.min_online = above; // the main game: this build is too old
+    v.release_url = kUrl;
+    v.games["other"] = versions("0.2.0", "0.2.0", "https://example.org/other").main();
+    srv.set_versions(v);
+    std::string server = "127.0.0.1:" + std::to_string(srv.port());
+    {
+        net::Session s; // untagged: refused
+        CHECK(s.host_via(server, "H", "a", 0));
+        CHECK(pump_rv(srv, {&s}, [&] { return s.update_required().has_value(); }));
+    }
+    {
+        net::Session s; // tagged, below its game's minimum: refused with that game's release
+        s.set_game_tag(game_tag("other", "0.1.0"));
+        CHECK(s.host_via(server, "H", "a", 0));
+        CHECK(pump_rv(srv, {&s}, [&] { return s.update_required().has_value(); }));
+        CHECK(s.update_required()->latest.number() == "0.2.0" && s.update_required()->url == "https://example.org/other");
+    }
+    net::Session h, j; // tagged and current: host and join
+    h.set_game_version(ver("0.2.0")), j.set_game_version(ver("0.2.0"));
+    h.set_game_tag(game_tag("other", "0.2.0")), j.set_game_tag(game_tag("other", "0.2.0"));
+    CHECK(h.host_via(server, "H", "a", 0));
+    CHECK(pump_rv(srv, {&h}, [&] { return !h.code().empty(); }) && !h.update_required());
+    CHECK(j.join_code(server, h.code(), "J", "b", 0));
+    CHECK(pump_rv(srv, {&h, &j}, [&] { return h.players().size() == 2; }) && !j.update_required());
+    // A relay that does not read the tag (here: one it cannot read) judges the header: the engine's version, not the game's.
+    srv.set_versions(versions(net::this_game_version().number().c_str(), net::this_game_version().number().c_str(), kUrl));
+    net::Session k;
+    k.set_game_version(ver("0.0.1"));
+    k.set_game_tag(game_tag("Not Read", "0.0.1"));
+    CHECK(k.host_via(server, "K", "a", 0));
+    CHECK(pump_rv(srv, {&k}, [&] { return !k.code().empty(); }) && !k.update_required());
+}
+
 TEST(net_direct_ip_needs_same_version) {
     // Host / Join by address (no relay to check versions): the same release only, with a message
     // that says who must update. A suffix does not matter.
@@ -2724,6 +3518,8 @@ TEST(net_release_asset_per_platform) {
     using A = net::CpuArch;
     using P = net::RvPlatform;
     CHECK(net::release_asset(P::Windows, A::X64) == "gt3r-windows-x64.zip");
+    CHECK(net::release_asset(P::Windows, A::X64, true) == "gt3r-windows-x64-vr.zip"); // the VR build
+    CHECK(net::release_asset(P::Windows, A::Arm64, true).empty());
     CHECK(net::release_asset(P::Windows, A::Arm64).empty()); // no Windows arm64 package
     CHECK(net::release_asset(P::Windows, A::Other).empty());
     CHECK(net::release_asset(P::MacOS, A::Arm64) == "gt3r-macos-arm64.zip");
@@ -2742,7 +3538,11 @@ TEST(net_release_asset_per_platform) {
 #if defined(__APPLE__) && defined(__aarch64__)
     CHECK(net::this_release_asset() == "gt3r-macos-arm64.zip");
 #elif defined(_WIN32) && (defined(_M_X64) || defined(__x86_64__))
+#if GT3R_XR
+    CHECK(net::this_release_asset() == "gt3r-windows-x64-vr.zip");
+#else
     CHECK(net::this_release_asset() == "gt3r-windows-x64.zip");
+#endif
 #elif defined(__linux__) && !defined(__ANDROID__) && defined(__x86_64__)
     CHECK(net::this_release_asset() == "gt3r-linux-x86_64.tar.gz");
 #endif
@@ -2765,4 +3565,42 @@ TEST(net_update_links) {
     net::RelayServer::Versions v;
     v.release_url = "https://github.com/an-owner-name-of-length/GT3-revisited/releases/latest/download/{asset}";
     CHECK(net::check_relay_versions(v));
+}
+
+// A downloaded body's images as our own encoding (formats/model/gltf.h reencode_glb_images): the same pictures and
+// geometry, the sender's image bytes gone; a JPEG or an image beside the file a 1x1 white PNG, as the loader draws it.
+TEST(net_glb_images_reencoded) {
+    const Bytes glb = tiny_glb(4);
+    const Bytes ours = reencode_glb_images(glb, 2048);
+    const scene::Model a = load_glb(glb), b = load_glb(ours);
+    CHECK(a.textures.size() == 2 && b.textures.size() == 2);
+    if (a.textures.size() == 2 && b.textures.size() == 2) CHECK(a.textures[1].rgba == b.textures[1].rgba);
+    CHECK(a.meshes.size() == b.meshes.size() && a.meshes[0].vertices.size() == b.meshes[0].vertices.size());
+    // The sender's image bytes (its view: from offset 44 of the binary buffer) are zeros now; ours follow at the end.
+    auto bin_of = [](const Bytes& g) {
+        const u32 json_len = u32(g[12]) | u32(g[13]) << 8 | u32(g[14]) << 16 | u32(g[15]) << 24;
+        return Bytes(g.begin() + 12 + 8 + json_len + 8, g.end());
+    };
+    const Bytes sent_bin = bin_of(glb), our_bin = bin_of(ours);
+    CHECK(our_bin.size() > sent_bin.size());
+    bool zeroed = our_bin.size() >= sent_bin.size();
+    for (size_t i = 44; zeroed && i < sent_bin.size(); ++i) zeroed = our_bin[i] == 0;
+    CHECK(zeroed);
+    CHECK(std::equal(sent_bin.begin(), sent_bin.begin() + 44, our_bin.begin())); // (the geometry as it was)
+    // A JPEG: white, as load_glb draws it.
+    std::string text(glb.begin(), glb.end());
+    const size_t m = text.find("image/png");
+    CHECK(m != std::string::npos);
+    if (m == std::string::npos) return;
+    Bytes jpeg = glb;
+    std::memcpy(jpeg.data() + m, "image/jpg", 9);
+    const scene::Model j = load_glb(reencode_glb_images(jpeg, 2048));
+    CHECK(j.textures.size() == 2 && j.textures[1].width == 1 && j.textures[1].rgba == std::vector<u32>{0xFFFFFFFFu});
+    bool threw = false;
+    try {
+        reencode_glb_images(Bytes{'n', 'o', 'p', 'e'}, 2048);
+    } catch (const FormatError&) {
+        threw = true;
+    }
+    CHECK(threw);
 }

@@ -27,12 +27,14 @@ struct TextDrawRequest {
     SDL_FRect box{};
     float scale_x = 1, scale_y = 1;
     SDL_FColor color{};
+    bool font_inset = false; // ElementDraw::font_inset
 };
 using TextDrawer = std::function<void(SDL_Renderer*, const TextDrawRequest&)>;
 
-// The original draws left / right aligned pmb text this many menu units in from the
-// box edge (references). apply_text_inset() adds it to a draw
-// list (text_dx); used by the race quick menus and the name entry so far.
+// The original draws left / right aligned pmb text half its font's size in from the box
+// edge (ElementDraw::font_inset, the exact rule); this fixed inset, measured on references,
+// stands in for it where it was applied first. apply_text_inset() adds it to a draw list
+// (text_dx); used by the race quick menus and the name entry so far.
 constexpr float kTextInset = 12.0f;
 struct ElementDraw;
 void apply_text_inset(std::vector<ElementDraw>& list);
@@ -59,6 +61,9 @@ struct ElementDraw {
         Arc,     // ring segment in `fill`: ellipse = the box (outer radii w/2, h/2), angles
                  // `level`..`level2` degrees (counter-clockwise from +x, screen up), inner
                  // radii = outer x (1 - `arc_thickness`) (the CircleGauge primitive)
+        Quad,    // flat colour `fill` (alpha x `alpha`) over the quadrilateral `points` (menu units, y up, in
+                 // order round the edge; the gear chart's lines)
+        Blur,    // GT3's Blur2D: everything drawn so far blurred, radius `level` menu pixels (the blur drawer)
     };
     const MenuScene* scene = nullptr; // owner of the element's images; nullptr = set_scene()'s
     const Element* element = nullptr; // may be nullptr for AddQuad/Glow/Fill with has_box
@@ -78,6 +83,7 @@ struct ElementDraw {
     float level = 0, level2 = 0;
     float arc_thickness = 0.3f;
     SDL_FColor fill{0, 0, 0, 1};
+    SDL_FPoint points[4]{}; // Quad
     bool has_box = false; // replaces the element's box (menu units, x/y = bottom-left, y up)
     SDL_FRect box{};
     bool has_clip = false; // clip rectangle (menu units, same convention)
@@ -88,6 +94,9 @@ struct ElementDraw {
     float text_dx = 0;
     bool text_clip = false;
     int text_bytes = -1;
+    // Left / right aligned text sits half its font's size in from the box's side, as the
+    // original's menu items anchor their text (menus §5.7).
+    bool font_inset = false;
     // Replaces the element's text (game text encoding), e.g. a widget filled
     // by game code (credits, car names). Empty = the element's own text.
     std::shared_ptr<const std::string> text;
@@ -127,6 +136,10 @@ public:
     // Same, called after the widget's own image/colour parts (before its text):
     // for content that goes on top of the widget's art (GT mode car renders).
     void set_widget_overlay_drawer(WidgetDrawer d) { widget_overlay_ = std::move(d); }
+    // Called for a Blur draw: blurs what the target holds so far (radius in menu pixels). It may
+    // change the render target; drawing goes on into the target it leaves set. None: no blur.
+    using BlurDrawer = std::function<void(SDL_Renderer*, float radius)>;
+    void set_blur_drawer(BlurDrawer d) { blur_ = std::move(d); }
 
     // The page's picture at the screen's resolution (menu_canvas.h): when it is on, the gauges'
     // arcs and the art with an HD replacement (its image, or its text's glyphs) are drawn into it,
@@ -197,6 +210,7 @@ private:
     TextHd text_hd_;
     WidgetDrawer widget_;
     WidgetDrawer widget_overlay_;
+    BlurDrawer blur_;
 };
 
 // Renders a page into an RGBA8 image of the given size using a software

@@ -6,6 +6,10 @@
 // (Race screen code map: docs/dev/RACE.md.)
 
 #include "app/screen_race_impl.h"
+#include "game/concept_menu.h"
+#include "base/ee_math.h"
+#include "race/exact_field.h"
+#include "sim/exact/race.h"
 
 namespace gt3r::race_screen {
 
@@ -34,12 +38,57 @@ sim::ControlInputs RaceScreen::scripted_inputs(double t, bool& reverse) const {
     return in;
 }
 
+// GT3R_RACE line=<km/h>: aims at the car's AI line ahead; full throttle below a speed that falls with the aim's angle, the
+// brake above it. `player` 1: player 2's car in a race of two (its own pod_stops2=).
+sim::ControlInputs RaceScreen::line_inputs(int player) const {
+    namespace ex = sim::exact;
+    sim::ControlInputs in;
+    in.automatic = controls_.config().automatic;
+    in.controller_kind = 2;
+    const RaceField* f = exact_field();
+    const ex::ExactRace* r = f ? exact_race_of(*f) : nullptr;
+    if (!r || int(r->cars().size()) <= player) return in;
+    const ex::Car& c = r->cars()[size_t(player)];
+    const int pod_stops = player == 1 ? preset_.pod_stops2 : preset_.pod_stops;
+    // The steering aims at the line a little ahead; the speed falls with the angle to the line further on (the corner coming).
+    const float kK = 200.0f, kFar = 1.5f; // km/h a radian; seconds ahead
+    const int line = c.ai.line ? c.ai.line : 6;
+    ex::F dx, dy, fx, fy;
+    ex::ai_target(c, r->course().ai, line, c.ai.next, ex::F(12.0f) + ex::F(0.6f) * c.speed, dx, dy);
+    ex::ai_target(c, r->course().ai, line, c.ai.next, ex::F(20.0f) + ex::F(kFar) * c.speed, fx, fy);
+    const ex::F angle = ee::atan2(c.fwd.x * dy - c.fwd.y * dx, c.fwd.x * dx + c.fwd.y * dy);
+    const ex::F ahead = ee::atan2(c.fwd.x * fy - c.fwd.y * fx, c.fwd.x * fx + c.fwd.y * fy);
+    in.steer = -std::clamp(angle.host() * 2.5f, -1.0f, 1.0f);
+    // (at least a crawl: a car standing at an angle to the line, as on a grid slot beside it, turns onto it at walking pace)
+    float want = std::max(preset_.line_pace - kK * std::max(std::fabs(angle.host()), std::fabs(ahead.host())),
+                          std::min(preset_.line_pace, 15.0f));
+    const float kmh = c.speed.host() * 3.6f;
+    // A pod race's stop (pod_stops=): from 80 m before the stop area to its end, on a lap that owes a stop, slow to a point
+    // 10 m in, then hold the brakes and, nearly stopped, the handbrake until the race counts the stop (the pod sits).
+    const ex::StopZone& z = r->flow().zone;
+    if (pod_stops > 0 && z.active == 1 && z.owed(c) > 0 && (pod_stops == 1 || c.laps % 2 == 1)) {
+        const float s = c.f3e4.host(), base = z.base.host(), at = base + 10;
+        if (s > base - 80 && s < base + z.spacing.host()) {
+            if (s >= at - 1) {
+                in.brake = 1;
+                in.handbrake = std::fabs(c.speed.host()) < 0.5f;
+                return in;
+            }
+            want = std::min(want, 3.6f * std::max(1.5f, (at - s) * 0.5f));
+        }
+    }
+    if (kmh < want) in.throttle = 1;
+    else if (kmh > want + 8) in.brake = 1;
+    return in;
+}
+
 // Change view (R1), remembered for the player's next race like GT3 does.
 void RaceScreen::next_view(CameraRig& cam, int player) {
     cam.next_mode();
     if (player == 0) drive_camera_ = cam.mode();
-    if (cam.mode() == CameraMode::Bumper || cam.mode() == CameraMode::Chase || cam.mode() == CameraMode::ChaseFar)
-        g_last_view[player] = {cam.mode(), cam.mirror()};
+    if (cam.mode() == CameraMode::Bumper || cam.mode() == CameraMode::Chase || cam.mode() == CameraMode::ChaseFar ||
+        cam.mode() == CameraMode::Custom)
+        g_last_view[player] = {cam.mode(), cam.mirror(), cam.custom_id()};
 }
 
 // The race pad's right stick (RX / RY as bound in Settings -> Controls; the touch controls' drag on
@@ -87,6 +136,11 @@ void RaceScreen::tick(App& app, const PadState& pad) {
             want = scripted_inputs(script_time_, pad_reverse);
             live_pad = nullptr;
         }
+        if (preset_.line_pace > 0 && !ai_drives) {
+            want = line_inputs();
+            pad_reverse = false;
+            live_pad = nullptr;
+        }
         script_time_ += dt;
         // A demonstration: the disc's recorded run (its race record plays it; without one, its inputs).
         if (demo_ && disc_demo_) {
@@ -118,12 +172,15 @@ void RaceScreen::tick(App& app, const PadState& pad) {
             last_in2_ = player_.second_inputs();
         } else {
             const bool ai2 = preset_.autodrive || finished2_;
-            sim::ControlInputs w2 = ai2 ? sim::ControlInputs{} : controls2_.update(app.input().race_pad(1), dt);
-            field_->set_second_pad(ai2 ? nullptr : &app.input().race_pad(1));
-            live_pad2 = !ai2;
+            const bool line2 = !ai2 && preset_.line_pace > 0; // (the test driver drives player 2's car too)
+            sim::ControlInputs w2 = ai2     ? sim::ControlInputs{}
+                                    : line2 ? line_inputs(1)
+                                            : controls2_.update(app.input().race_pad(1), dt);
+            field_->set_second_pad(ai2 || line2 ? nullptr : &app.input().race_pad(1));
+            live_pad2 = !ai2 && !line2;
             const bool pad_reverse2 = !ai2 && controls2_.reverse();
             field_->set_second_reverse(pad_reverse2);
-            w2.controller_kind = u8(ai2 ? 0 : controls2_.kind());
+            if (!line2) w2.controller_kind = u8(ai2 ? 0 : controls2_.kind());
             last_in2_ = recorder_.record_second(w2);
             recorder_.set_second_reverse(pad_reverse2);
         }
@@ -177,12 +234,33 @@ void RaceScreen::tick(App& app, const PadState& pad) {
             post_info(name + " Pitting in...");
             LOG_INFO("Race: %s pitting in (t %.1f)", label.c_str(), race_time_);
         }
+    // The pod race's notes on the players' cars: the race's information note 7 of a stop made (as every information note,
+    // on both halves in a race of two); a car that missed its stops starts the display's examination message (pod_dq_t_;
+    // the display polls the event for its own car only).
+    if (RaceField* f = exact_field())
+        for (const RaceField::PodNote& n : f->take_pod_notes()) {
+            const int player = n.car == -1 ? 0 : n.car == -2 && two_player_ ? 1 : -1;
+            if (player < 0 || replaying_) continue;
+            if (n.disqualified) {
+                if (pod_dq_t_[size_t(player)] < 0) pod_dq_t_[size_t(player)] = 0;
+            } else {
+                post_info(race_text("RACEDISPLAY_PodSitDownOK", "SIT complete!", true));
+            }
+            LOG_INFO("Race: pod race, player %d: %s (t %.1f)", player + 1, n.disqualified ? "disqualified" : "stop made",
+                     race_time_);
+        }
+    for (double& t : pod_dq_t_)
+        if (t >= 0 && !replaying_) t += dt;
     // The turbo sounds read the car's processed throttle (0 through an upshift), sound §7.5.
     if (const sim::VehicleTelemetry* t = vehicle_->telemetry())
         extra_.step(CarExtraSounds::step_inputs(*t, vehicle_->facts().value_or(CarFacts{}).turbo));
     if (p2)
         if (const sim::VehicleTelemetry* t2 = field_->second_telemetry())
             extra2_.step(CarExtraSounds::step_inputs(*t2, field_->second_facts().value_or(CarFacts{}).turbo));
+    if (const RaceField* f = exact_field()) // (every car's turbo: heard when the replay's camera rides it)
+        for (int i = 0; i < f->opponents() && size_t(i) < opp_sound_.size(); ++i)
+            if (const sim::VehicleTelemetry* t = f->opponent_telemetry(i))
+                opp_sound_[size_t(i)].extra.step(CarExtraSounds::step_inputs(*t, opp_sound_[size_t(i)].facts.turbo));
     if (p2) {
         const sim::VehicleState& s2 = field_->second_state();
         RumbleModel::Events ev2;
@@ -199,12 +277,18 @@ void RaceScreen::tick(App& app, const PadState& pad) {
     }
     if (debug_ && (++debug_ticks_ % 30) == 0) {
         const sim::VehicleState& v = vehicle_->state();
+        // The player's car as the sounds hear it: its view (sound §6.4), distance gain and Doppler factor.
+        const SoundListener l = sound_listener();
+        const sim::Vec3 o = v.position - l.eye;
+        const bool at_camera = l.target == 0 && l.kind == CameraSound::Cockpit;
         LOG_INFO("t=%.1f pos(%.1f %.1f %.1f) %.1f km/h gear %d rpm %.0f in(st %.2f th %.2f br %.2f) lap %.3f reverb %.3f "
-                 "turbo %d amb(air %.2f city %.2f crowd %.2f sea %.2f) driver %d",
+                 "turbo %d amb(air %.2f city %.2f crowd %.2f sea %.2f) driver %d sound(view %d gain %.2f doppler %.3f)",
                  race_time_, v.position.x, v.position.y, v.position.z, v.speed_kmh, v.gear, v.engine_rpm, in.steer,
                  in.throttle, in.brake, track_->lap_progress(), ambience_.depth(), extra_.turbo().level(),
                  crss_.channel(0).l + crss_.channel(0).r, crss_.channel(1).l + crss_.channel(1).r,
-                 crss_.channel(3).l + crss_.channel(3).r, crss_.channel(4).l + crss_.channel(4).r, vehicle_->driver_kind());
+                 crss_.channel(3).l + crss_.channel(3).r, crss_.channel(4).l + crss_.channel(4).r, vehicle_->driver_kind(),
+                 int(sound_view(l.kind, l.target == 0)), at_camera ? 1.0f : distance_gain(o.dot(l.right), o.dot(l.forward)),
+                 l.doppler(v));
     }
     const sim::VehicleState& s = vehicle_->state();
     // Machine tests: the track distance and the clock before this tick (presentation §B7).
@@ -247,6 +331,10 @@ void RaceScreen::tick(App& app, const PadState& pad) {
                            s.position.z);
     }
     odometer_m_ += double(s.speed_kmh) / 3.6 * dt;
+    if (field_) { // each opponent's trip (the replay HUD of a followed opponent, presentation §D9)
+        opp_trip_m_.resize(size_t(field_->opponents()), 0.0);
+        for (int i = 0; i < field_->opponents(); ++i) opp_trip_m_[size_t(i)] += double(field_->opponent_state(i).speed_kmh) / 3.6 * dt;
+    }
     update_gear_hint(s);
     update_dirt(dt);
     update_smoke(dt);
@@ -321,6 +409,7 @@ void RaceScreen::tick(App& app, const PadState& pad) {
     }
     {
         if (se_on()) update_tyre_sounds(app, s);
+        step_car_looks(float(dt));
         // Force feedback is sent once per frame: keep the strongest hits of the frame's steps.
         ffb_wall_ = std::max(ffb_wall_, std::fabs(vehicle_->wall_impulse()));
         ffb_car_ = std::max(ffb_car_, std::fabs(vehicle_->car_impulse()));
@@ -354,6 +443,15 @@ void RaceScreen::tick(App& app, const PadState& pad) {
 // GT3R_RACE_TRACE=<file>: one line per race step with the player's car after it, for comparing a
 // run with its replay ("L" live, "R" replay; the ticks simulated so far, the driver kind the step
 // ran with, position and orientation as exact hex floats, the speed).
+void RaceScreen::step_car_looks(float seconds) {
+    if (car_visual_) car_visual_->step_look(0, vehicle_->state(), seconds);
+    if (field_ && field_->has_second())
+        if (const CarVisual* v2 = car2_visual_ ? car2_visual_.get() : car_visual_.get()) v2->step_look(1, field_->second_state(), seconds);
+    if (const RaceField* f = exact_field())
+        for (int i = 0; i < f->opponents() && size_t(i) < opp_visuals_.size(); ++i)
+            if (opp_visuals_[size_t(i)]) opp_visuals_[size_t(i)]->step_look(2 + i, f->opponent_state(i), seconds);
+}
+
 void RaceScreen::trace_tick() {
     static FILE* f = [] {
         const char* p = SDL_getenv("GT3R_RACE_TRACE");
@@ -380,13 +478,46 @@ void RaceScreen::flying_start_signal(App& app) {
     if (run_kind() != RunKind::FreeRun) return;
     EventDisplay& ev = event_display_[0];
     EventDisplay::Message ready, help;
-    ready.text = race_text("RACEDISPLAY_FreeRunReady", "Timer starts at start/finish line");
-    help.text = race_text("RACEDISPLAY_FreeRunHelp", "Press START button to end session");
+    ready.text = race_text("RACEDISPLAY_FreeRunReady", "Timer starts at start/finish line", true);
+    help.text = race_text("RACEDISPLAY_FreeRunHelp", "Press START button to end session", true);
     ev.after(std::move(ready), 2.0f);
     ev.queue(std::move(help));
 }
 
+bool RaceScreen::pod_race() const {
+    const data::Event* ev = race_event_.empty() ? nullptr : db_.event(race_event_);
+    return ev && ev->bytes.size() > 0x19A && ev->bytes[0x19A] == 5 && app_ && app_->vfs() &&
+           app_->vfs()->region().game == GameKind::Concept;
+}
+
+// The stop prompt of a player's pod (0 player 1, 1 player 2: each half's own in a race of two): the HUD message the
+// race's rule sets on the car this step (physics §14.5, the later builds' pod race: 0x10 on the stop area's ground and not
+// sat down yet, 0x11 past it); a test preset holds one on screen.
+int RaceScreen::pod_prompt(int player) const {
+    if (!pod_race() || replaying_) return 0;
+    if (preset_.pod_prompt) return preset_.pod_prompt;
+    const RaceField* f = exact_field();
+    return f ? f->car_message(player == 1 ? 2 : 1) : 0;
+}
+
 void RaceScreen::update_drive(App& app, double dt) {
+    // A pod race's three notes (RacePODDisplay, 0x1AF650: with the race live, 3 s each, the first 2 s in, so they run
+    // through the start's countdown; one player's race only, the 2 player display has none).
+    if (!pod_intro_posted_ && !two_player_ && !replaying_ && !backdrop_ && !quick_ && !attract_ && pod_race()) {
+        pod_intro_posted_ = true;
+        EventDisplay::Message a, b, c;
+        a.text = race_text("RACEDISPLAY_PodRaceStart1", "When you reach the STOP AREA before the ramp...", true);
+        b.text = race_text("RACEDISPLAY_PodRaceStart2", "...make sure you come to a complete stop, and", true);
+        c.text = race_text("RACEDISPLAY_PodRaceStart3", "pull the emergency brake to make your pod SIT.", true);
+        EventDisplay& ev = event_display_[0];
+        ev.after(std::move(a), 2.0f);
+        ev.queue(std::move(b));
+        ev.queue(std::move(c));
+    }
+    if (editor_) {
+        update_camera_editor(app, dt);
+        return;
+    }
     const MenuInput& m = app.menu();
     if (online_ && !online_update(app, dt)) return;
     if (logger_mode_ && update_logger(app, dt)) return;
@@ -396,7 +527,7 @@ void RaceScreen::update_drive(App& app, double dt) {
     }
     // Race -> menu (presentation §C1, §C4): the last frame of the live run or of a replay
     // stays up (nothing is simulated) for 10 frames, then a grey wash (0.1) at alpha 0.5 per
-    // frame, then what comes next cuts in.
+    // frame (black on the last one), then what comes next cuts in.
     if (exit_transition_ >= 0) {
         if (++exit_transition_ > kExitHold + kExitWash) {
             exit_transition_ = -1;
@@ -426,14 +557,26 @@ void RaceScreen::update_drive(App& app, double dt) {
     }
     if (setting_pending_) { // back from GT mode's settings, in the menu SETTING opened from: the ride car as now set up
         setting_pending_ = false;
-        if (game::GtModeSession* gs = game::gt_mode_session())
+        if (concept_menus()) {
+            // A Concept disc's settings (the single-race driver's loop, concept §9.5): when they changed the car is
+            // built again and the menu is the one before a run (no replay of the old run); else nothing happens.
+            if (game::concept_refresh_cars(launch_.request)) {
+                launch_source_ = ExactCarSource{launch_.request.car, launch_.request.car_parts, launch_.request.car_settings};
+                LOG_INFO("Race: the car's settings changed; the car is built again");
+                if (build_vehicle(app)) {
+                    restart(true);
+                    qm_items_ = {};
+                    open_prerace_menu(app);
+                }
+            }
+        } else if (game::GtModeSession* gs = game::gt_mode_session())
             if (const game::GarageCar* gc = gs->gt().state().ride_car()) {
                 launch_source_ = ExactCarSource{gc->car, gc->parts, gc->settings};
                 // Before the first run the grid takes the car at once (the run state's reset closes the menu: open it
                 // again; START then starts the race, which counts); after a run (machine test, free run) the next
                 // START builds it and the last run stays to replay.
                 if (prerace_ && build_vehicle(app)) {
-                    restart();
+                    restart(true);
                     quick_ = true;
                 }
                 toast("Settings applied");
@@ -443,7 +586,7 @@ void RaceScreen::update_drive(App& app, double dt) {
     song_shown_ = std::max(0.0, song_shown_ - dt);
     lamps_.tick(dt);
     if (app.vfs()) music_cues(app);
-    song_controls(app);
+    song_controls(app, dt);
     // Screenshots: a Next song, then the pause window, at set race times.
     if (preset_.skip_at > 0 && race_time_ >= preset_.skip_at) preset_.skip_at = 0, skip_song(app, 1);
     if (preset_.pause_at > 0 && race_time_ >= preset_.pause_at && !paused_ && !quick_) {
@@ -462,6 +605,7 @@ void RaceScreen::update_drive(App& app, double dt) {
             director_.set_view_mode(view_settings().mode);
             update_camera_manager(dt);
             if (car_visual_) camera_.set_replay_mounts(&car_visual_->mounts());
+            bind_camera_car(camera_, camera_car_, car_visual_.get());
             camera_.update(render_state_, vehicle_->setup(), PadState{}, dt);
             if (run_preview_) {
                 if (player_.done() && pre_demo_run_) { // loop the run
@@ -469,7 +613,7 @@ void RaceScreen::update_drive(App& app, double dt) {
                     quick_ = finish_menu_shown_ = true;
                     camera_.set_mode(drive_camera_);
                 }
-            } else if (demo_over()) { // as GT3's licence menu: on the step its replay ends
+            } else if (demo_over()) { // as GT3's licence menu: on the step its replay ends (0x134C30)
                 restart();
                 quick_ = true;
                 demo_tick_ = 0, demo_logged_ = false;
@@ -497,14 +641,14 @@ void RaceScreen::update_drive(App& app, double dt) {
     auto rpressed = [&](PadButton b) { return (race_pressed & (1u << unsigned(b))) != 0; };
     // (Replays too: only Start opens their pause, presentation §G; nothing else skips one.)
     if (!paused_ && (m.pressed(PadButton::Start) || rpressed(PadButton::Start))) {
-        if (race_preview_) { // no pause: Start ends it (play mode 2, the race's frame update); no laps or time limit do
+        if (race_preview_) { // no pause: Start ends it (play mode 2, RaceBasic::vf29); no laps or time limit do
             attract_interrupted_ = true;
             begin_exit_transition(ExitThen::RunEnd);
             return;
         }
         open_pause(app);
         return;
-    } else if (paused_ && !replay_opts_open_ && (m.pressed(PadButton::Start) || rpressed(PadButton::Start))) {
+    } else if (paused_ && !replay_opts_open_ && !photo_ && !export_setup_ && (m.pressed(PadButton::Start) || rpressed(PadButton::Start))) {
         paused_ = false; // (ours: Start also continues)
         return;
     }
@@ -518,9 +662,12 @@ void RaceScreen::update_drive(App& app, double dt) {
             camera_.set_look(0, 0);
             camera_.set_track_distance(track_->distance_of(render_state_.position));
             camera_.set_lap(lap_count());
+            bind_camera_car(camera_, camera_car_, car_visual_.get());
             camera_.update(render_state_, vehicle_->setup(), PadState{}, dt);
         }
-        update_pause(app, dt);
+        if (photo_) update_photo(app, dt);
+        else if (export_setup_) update_export_setup(app, dt);
+        else update_pause(app, dt);
         return;
     }
     // GT3's buttons: R1 change view, L1 look back (held), R3 our performance overlay; see
@@ -535,6 +682,7 @@ void RaceScreen::update_drive(App& app, double dt) {
         camera_.set_look_back(false);
         camera_.set_look(0, 0);
     } else {
+        app.note_driving(); // (mouse steering: the cursor kept in view and in the window)
         if (rpressed(PadButton::R1)) next_view(camera_, 0);
         camera_.set_look_back(race::look_back_held(pad, !own_race_pad));
         look_around(app, camera_, pad);
@@ -552,7 +700,7 @@ void RaceScreen::update_drive(App& app, double dt) {
     int n = step_.advance(dt);
     if (online_) n = online_ticks(n);
     Uint64 h_t0 = SDL_GetTicksNS();
-    for (int i = 0; i < n; ++i) tick(app, pad);
+    for (int i = 0; i < n; ++i) tick(app, pad), record_photo_history();
     hitch::ticks = n, hitch::ticks_ms = double(SDL_GetTicksNS() - h_t0) / 1e6;
     hitch::smoke = int(smoke_.live()), hitch::x = render_state_.position.x, hitch::z = render_state_.position.z;
     hitch::race_t = float(race_time_);
@@ -568,8 +716,11 @@ void RaceScreen::update_drive(App& app, double dt) {
         const bool confirm = app.menu().pressed(PadButton::Cross) || app.menu().pressed(PadButton::Circle);
         // Races: once the panel is fully shown; time trials, machine tests and free runs: the
         // record overlay's 5 s (0.1 s after the top-speed test's EXIT), then 10 s more.
-        bool leave = field_ ? finish_wait_ > shown && (confirm || (all_done && finish_wait_ - all_done_at_ > 15.0))
-                            : TimeTrialOverlay::ends_race(finish_wait_ + TimeTrialOverlay::kShowDelay - overlay_delay_, confirm);
+        // 1P races: the panel's pages (race::ResultPanelFlow; a championship round's POINTS and TOTAL POINT).
+        bool leave = field_ && !two_player_
+                         ? result_panel_.update(finish_wait_, size_t(field_->opponents() + 1), all_done, confirm)
+                     : field_ ? finish_wait_ > shown && (confirm || (all_done && finish_wait_ - all_done_at_ > 15.0))
+                              : TimeTrialOverlay::ends_race(finish_wait_ + TimeTrialOverlay::kShowDelay - overlay_delay_, confirm);
         // Licence results and the time-trial FAIL: GT3's presenter timeline (frames from
         // the result); confirm only in its last hold. Leaving takes 2 more frames (event 1).
         if (!field_ && (!license_event_.empty() || tt_failed_)) {
@@ -583,7 +734,28 @@ void RaceScreen::update_drive(App& app, double dt) {
         // (screen_race_post_run.cpp).
         if (leave) begin_exit_transition(ExitThen::RunEnd);
     }
-    if (replaying_ && replay_to_menu_ && !paused_ && race::replay_over(race::PlayMode::Replay, player_.done())) {
+    // A pod race's disqualification (pod_dq_t_): one player, the examination message's timeline (ConceptExamMessage:
+    // 1 s, the message faded in, held and faded out, then 4 s or confirm), then the race ends (event 1) as a run that
+    // did not finish; two players, once both halves hold their message (RacePOD2PDisplay's update). Leaving takes 2
+    // more frames, as after a FAIL.
+    if (!replaying_ && !finish_menu_shown_ && exit_transition_ < 0) {
+        bool leave = false;
+        if (pod_disqualified()) {
+            const int f = pod_dq_frame(0);
+            const bool confirm = app.menu().pressed(PadButton::Cross) || app.menu().pressed(PadButton::Circle);
+            leave = f >= ConceptExamMessage::event_step() + 2 || (f >= ConceptExamMessage::confirm_from() && confirm);
+        } else if (two_player_) {
+            leave = pod_dq_t_[0] >= 0 && pod_dq_t_[1] >= 0 && ConceptExamMessage::at(pod_dq_frame(0), true).held &&
+                    ConceptExamMessage::at(pod_dq_frame(1), true).held;
+        }
+        if (leave) {
+            LOG_INFO("Race: pod race over: disqualified (t %.1f)", race_time_);
+            begin_exit_transition(ExitThen::RunEnd);
+        }
+    }
+    // (A video exporting ends first, with its last frame: then these.)
+    if (export_) {
+    } else if (replaying_ && replay_to_menu_ && !paused_ && race::replay_over(race::PlayMode::Replay, player_.done())) {
         begin_exit_transition(ExitThen::Menu); // over the replay's last frame, then the quick menu
     } else if (replaying_ && player_.done() && !paused_ && theater_) {
         leave(app); // the theater's replay ended: back to the theater
@@ -608,27 +780,12 @@ void RaceScreen::update_drive(App& app, double dt) {
         camera2_.set_intro(live_view() && race::start_shot_on(frames_to_signal()), race::start_shot_t(frames_to_signal()));
         camera2_.set_track_distance(track_->distance_of(render_state2_.position));
         camera2_.set_lap(field_->second_laps().laps);
+        bind_camera_car(camera2_, camera2_car_, car2_visual_ ? car2_visual_.get() : car_visual_.get());
         camera2_.update(render_state2_, field_->second_setup(), pad2, dt);
-        app.input().set_rumble(1, rumble2_on_ && !replaying_ && !attract_
+        app.input().set_rumble(1, rumble2_on_ && !replaying_ && !attract_ && !focus_quiet_
                                       ? rumble2_.rumble(app.input().gt3_rumble(1), app.input().dualsense(1))
                                       : PadRumble{});
-        if (se_on() && engine2_.loaded()) {
-            sim::Vec3 off2 = render_state2_.position - to_sim(camera2_.eye());
-            if (camera2_.onboard()) engine2_.set_position(0.0f, 1.0f);
-            else engine2_.set_position(off2.dot(cam_right(camera2_)), off2.dot(cam_forward(camera2_)));
-            engine2_.set_view(camera2_.onboard() ? EngineSound::View::OnboardOwn : EngineSound::View::ChaseOwn);
-            engine2_.update(app.audio().voices(), render_state2_.engine_rpm, render_state2_.throttle, dt);
-        }
-        if (const sim::VehicleTelemetry* t2 = field_->second_telemetry()) {
-            sim::Vec3 o2 = render_state2_.position - to_sim(camera2_.eye());
-            if (se_on()) extra2_.update(sfx_, app.audio().voices(),
-                           extra_frame(field_->second_facts().value_or(CarFacts{}), *t2, render_state2_, sound_car2_,
-                                       camera2_.onboard(), o2.dot(cam_right(camera2_)), o2.dot(cam_forward(camera2_)),
-                                       camera2_.onboard() ? SoundView::InCarTarget : SoundView::ChaseTarget));
-        }
     }
-    camera_.set_track_distance(track_->distance_of(render_state_.position));
-    camera_.set_lap(lap_count());
     // GT3's pre-race shot (presentation §B3): every live view with a standing-start hold plays
     // start.cam until one second before the signal (C >= 60 frames, t = 1 - (C - 60) / 600).
     camera_.set_intro(live_view() && race::start_shot_on(frames_to_signal()), race::start_shot_t(frames_to_signal()));
@@ -637,67 +794,19 @@ void RaceScreen::update_drive(App& app, double dt) {
     director_.set_view_mode(view_settings().mode);
     if (replaying_ || attract_) update_replay_focus(dt); // the followed car (TARGET), the pad's views and cuts
     update_camera_manager(dt);                           // the music's cut requests, view mode 1's cuts
-    if ((replaying_ || attract_) && field_) {
-        aim_replay_camera();
-        if (replay_focus_ >= 0 && replay_focus_ < field_->opponents()) {
-            sim::VehicleState fs = interpolate(field_->opponent_prev_state(replay_focus_), field_->opponent_state(replay_focus_),
-                                               step_.alpha());
-            camera_.set_track_distance(track_->distance_of(fs.position));
-            camera_.set_lap(field_->opponent_lap_count(replay_focus_));
-            const CarVisual* v = size_t(replay_focus_) < opp_visuals_.size() ? opp_visuals_[size_t(replay_focus_)].get() : nullptr;
-            if (v) camera_.set_replay_mounts(&v->mounts());
-            camera_.update(fs, field_->opponent_setup(replay_focus_), pad, dt);
-        } else {
-            if (car_visual_) camera_.set_replay_mounts(&car_visual_->mounts());
-            camera_.update(render_state_, vehicle_->setup(), pad, dt);
-        }
-    } else {
-        if (car_visual_) camera_.set_replay_mounts(&car_visual_->mounts());
-        camera_.update(render_state_, vehicle_->setup(), pad, dt);
-    }
+    update_race_camera(pad, dt);
+    if (director_.take_aim_cut()) aim_left_ = aim_total_ = 0; // a new shot ends the aim's move (presentation §G4e)
     update_shot_filter();
     if (const float d = director_.take_dissolve(); d > 0) start_dissolve(d); // a course record's own
 
     // Nobody drives in replays, demonstrations or the attract demo (its "player" car is the AI's).
-    bool feel = rumble_on_ && !replaying_ && !demo_ && !attract_ && !race_preview_; // (a car the computer drives sends nothing, physics §1.2)
+    // (A car the computer drives sends nothing, physics §1.2; nor an online race while its window is away, focus_quiet_.)
+    bool feel = rumble_on_ && !replaying_ && !demo_ && !attract_ && !race_preview_ && !focus_quiet_;
     app.input().set_rumble(0, feel ? rumble_.rumble(app.input().gt3_rumble(0), app.input().dualsense(0)) : PadRumble{});
-    if (const RaceField* f = exact_field(); f && f->opponents() > 0) {
-        std::vector<const sim::VehicleState*> st;
-        for (int i = 0; i < f->opponents(); ++i) st.push_back(&f->opponent_state(i));
-        render::Vec3 e = camera_.eye();
-        opp_engines_.view = camera_.onboard() ? EngineSound::View::OnboardOther
-                            : replaying_ || race_preview_ || camera_.mode() == CameraMode::Tv ? EngineSound::View::Replay
-                                                                                               : EngineSound::View::ChaseOther;
-        std::vector<float> slip;
-        for (int i = 0; i < f->opponents(); ++i) {
-            const sim::VehicleTelemetry* t = f->opponent_telemetry(i);
-            slip.push_back(t ? t->slipstream : 0.0f);
-        }
-        if (se_on()) opp_engines_.update(app.audio().voices(), {e.x, e.y, e.z}, render_state_.velocity, cam_right(camera_),
-                            cam_forward(camera_), st, dt, &slip);
-    }
-    if (se_on() && engine_.loaded()) {
-        // Stereo placement: centred on board, else the car's offset from the camera.
-        sim::Vec3 off = render_state_.position - to_sim(camera_.eye());
-        if (camera_.onboard()) engine_.set_position(0.0f, 1.0f);
-        else engine_.set_position(off.dot(cam_right(camera_)), off.dot(cam_forward(camera_)));
-        engine_.set_view(replaying_ || race_preview_ ? EngineSound::View::Replay
-                         : camera_.onboard()         ? EngineSound::View::OnboardOwn
-                                                     : EngineSound::View::ChaseOwn);
-        engine_.update(app.audio().voices(), render_state_.engine_rpm, render_state_.throttle, dt);
-    }
-    if (const sim::VehicleTelemetry* t = vehicle_->telemetry()) {
-        sim::Vec3 o = render_state_.position - to_sim(camera_.eye());
-        SoundView view = camera_.onboard() ? SoundView::InCarTarget
-                         : camera_.mode() == CameraMode::Tv || replaying_ || race_preview_ ? SoundView::Other
-                                                                                            : SoundView::ChaseTarget;
-        if (se_on()) extra_.update(sfx_, app.audio().voices(),
-                      extra_frame(vehicle_->facts().value_or(CarFacts{}), *t, render_state_, sound_car_, camera_.onboard(),
-                                  o.dot(cam_right(camera_)), o.dot(cam_forward(camera_)), view));
-    }
+    update_car_sounds(app, dt); // (a video export: a tick an update, its sound captured)
     update_course_ambience(app);
     // Controller force feedback (triggers, wheels) while someone is driving.
-    if (!replaying_ && !demo_ && !attract_ && !race_preview_) {
+    if (!replaying_ && !demo_ && !attract_ && !race_preview_ && !focus_quiet_) {
         if (!finished_ && (rumble_on_ || wheel_force_on_))
             if (const sim::VehicleTelemetry* t = vehicle_->telemetry()) {
                 ForceFeedbackState f = feedback(vehicle_->state(), *t, last_in_, ffb_wall_, ffb_car_);
@@ -769,8 +878,8 @@ void RaceScreen::update_pylons(double dt) {
         for (int i = 0; i < f->opponents(); ++i) add(f->opponent_state(i), f->opponent_facts(i));
     const track::Track* rt = track_->runtime();
     unsigned hits = pylons_.step(track_->query(), cars, dt, rt ? std::span<const track::WallLine>(rt->wall_lines()) : std::span<const track::WallLine>{});
-    // The conductor's hit rule for every touch (kind 2: licences and time trials fail on it). GT3 runs the
-    // course's rigid bodies after the frame's race step (the race's frame update: the step), so a touch the step
+    // The conductor's virtual 41 for every touch (kind 2: licences and time trials fail on it). GT3 runs the
+    // course's rigid bodies after the frame's race step (RacePS2Base::vf29: the step, then 0x1A21E0), so a touch the step
     // made reaches the car before the next step, as it does here (pylons after the step, the hit before the next one).
     if ((hits & 1u) && solo_field_ && !replaying_ && !demo_) exact_report_hit(*solo_field_, 0, 2);
     if ((hits & 1u) && !pylon_hit_) {

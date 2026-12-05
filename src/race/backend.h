@@ -118,6 +118,7 @@ struct CarSetup {
     CarBodyMod body_mod;       // mod cars: stretched shell or a body of their own (paint 0)
     u16 sound_id = 0;          // engine sound bank
     u8 sound_variant = 0;
+    std::string sound_dir;     // an exported mod car's own banks (CarDatabase::EngineSound::dir)
 };
 
 // Fills a CarSetup from the database (defaults where something is missing).
@@ -133,6 +134,11 @@ struct CarFacts {
     std::vector<float> ratios; // forward gears (any common scale: only their proportions are read)
     float reverse_ratio = 0;
     sim::Drive drive = sim::Drive::FR;
+    // The engine sound bank the race entry's fitted engine, muffler and turbo kit pick (data::CarDatabase::engine_sound);
+    // sound_id 0: none known.
+    u16 sound_id = 0;
+    u8 sound_variant = 0;
+    std::string sound_dir;
 };
 
 // The player's car (race/exact_field.h): the car's record as the screen reads it, its own race logic (its AI drives the

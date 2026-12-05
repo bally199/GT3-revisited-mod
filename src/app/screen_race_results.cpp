@@ -4,6 +4,8 @@
 
 #include "app/screen_race_impl.h"
 
+#include "disc/core_image.h"
+
 namespace gt3r::race_screen {
 
 // Game text cut to ASCII (a lead byte becomes '-'), for text drawn with the UTF-8 path.
@@ -34,7 +36,8 @@ std::vector<ResultRow> RaceScreen::result_rows(bool full_names) const {
         ResultRow r;
         if (c.car == -1) r.name = full_names && db_.car(car_.label) ? car_display_name(car_.label, true) : car_.name;
         else if (c.car == -2) r.name = car_display_name(preset_.car2.empty() ? car_.label : preset_.car2, full_names);
-        else if (online_ && size_t(c.car) < net_.names.size()) // (a player's name is UTF-8)
+        else if (online_ && size_t(c.car) < net_.names.size() && !(size_t(c.car) < net_.cpu.size() && net_.cpu[size_t(c.car)]))
+            // (a player's name is UTF-8; a CPU car is named by its car)
             r.name = text::encode_game_text(text::utf8_decode(net_.names[size_t(c.car)]), hud_.fonts().jis());
         else r.name = car_display_name(field_->opponent_label(c.car), full_names);
         r.time = result_time_text(i == 0, c.finished, c.time, w.time, std::max(0, w.laps - c.laps));
@@ -54,6 +57,30 @@ std::vector<ResultRow> RaceScreen::result_menu_rows() const {
         std::vector<RaceField::Standing> st = field_->standings();
         for (size_t i = 0; i < rows.size() && i < st.size(); ++i)
             rows[i].time = st[i].finished ? menu_time_text(st[i].time) : std::string(kNoTimeText);
+    }
+    return rows;
+}
+
+std::vector<ResultRow> RaceScreen::result_panel_rows(race::ResultPage page) const {
+    std::vector<ResultRow> rows = result_rows(true);
+    if (page == race::ResultPage::Points) { // the round's points by place (0x1756F0)
+        for (size_t i = 0; i < rows.size(); ++i)
+            rows[i].time = race::result_points_text('+', race::championship_points(int(i), launch_.request.champ_table), lang_);
+    } else if (page == race::ResultPage::TotalPoints) { // the totals, highest first (0x175790)
+        const std::vector<int>& before_round = launch_.request.champ_points; // the player first, then the opponents
+        std::vector<int> before;
+        for (const ResultRow& r : rows) {
+            const size_t e = size_t(r.car + 1);
+            before.push_back(r.car >= -1 && e < before_round.size() ? before_round[e] : 0);
+        }
+        std::vector<int> totals;
+        const std::vector<size_t> order = race::total_points_order(before, totals, launch_.request.champ_table);
+        std::vector<ResultRow> sorted;
+        for (size_t i : order) {
+            sorted.push_back(rows[i]);
+            sorted.back().time = race::result_points_text(' ', totals[i], lang_);
+        }
+        rows = std::move(sorted);
     }
     return rows;
 }
@@ -94,6 +121,7 @@ menu::flow::GameResult RaceScreen::build_result() const {
         r.finished = finished_;
         r.cars = field_->opponents() + 1;
         r.position = finished_ ? finish_position_ : 0;
+        if (finished_ && preset_.place > 0) r.position = preset_.place; // tests of the result path
         if (finished_) {
             double sum = 0;
             for (double t : lap_times_) sum += t;
@@ -121,6 +149,8 @@ menu::flow::GameResult RaceScreen::build_result() const {
                     if (st.car >= -1) res.order.push_back(st.car);
         }
     }(r);
+    if (field_ && drawn_paints_.size() == size_t(field_->opponents()) + 1)
+        r.opponent_paints.assign(drawn_paints_.begin() + 1, drawn_paints_.end());
     r.abandoned = abandoned_;
     r.started = !prerace_; // left from the pre-race menu (a free session ends back in it): no race
     [&](auto& res) {
@@ -219,17 +249,35 @@ std::string RaceScreen::race_text(const char* key, const char* fallback, bool ga
             LOG_WARN("Race: text/realtime.dat: %s", e.what());
         }
     }
-    if (race_strings_) {
-        int i = race_strings_->find(key);
-        if (i >= 0) {
-            const text::Language own = text::language_from_code(lang_).value_or(text::Language::US);
-            for (text::Language l : {own, text::Language::US}) {
-                if (int(l) >= race_strings_->language_count()) continue;
-                std::string v = game_text ? race_strings_->raw(size_t(i), l) : race_strings_->utf8(size_t(i), l, nullptr);
-                if (!v.empty()) return v;
+    const int i = race_strings_ ? race_strings_->find(key) : -1;
+    auto value = [&](text::Language l) -> std::string {
+        if (i < 0 || !race_strings_->has(l)) return {}; // (a file's pools follow its own order, not the index)
+        return game_text ? race_strings_->raw(size_t(i), l) : race_strings_->utf8(size_t(i), l, nullptr);
+    };
+    if (std::string v = value(text::language_from_code(lang_).value_or(text::Language::US)); !v.empty()) return v;
+    // The program's default (a realtime text slot keeps it while the file leaves the language's value empty or lacks
+    // the key).
+    if (game_text && app_ && app_->vfs()) {
+        const std::string k = key;
+        const size_t us = k.find('_');
+        const std::string group = k.substr(0, us);
+        auto it = program_texts_.find(group);
+        if (it == program_texts_.end()) {
+            std::vector<std::pair<std::string, std::string>> slots;
+            if (std::optional<Bytes> core = app_->vfs()->read(Vfs::kProgramFile)) {
+                try {
+                    slots = game::find_realtime_group(CoreImage::decode(*core), group);
+                } catch (const std::exception& e) {
+                    LOG_WARN("Race: %s: %s", Vfs::kProgramFile, e.what());
+                }
             }
+            it = program_texts_.emplace(group, std::move(slots)).first;
         }
+        if (us != std::string::npos)
+            for (const auto& [name, text] : it->second)
+                if (name == k.substr(us + 1) && !text.empty()) return text;
     }
+    if (std::string v = value(text::Language::US); !v.empty()) return v;
     return fallback;
 }
 

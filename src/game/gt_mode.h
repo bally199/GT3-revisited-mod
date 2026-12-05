@@ -28,10 +28,15 @@
 #include <functional>
 #include <memory>
 #include <optional>
+#include <set>
 #include <string>
 #include <string_view>
 #include <utility>
 #include <vector>
+
+namespace gt3r {
+struct CoreImage;
+}
 
 namespace gt3r::game {
 
@@ -41,6 +46,10 @@ struct PrizeCar {
     std::string car;     // car label (table 30)
     int color_id = -1;   // carcolor id, -1 (or an id not in the model's list) = a random paint
     int weight = 1;
+    // Gran Turismo Concept's game configs name a prize by its place in an arcade class, "CLASS_S#008" (class, '#',
+    // place from 0): `car` is then that entry's arcade car label (table 35), and these say where it was found.
+    std::string arcade_class;
+    int arcade_index = -1;
 };
 struct PrizeSet {
     std::string name;    // "Gsunday_e_0000", "Galtezza_n_0500", "Erome2h_n_0001", "L0B0000", ...
@@ -61,6 +70,11 @@ public:
     std::vector<PrizeSet> prizes;     // gcf section 15
     std::vector<std::string> race_codes; // gcf section 4: every GT-mode result slot (364), sorted
     std::map<std::string, int> unlock_level; // gcf section 4 value: 1 = needs the S license (F1)
+    // Mod events' result codes (game/data/mod_events.h: their races and championships). They keep
+    // results like the disc's slots but count for no league, ending or completion.
+    std::set<std::string> mod_race_codes;
+    // A code with a result: one of race_codes or mod_race_codes.
+    bool result_code(const std::string& code) const;
     struct Demo {
         std::string event, course; // demo race (table 32 "demo_*") and its course
         std::string car;           // word +8: the demo's own car for slot 0 ("" on the disc: all slots drawn)
@@ -77,9 +91,20 @@ public:
     // The game's language (disc/region.h) and what it decides: the menus' units (miles, HP
     // and ft.lb in US English; imperial(): units.mph or the player's speed_unit), money x100
     // in Japanese (money(): every price, prize and game-config sum GtData and GtMode hand out
-    // is scaled, as the program's readers do when its language test finds 0), and
+    // is scaled, as the program's readers do when its language test 0x231680 finds 0), and
     // the arcade car filter's language index.
     Region region = Region::America; // the disc's release (its PS2 save names and versions)
+    GameKind game = GameKind::Gt3;   // Gran Turismo 3 or Gran Turismo Concept (its own front end, concept_game.h)
+    // A Concept disc's lists for its rules (concept_state.h): courses, license tests, prize keys. Empty on GT3.
+    ConceptRules concept_lists;
+    // The game config the disc's program loads ("gameconf/product.gcf", "gameconf/concept_eu.gcf"): it tells a game's
+    // releases apart where their programs' own constants differ (a Concept release's memory-card names).
+    std::string game_config;
+    // Its program names a config per language (RegionData::gcf_per_language: Tokyo-Seoul v1.02, the 2001 program).
+    bool game_config_per_language = false;
+    // A Concept disc's game save title on the memory card, in the game's text encoding: the realtime text
+    // MEMORYCARDTEXT_GTCGameData in the language, else the program's built-in default. Empty on GT3.
+    std::string save_title;
     Language language = Language::US;
     Units units = language_units(Language::US);
     // Speeds in mph and distances in miles: the player's speed unit, else the language's.
@@ -114,8 +139,8 @@ public:
     std::map<std::string, std::vector<ArcadeCar>> arcade_classes;
 
     // The game config's sums (gcf tag 10), scaled (money()): a new game's credits ("initial")
-    // and the wheel shop / car wash / oil change prices, read by name as the program does.
-    // load() refuses a game config without one of them (the program has no
+    // and the wheel shop / car wash / oil change prices, read by name as the program does
+    // (0x21DCE0). load() refuses a game config without one of them (the program has no
     // fallback: its lookup reads the missing entry's value through a null pointer).
     u32 starting_credits() const { return initial_credits_; }
     u32 car_wash_price() const { return car_wash_price_; }
@@ -132,6 +157,8 @@ public:
     // text/realtime.dat value, else the program's built-in default (the NTSC-J disc's file
     // lacks 26 of the 80 slots).
     std::map<std::string, std::string> part_texts;
+    // The settings menu's own words, by slot of the realtime text group SETTING ("TIRE_SOFT"), filled the same way.
+    std::map<std::string, std::string> setting_texts;
     const PrizeSet* prize_set(const std::string& name) const;
     // A prize candidate as the car_get roll sees it in the game's language (docs/dev/GT_MODE.md "Language",
     // prize_car_label): a swapped label has no fixed colour.
@@ -154,6 +181,10 @@ private:
     std::map<u32, std::pair<std::string, std::string>> color_names_; // id -> {the language's, the first}
     std::string error_;
 };
+
+// The settings a part of `table` owns, taken from `stock` (the settings the fitted parts start with): what fitting
+// such a part re-initialises.
+void refresh_settings(sim::CarSettings& s, const sim::CarSettings& stock, int table);
 
 // Refusals (the page the original shows instead of continuing).
 enum class Check {
@@ -236,6 +267,19 @@ struct Award {
     std::vector<std::string> messages;
 };
 
+// The ASM and TCS levels of a car joining the garage (Settings > General > New cars, [game] new_car_asm /
+// new_car_tcs = stock | off): stock as the game delivers it (the default), or off: Level 0, the Setting page's
+// lowest step (TCS Level 0 switches it off, ASM Level 0 zeroes channel A's gain). Bought and prize cars, the save
+// editor's, and Gran Turismo Concept's garage cars when first made; a trade keeps the friend's settings. Not in the
+// original. Settings never make a car tuned (GtMode::tuned reads parts only, gt_mode §8).
+struct NewCarAids {
+    bool asm_off = false, tcs_off = false;
+};
+void set_new_car_aids(NewCarAids a);
+NewCarAids new_car_aids();
+// A [game] new_car_asm / new_car_tcs value: "off" (any case) is off, anything else stock.
+bool parse_new_car_aid_off(std::string_view value);
+
 class GtMode {
 public:
     explicit GtMode(std::shared_ptr<const GtData> data);
@@ -255,7 +299,7 @@ public:
     u8 car_flags(const std::string& car) const;  // car +0xF0: 1 not for buy, 2 not for sell, 4 no wheel change
     u8 car_category(const std::string& car) const; // car +0xF1: 0 production, 1 race, 2 rally
     s64 sell_price(const GarageCar& c) const;    // car_price / 4
-    // A part's price as the tune shop charges it (the part record's price, scaled);
+    // A part's price as the tune shop charges it (the part record's price, scaled: 0x237C80);
     // part_offer() applies it.
     u32 part_price(u32 stored) const { return data_->money(stored); }
     Check can_buy_car(const std::string& car) const;
@@ -282,8 +326,13 @@ public:
     void remove_car(int index);
     // A fresh garage car with stock parts and settings (not added).
     std::optional<GarageCar> make_car(const std::string& car) const;
+    // Puts the new-car aids (NewCarAids) on a car joining the garage: Level 0 on the ASM / TCS sliders its parts open.
+    void apply_new_car_aids(GarageCar& c) const;
     // Gives every car of a loaded save the goods it comes with: a save from an older version
     // lacks those of its empty stock slots, so the car could not go back to stock.
+    // The goods of the parts a car wears (`car.parts`: its own, or another set on a copy of its record), as a new
+    // garage car owns them (0x236A68 in GT3; Concept's 0x239620).
+    std::bitset<88> fitted_ownership(const data::Car& car) const;
     void own_stock_goods(GameState& s) const;
 
     // --- Tune shop (always the ride car) ---------------------------------
@@ -291,9 +340,11 @@ public:
     bool owns(int goods) const;
     Check can_buy_part(int goods) const;
     bool buy_part(int goods);
-    bool fit_part(int goods);         // must be owned (stage-0 goods = back to stock)
-    // Fits a goods on any car (the shop's fitting rules; ownership not checked).
+    bool fit_part(int goods);         // the shop's fit: must be owned (stage-0 goods = back to stock); a front tire fits its rear too
+    // Fits one goods on any car (Change Parts' rule: one slot, so a front tire leaves the rear alone; ownership not checked).
     bool fit_goods(GarageCar& c, int goods) const { return fit(c, goods); }
+    // A car built elsewhere into the garage, at its head (Gran Turismo Concept's garage cars); -1 when it is full.
+    int add_garage_car(GarageCar c) { return place_in_garage(std::move(c)); }
     Check can_buy_all_tires() const;
     s64 all_tires_price() const;
     bool buy_all_tires();
@@ -365,10 +416,9 @@ public:
     Check can_enter(const std::string& code) const; // ride car + entry rules
     bool series_unlocked(const std::string& code) const; // F1 needs the S license
     bool tuned(const GarageCar& c) const;
-    // The same test for any car's parts and settings: a part other than the stock car's (the last
-    // slot not counted), or settings other than its stock ones.
-    static bool tuned(const data::CarDatabase& db, const std::string& car, const std::array<u64, 27>& parts,
-                      const sim::CarSettings& settings);
+    // The same test for any car's parts, GT3's own: a part other than the stock car's (the last
+    // slot not counted), or a part above its kind's first stage. Settings do not count.
+    static bool tuned(const data::CarDatabase& db, const std::string& car, const std::array<u64, 27>& parts);
     // Entering a race / test / machine test / free run costs one day.
     void enter() { ++state_.day; }
     // Single race result: place 0-based (-1 = retired). Pays the place prize,
@@ -382,10 +432,22 @@ public:
     // the player); empty = only the player's place is known (others keep
     // their grid order). Returns the award; championship_over when done.
     Award record_round(int place, const std::vector<int>& order = {});
+    // The points a championship's rounds score by place: a mod event's own (data::ModEventDef::points), else empty
+    // (GT3's table, race::championship_points).
+    std::vector<int> points_table(const std::string& code) const;
     // Opponents of the current championship (car variant labels).
     const std::vector<std::string>& championship_field() const { return state_.championship.entrants; }
-    // Random opponents for a race (the original's pool draw, gt_mode §20.4), cars - 1 of them.
-    std::vector<std::string> pick_opponents(const std::string& code, GameRandom& rng = race_info_random());
+    // Random opponents for a race (the original's pool draw, gt_mode §20.4), cars - 1 of them. `paints`
+    // (optional) gets each one's paint as its pool entry gives it (+0x110: the car build gives the car
+    // drawn from an entry that entry's colour), an index into the car's colours, -1 = drawn at the race
+    // start; left empty when no entry gives one of its car's colours.
+    std::vector<std::string> pick_opponents(const std::string& code, GameRandom& rng = race_info_random(),
+                                            std::vector<int>* paints = nullptr);
+    // The pool paints of opponents drawn earlier (a championship's field in its first round): each
+    // label's first entry not yet matched (a repeat of a car: its first entry's). Empty when no entry
+    // gives a paint.
+    std::vector<int> pool_paints(const std::string& code, const std::vector<std::string>& labels) const;
+    int pool_paint(const std::string& label, u32 color_id) const;
 
     // Records (the records menu): best results per key, best first (gt_mode §17). The new
     // entry goes to the first place that is empty or whose value is not better, so it ranks
@@ -415,6 +477,14 @@ public:
 
     // Prize cars a result unlocks (scans every prize set).
     std::vector<int> award_prizes(const std::string& code);
+    // The prize sets the results earn whatever result is checked, never given (prize flags): a
+    // series all won, a championship or endurance race won, a licence all gold, a league, the
+    // whole game, a completion threshold, every time trial cleared. Results set by hand (the save
+    // editor) are never checked: these are the prize cars they have earned.
+    std::vector<const PrizeSet*> earned_prizes() const;
+    // Gives every earned_prizes set as one prize-car check gives its sets (a stir, then each
+    // set's roll in the gcf's order; a full garage takes none: take_prizes_refused).
+    std::vector<int> award_earned_prizes();
     // Off: results record everything but the prize cars (no roll, no car; the saves written
     // from a copy of the game before the menus record the result, whose car_get rolls the car).
     void set_prize_cars(bool on) { prize_cars_ = on; }
@@ -426,7 +496,7 @@ public:
     // (M4.., M1.., MM..); not arcade (A...) or anything else. Only a check with such a
     // code can award the whole-game prize set (gtmode_complete).
     static bool gt_mode_code(const std::string& code);
-    // The league a checked code belongs to for the league prize keys: a G
+    // The league a checked code belongs to for the league prize keys (0x214048, 0x214868): a G
     // code by "_e_" / "_n_" / "_h_" ("beginner", "amateur", "pro"), E "end", D "dirt", else "".
     static std::string code_league(const std::string& code);
     // Every GT-mode result slot (gcf section 4: 364 on this disc) won.
@@ -543,6 +613,12 @@ private:
     int prize_paint(const PrizeCar& pc);   // paint index of a prize candidate (random when unset)
     int pick_prize(const PrizeSet& set);   // weighted candidate pick
     int add_prize_car_paint(const std::string& car, int paint, const std::string& origin);
+    // One prize-car check: the sets `due` picks, in the gcf's order (award_prizes).
+    std::vector<int> give_prizes(const std::function<bool(const PrizeSet&)>& due);
+    bool prize_earned(const PrizeSet& set) const;
+    // The result slots of a series prize set ("X_0000": the slots X_00NN), and how many are won.
+    std::pair<int, int> series_results(const std::string& set) const;
+    bool time_trials_cleared() const; // every time trial's record beaten (arcade_compulsory_complete)
     std::bitset<88> stock_ownership(const std::string& car) const; // the goods a car comes with
     void arcade_unlock_pass(ArcadeOutcome& out);
     bool fit(GarageCar& c, int goods) const;
@@ -567,12 +643,16 @@ int pick_trophy_index(float completion, u32& rng);
 // Formatting helpers for the menus.
 std::string format_credits(s64 v);      // "18,000": digits grouped by ',' in every language
 // The game's money texts (its own format strings, the same in every language and release):
-// "Cr. %s" ("Cr. 18,000": the dealer's car price with the string, the
-// prize pages' balance) and the prize pages' amount left to
-// count, "%s Cr. %s" with the language's prefix (GtData::prize_prefix):
+// "Cr. %s" ("Cr. 18,000": the dealer's car price 0x11D2F8 with the string at 0x351178, the
+// prize pages' balance 0x129F50 / 0x12A140 with 0x3512E8) and the prize pages' amount left to
+// count, "%s Cr. %s" (0x129D68, 0x313A20) with the language's prefix (GtData::prize_prefix):
 // "Prize Cr. 991".
 std::string credits_text(s64 v);
 std::string prize_remain_text(std::string_view prefix, s64 v);
+// The slots of the program's realtime text group `group` (text/realtime.dat keys "<group>_<name>") with their built-in
+// default texts (game text), in the program's order: what the game shows for a slot whose value the language's file
+// leaves empty or lacks. Empty when the program has no such group.
+std::vector<std::pair<std::string, std::string>> find_realtime_group(const CoreImage& img, std::string_view group);
 // A time in the menus' format (race::menu_time_text): "1'02.400", "1:02'03.400" from an hour on,
 // the font's dashes for the "no time" value 359,999,999 ms.
 std::string format_time_ms(u32 ms);

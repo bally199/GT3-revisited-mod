@@ -2,9 +2,10 @@
 
 // The save editor's changes to a GT Mode game (Home -> Save editor, app/screen_save_editor.cpp):
 // what a player can set directly, kept consistent the way the game keeps it. Nothing here plays
-// a race or pays a prize: results, medals and cars are set as chosen, and the prize cars they
-// would have won are not given (a prize set not yet awarded is still given when the game next
-// checks it, e.g. a series won again).
+// a race or pays a prize: results, medals and cars are set as chosen. The prize cars the results
+// earn come only when asked for (Receive prize cars: GtMode::earned_prizes /
+// award_earned_prizes); otherwise the game gives a set not yet given at its next check (a
+// series' set when a race of the series is won again).
 
 #include "game/gt_mode.h"
 
@@ -17,7 +18,7 @@ namespace gt3r::game {
 // days at five.
 constexpr s64 kEditMaxMoney = 999'999'999;
 constexpr u32 kEditMaxDays = 99'999;
-constexpr u32 kEditMaxCount = 99'999; // races, wins
+constexpr u32 kEditMaxCount = 99'999; // races, wins, trophies
 
 // Races and wins: wins never exceed races (the status page's win ratio), so lowering one
 // lowers the other and raising wins raises races.
@@ -35,6 +36,15 @@ std::string license_test_code(const GtMode& gt, int license, int test);
 // as the medal jingle sets it (record_license_medal).
 void set_license_medal(GtMode& gt, int license, int test, Medal m);
 void set_every_license_medal(GtMode& gt, Medal m);
+
+// --- Gran Turismo Concept's credit transfer ---------------------------------------------------
+
+// What Concept's Game Status present TRANSFER does to a Gran Turismo 3 game (concept §7.6; the Concept
+// programs' routine 0x21D860 and its table 0x322F60, the same in every release): refused when the game already holds
+// the mark; otherwise the mark is set, `credits` are added, all six license cards count as received (scalar +0xC0 |=
+// 0x3F), the bronze medal's award bit is set (+0xC4 |= 0x80000) and every license test without a medal gets a bronze
+// (its best time stays as it is). False: the transfer was already made, nothing changed.
+bool apply_concept_transfer(GameState& gt3, s64 credits);
 
 // --- Race results --------------------------------------------------------------------------
 

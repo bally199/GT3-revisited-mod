@@ -70,13 +70,16 @@ its sections); this page describes the code.
   the license prize car once), `can_open_license_page` (B → A → IB → IA → S;
   B and rally always open), `can_take_test` (8th test needs 1–7).
 - **Races**: `rules(code)` decodes the event record fields GT mode needs;
-  `check_entry` reproduces reguration result (dirt tires, license,
+  `check_entry` reproduces RegurationResult (dirt tires, license,
   drivetrain, regulation list, NA/turbo, car class/tuned); `can_enter` maps
   it to the license / regulation popups. `record_race` pays the place prize
   (every time), keeps the best place, counts races/wins and awards prize
   cars. `start_championship` + `record_round` run a championship: field
-  drawn once, points 10-6-4-3-2-1, champion only with strictly more points,
-  bonus and prize car on every championship win. `enter()` = one day.
+  drawn once, its paints kept from round 1 (`Championship::paints`, from the
+  round's `GameResult::opponent_paints`, handed to later rounds as
+  `GameRequest::opponent_paints`), points 10-6-4-3-2-1, champion only with
+  strictly more points, bonus and prize car on every championship win.
+  `enter()` = one day.
 - **Prize cars**: `award_prizes(code)` scans the gcf prize sets (series all
   won, championship, endurance, license all gold, league complete,
   completion %); single-car sets once, multi-car sets on every win, picked
@@ -124,6 +127,27 @@ module's state (`race_info_random()`), shared with the paint colours of the
 race; arcade Single Race draws its field the same way (`screen_race_launch.cpp`).
 Given the same states, every draw equals the original's (verified against
 the original's behaviour, 0 mismatches).
+
+## Control switches (`menu/flow/`)
+
+A switch between controls (any menu, `GameFlow::switch_control`) ends in a
+40-frame Fadeout, and the next control opens on its last frame; the frame before
+it is black and stays up while that frame waits (`ScreenTransition::cover`,
+behaviour/menus.md §6). When the switch
+starts, `GameFlow` loads the next set (its `.mbl`, with the flow patches) on the
+menu's thread, then reads and decodes the pmbs its page and import page draw from
+on another thread (`MenuSet::load_scene`); the last frame waits for that thread
+and hands the layouts to the set (`MenuSet::adopt`), where the layout patches run
+as they do for `MenuSet::scene`. Layouts the set keeps are not read again. A set
+that cannot be loaded, or a thread that cannot start, is left to the last frame; a
+layout that cannot be read is reported once, by the thread. Destroying the flow
+waits for the thread first (it reads through a copy of the flow's reader).
+
+`App::close_disc` does not wait for it: a reader made from the app's `Vfs`
+(`vfs_reader`) keeps that `Vfs` and its disc until the reader goes. The streams of
+`Vfs::open_stream` and the Mods screen's texture export keep it the same way
+(`AudioEngine::play_music` reads the volume directly and is stopped by
+`close_disc`).
 
 ## Menu integration (`src/game/gt_mode_menu/`)
 
@@ -180,7 +204,8 @@ hooks, `intercept` / `enabled`, and the widget hooks on `ar/goodies`
   (`user_money`, `user_day`, `user_day_unit`, `user_carname`), dealer
   (`goods_car_price`, `car_buy_price`, `focused_carname`), garage
   (`car_sell_price`, `car_max_power`, `car_kilometrage`, `car_drive_type`),
-  tune shop (`price_<item>`, `disp_ps_befor/after`; on the engine parts'
+  tune shop (`price_<item>`; `disp_ps_befor/after`, "%d %s", AFTER "----" for a
+  part the car cannot take; the `ts/` pages' texts get `font_inset`, menus §5.7; on the engine parts'
   "Installed successfully" pages `car_previous_torque` / `car_current_torque`,
   which despite their names show the power before the part, kept by
   `fit_parts` / `buy_fit_parts`, and now, "%d %s"), wheel shop / wash / oil
@@ -194,7 +219,7 @@ hooks, `intercept` / `enabled`, and the widget hooks on `ar/goodies`
   regulation as name + second name, a string once at its last place, rows of
   the `link_menu` template in `menu_regulated_car`, Up/Down; "No Limitations"
   without a list), the records page's places (`records_free_tt`, Up/Down); these
-  three are GT3's vertical button list (`ListRows`, `menu::flow::column_layout`:
+  three are GT3's vertical ButtonList (`ListRows`, `menu::flow::column_layout`:
   rows 4 apart, the cursor row centred, the offset eased in `MenuState::list_off`, the
   scroll bar by `list_scroll_bar`), the status bar day number (hidden-layer widget), and the wheel
   inventory cursor. Dealer pages (maker and car lists) are tile strips in the
@@ -259,8 +284,14 @@ Phase 2 additions:
   (`screen_gtmode.cpp`) through `GtModeWidgetDrawer`, called by the menu
   renderer's new overlay hook after the widget's own art. The car turns on
   a turntable; because the model shader's alpha is not coverage, it is
-  rendered over black (B) and over white (W) and composited exactly as
-  page × (W − B) + B with SDL blend modes.
+  rendered once as a transmission picture (`DrawOptions::transmission`):
+  the colour over black (B), and an alpha that each GS blend multiplies by
+  its own destination factor (opaque 0, alpha 1 − As, additive 1, the floor
+  shadow's multiply As), so it holds what the pixel lets through (T). It is
+  composited exactly as page × T + B (a premultiplied blend), as the older
+  pair of renders over black and over white did. The views, prizes and
+  targets a page stops drawing are freed 30 frames later
+  (`set_gt_mode_widget_trim`, after each menu frame), not at the next race.
 - **Presentations**: a result that obtains a license or awards prize cars
   queues `lc_get/license_get` (layers `<lic>_mess0/1`) and
   `car_get/car_get` (reason line = the page's hidden text element for the
@@ -321,8 +352,10 @@ Phase 5:
   (one car's saved settings, gt_mode §19) is read / written by
   `import_ps2_setting` / `export_ps2_setting`. The files are picked on the
   save page (Load / Save Settings: the current game's files, no card slots).
-- **Gear chart** (`gear_chart`): rpm against road speed for every gear (the
-  shift sawtooth up to the rev limit) from the working copy's car spec.
+- **Gear chart** (`gear_chart`): GT3's GearChart (gt_mode §14): a line per
+  forward gear from `sim::exact::gear_chart` (the program's chart data from the
+  working copy's spec, engine and driveline blocks) on a fixed 350 km/h speed
+  scale, drawn as `menu::ElementDraw::Kind::Quad` strips.
 - **Widgets**: status-page license marks, the license-violation popup's
   license letter, the tune shop's maker logo, the oil gauge (a full
   cylinder in the page's hidden `clean` colouring blended into its `dirty`
@@ -503,7 +536,7 @@ exactly (`ShowroomCamera`: single = look-at 0.25 -> 0.5 m, 10 degrees, yaw
 with the game's yaw used directly (180 = in front: head-on at ~2 s, side-on
 at ~6 s, matching the timed captures); the logo pair's corner-diagonal fade
 (`ElementDraw::corner_alpha`); the colour column easing (30 % per frame,
-clip bands); the 2-D blur behind the car page steps (3 x 3 offset copies of
+clip bands); the Blur2D behind the car page steps (3 x 3 offset copies of
 the background movie, radius 0 -> 2); the step buttons over the car; the 2
 Player car page's player-1 half (gauges, colour column, badges, small 3D
 car); no AREA badge outside Single Race.
@@ -674,15 +707,18 @@ files, any number of them (`game/save_library.*`):
 
 - **Library**: `<save folder>/saves/*.sav`. The save folder (`game/save_folder.h`) is the user
   data folder (`SDL_GetPrefPath("GT3Revisited", "GT3Revisited")`, or the executable's folder in
-  portable mode, or `GT3R_DATA_DIR`) unless the player chose another (below). A save's
-  name is its `fcomment` (the original's file name, Edit file name) or its file
-  name without `.sav`; file names follow the names (sanitised, made unique with
-  " 2", " 3"...). `saves/current.txt` holds the file name of the game being
+  portable mode (on macOS the folder holding `gt3r.app`), or `GT3R_DATA_DIR`) unless the
+  player chose another (below). A save's name is its `fcomment` (the original's file name,
+  Edit file name) or its file name without `.sav`; file names follow the names (sanitised,
+  made unique with " 2", " 3"...). `saves/current.txt` holds the file name of the game being
   played, which autosaves into it after every race (and on shop actions) as
   before; the next launch continues it.
 - **Regions**: each release has its own library, as each had its own memory
   card folder: `saves/` (NTSC-U), `saves/jp/`, `saves/eu/`
-  (`SaveLibrary::user_dir(Region)`). Changing discs drops the GT-mode session
+  (`SaveLibrary::user_dir`, by the disc key `Vfs::disc_key`, read through
+  `disc_key_of`). A disc with a serial of its own (a modified copy such as
+  `SCEF_502.94`, another game on the engine) has `saves/<its key>/`, which starts
+  with copies of its region's library the first time (once). Changing discs drops the GT-mode session
   and data (`close_gt_mode`). Versions up to 0.3 kept every disc's games in
   `saves/` (on the NTSC-U data set, which the PAL set extends: the same cars and
   wheels plus the Vauxhall variants), so the first time a PAL disc's library is
@@ -769,7 +805,13 @@ ours: Settings-style pages over a save of the library (Career, Garage, Licenses,
 Arcade). Its changes (`game/save_edit.h`, `GtMode::add_car` / `remove_car`) keep the state
 consistent the way the game does (wins never exceed races, a medal's best time earns that
 medal, the licence card follows the licence, the ride car follows a removal) but play
-nothing: no prize car or prize money is given for a result set by hand. It edits
+nothing: no prize money is given for a result set by hand, and no prize car until Receive
+prize cars (Licenses and Races pages) gives every set the results earn
+(`GtMode::earned_prizes` / `award_earned_prizes`: the conditions of `award_prizes` without
+the checked code, prize flags respected, rolled as one car_get check rolls them). GT3 itself
+checks a series' set only with a win in that series and a licence set only with that
+licence's test (`0x214480`, `0x214510`), so results set by hand earn nothing there until
+such a win. It edits
 the save being played as the session has it (`editable_save`: it can be a race ahead of
 its file), and `store_edited_save` writes the file and hands the running game the edit.
 
@@ -791,7 +833,7 @@ wheel <label>                       wheel inventory
 license <lic 0-5> <test 0-7> <medal -1..2> <best seconds>
 race <code> <best place 0-based>
 prize <prize key>                   prizes already given
-champ <series> <next> <n> <codes…> <m> <entrants…> <points (m+1)…>
+champ <series> <next> <n> <codes…> <m> <entrants…> <points (m+1)…> [<paints (m)…>]   paints: once round 1 ran
 setfile <car> <day> <ref_final>     a setting file, followed by
  sparts <27 hex u64> / ssettings <52 ints> / sinfo <write time> <power PS> <name>
 mtest 400|1000|max <value> <car>    best machine-test results
@@ -836,11 +878,16 @@ imported save keeps its 0x888-byte options block (`GameState::ps2_options`,
 native `ps2opt` line) so an export restores the player's options. Our own options,
 the race playlist (the block's music list, `race::RacePlaylist`) included, live in
 config.ini `[options]` and are not read from or written into that block.
+A car's record is checked against the original's purchase (diff harness `gt_save_garage_car`: every car in every
+paint). Its paint is a disc paint: a custom colour or livery is written as the paint whose finish it takes, since
+the original reads an unknown paint's definition without a check (gt_mode §3.1, issue 308). Mod cars are left out of
+the file (their records are not on the disc); the ride car is then none if it was one.
 
 File level (`import_ps2_save_path`, `export_ps2_save_path`, `gt3tool
 save-import` / `save-export`, user steps in the README): the data file (under
-any name), its save folder, a PCSX2 folder memory card, a `.psu` and an 8 MB
-card image (`.ps2` / `.mcd`, with or without ECC) are read; `.psu`, a new card
+any name), its save folder, a PCSX2 folder memory card, a `.psu` and a card
+image of any size (`.ps2` / `.mcd`: 8 MB, or 16, 32, 64 MB as the superblock's
+cluster count gives, with or without ECC) are read; `.psu`, a new 8 MB card
 image, the data file alone (`.raw`) and a folder are written. A save editor's
 changes (GT3SaveEditor: values in place, cars added or removed with the payload
 size and CRC-32 updated, the 64-byte padding kept) import like the game's own
@@ -885,10 +932,10 @@ Revisited converts both (M: an original display quirk).
 
 ```bash
 ./build-gtmode/gt3r_tests gtmode                     # logic and synthetic menus (no disc)
-GT3R_DISC="$PWD/PBPX-95503 (1.10).iso" ./build-gtmode/gt3r_tests gtmode
+GT3R_DISC="$PWD/gt3-us.iso" ./build-gtmode/gt3r_tests gtmode
 GT3R_GTMODE_DEMO_SAVE=/tmp/x/demo.sav GT3R_DISC=… ./build-gtmode/gt3r_tests gtmode_disc_demo_save
 GT3R_GTMODE_SAVE=/tmp/x/demo.sav GT3R_GTMODE_NOSAVE=1 GT3R_GT3MENU_SCRIPT="down,cross,wait:90" \
-  GT3R_GT3MENU_FREEZE=1 ./build-gtmode/gt3r.app/Contents/MacOS/gt3r "PBPX-95503 (1.10).iso" --screen gt3menu --shot map.png
+  GT3R_GT3MENU_FREEZE=1 ./build-gtmode/gt3r.app/Contents/MacOS/gt3r "gt3-us.iso" --screen gt3menu --shot map.png
 ```
 
 Disc tests check: gcf constants (18,000 / 50 / 250 / 500, 364 codes); 151

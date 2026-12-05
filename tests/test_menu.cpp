@@ -8,11 +8,16 @@
 #include "menu/menu_canvas.h"
 #include "menu/menu_renderer.h"
 #include "menu/menu_scene.h"
+#include "menu/menu_text.h"
+#include "text/game_font.h"
+#include "vfs/vfs.h"
 
 #include <SDL3/SDL.h>
 
+#include <algorithm>
 #include <cmath>
 #include <cstring>
+#include <utility>
 
 using namespace gt3r;
 using namespace gt3r::menu;
@@ -339,6 +344,158 @@ TEST(menu_canvas_art_matches_a_flat_page) {
     }
     SDL_DestroyTexture(flat);
     SDL_DestroyTexture(page);
+    SDL_DestroyRenderer(r);
+    SDL_DestroySurface(surface);
+}
+
+// GT3's Blur2D (menus §5, §9.2): what the page holds so far, a model included, becomes the mean of 8
+// shifted copies of itself; the art drawn after it stays sharp.
+TEST(menu_canvas_blur) {
+    SDL_Surface* surface = SDL_CreateSurface(8, 8, SDL_PIXELFORMAT_RGBA32);
+    SDL_Renderer* r = surface ? SDL_CreateSoftwareRenderer(surface) : nullptr;
+    CHECK(r != nullptr);
+    if (!r) {
+        SDL_DestroySurface(surface);
+        return;
+    }
+    SDL_Texture* page = SDL_CreateTexture(r, SDL_PIXELFORMAT_RGBA32, SDL_TEXTUREACCESS_TARGET, 640, 448);
+    CHECK(page != nullptr);
+    const auto gray = [](u32 v) { return int(v & 255); };
+    const auto alpha = [](u32 v) { return int(v >> 24); };
+    for (const bool model : {false, true}) {
+        MenuCanvas canvas;
+        SDL_SetRenderTarget(r, page);
+        canvas.begin(r, page, model ? 1280 : 640, model ? 896 : 448);
+        CHECK(canvas.on() == model);
+        const float k = model ? 2.0f : 1.0f; // picture pixels per menu pixel
+        SDL_SetRenderDrawColor(r, 0, 0, 0, 255);
+        SDL_RenderClear(r);
+        // The top left quarter white: page art, or the model's stand-in in the larger picture.
+        if (model) {
+            canvas.model_begin(r);
+            fill(r, SDL_BLENDMODE_NONE, canvas.to_picture({0, 0, 320, 224}), 255, 255, 255, 255);
+            canvas.model_end(r);
+        } else {
+            fill(r, SDL_BLENDMODE_NONE, {0, 0, 320, 224}, 255, 255, 255, 255);
+        }
+        canvas.blur(r, 2.0f);
+        fill(r, SDL_BLENDMODE_BLEND, {500, 100, 20, 20}, 255, 0, 0, 255); // after the blur: sharp
+        canvas.end(r);
+        SDL_Texture* shown = canvas.shown(page);
+        CHECK((shown != page) == model);
+        SDL_SetRenderTarget(r, shown);
+        const auto at = [&](float x, float y) { return target_pixel(r, int(x * k), int(y * k)); };
+        // Away from the edges: as it was, opaque.
+        CHECK(gray(at(100, 100)) == 255 && alpha(at(100, 100)) == 255);
+        CHECK(gray(at(400, 300)) == 0 && alpha(at(400, 300)) == 255);
+        // At the right edge: part of the copies brought white over, part black (offsets up to 1.75
+        // menu pixels across at radius 2).
+        const int edge = gray(at(320, 100)), before = gray(at(319, 100));
+        CHECK(edge > 20 && edge < 235 && before > edge && before < 255);
+        CHECK(alpha(at(320, 100)) == 255);
+        CHECK(gray(at(323, 100)) == 0);
+        // Down, twice as far (the original's 640 x 224 frame drawn at 448 lines: up to 3.5 menu pixels).
+        CHECK(gray(at(100, 226)) > 20 && gray(at(100, 226)) < 235);
+        CHECK(gray(at(100, 231)) == 0);
+        // The art after it: red, and its edge as sharp as the page's scaling leaves it.
+        CHECK(close_rgb(at(510, 110), 0xFF0000FFu, 2));
+        CHECK(gray(at(495, 110)) == 0);
+    }
+    // Over the larger picture the blur works at half its size and fades in over its first steps: at a
+    // small radius a model's line one picture pixel wide keeps most of its brightness (the half-size
+    // result alone would halve it).
+    {
+        MenuCanvas canvas;
+        SDL_SetRenderTarget(r, page);
+        canvas.begin(r, page, 1280, 896);
+        SDL_SetRenderDrawColor(r, 0, 0, 0, 255);
+        SDL_RenderClear(r);
+        canvas.model_begin(r);
+        fill(r, SDL_BLENDMODE_NONE, {201, 0, 1, 896}, 255, 255, 255, 255);
+        canvas.model_end(r);
+        canvas.blur(r, 0.1f);
+        canvas.end(r);
+        SDL_SetRenderTarget(r, canvas.shown(page));
+        CHECK(gray(target_pixel(r, 201, 400)) > 200);
+    }
+    // A picture four times the page's size (a 4K screen's): the 8 copies would sit 4 pixels apart down,
+    // a blurred edge going from white to black in 8 steps of 32 with flat rows between. Filled, it
+    // falls a little on every row.
+    {
+        MenuCanvas canvas;
+        SDL_SetRenderTarget(r, page);
+        canvas.begin(r, page, 2560, 1792);
+        SDL_SetRenderDrawColor(r, 0, 0, 0, 255);
+        SDL_RenderClear(r);
+        canvas.model_begin(r);
+        fill(r, SDL_BLENDMODE_NONE, {0, 0, 2560, 896}, 255, 255, 255, 255);
+        canvas.model_end(r);
+        canvas.blur(r, 2.0f);
+        canvas.end(r);
+        SDL_SetRenderTarget(r, canvas.shown(page));
+        int largest_step = 0, flat_rows = 0;
+        for (int y = 880; y < 912; ++y) {
+            const int a = gray(target_pixel(r, 1000, y)), b = gray(target_pixel(r, 1000, y + 1));
+            largest_step = std::max(largest_step, a - b);
+            if (a == b && a > 8 && a < 247) ++flat_rows;
+            CHECK(b <= a);
+        }
+        CHECK(largest_step <= 20);
+        CHECK(flat_rows <= 2);
+    }
+    SDL_DestroyTexture(page);
+    SDL_DestroyRenderer(r);
+    SDL_DestroySurface(surface);
+}
+
+// menus §5.7: a menu item's left / right aligned text sits half its font's size (the font's
+// byte 0x0C) in from its box: 9.5 units for sw_12 (size 19), 14 for sw_20 (size 28); centred
+// text does not move. Drawn at 2 pixels a unit.
+TEST(menu_text_item_inset_disc) {
+    Disc* disc = test::test_disc();
+    if (!disc) SKIP("needs GT3R_DISC");
+    Vfs vfs(&disc->volume());
+    SDL_Surface* surface = SDL_CreateSurface(400, 80, SDL_PIXELFORMAT_RGBA32);
+    SDL_Renderer* r = surface ? SDL_CreateSoftwareRenderer(surface) : nullptr;
+    CHECK(r != nullptr);
+    if (!r) {
+        SDL_DestroySurface(surface);
+        return;
+    }
+    {
+        text::GameFonts fonts;
+        CHECK(fonts.load(vfs, r));
+        const TextDrawer draw = make_game_font_drawer(fonts);
+        // The lit columns of "457 HP" in a box 20 .. 180 units across.
+        auto columns = [&](const char* font, u16 align, bool inset) {
+            TextStyle st;
+            st.align = align;
+            st.font = font;
+            st.text = "457 HP";
+            TextDrawRequest req;
+            req.style = &st;
+            req.box = {40, 20, 320, 40};
+            req.scale_x = req.scale_y = 2;
+            req.color = {1, 1, 1, 1};
+            req.font_inset = inset;
+            SDL_SetRenderDrawColor(r, 0, 0, 0, 255);
+            SDL_RenderClear(r);
+            draw(r, req);
+            SDL_FlushRenderer(r);
+            int lo = surface->w, hi = -1;
+            for (int y = 0; y < surface->h; ++y)
+                for (int x = 0; x < surface->w; ++x) {
+                    const auto* p = static_cast<const u8*>(surface->pixels) + y * surface->pitch + x * 4;
+                    if (p[0] | p[1] | p[2]) lo = std::min(lo, x), hi = std::max(hi, x);
+                }
+            return std::pair<int, int>{lo, hi};
+        };
+        std::pair<int, int> a = columns("sw_12#1", 3, false), b = columns("sw_12#1", 3, true);
+        CHECK(a.second > a.first && b.first - a.first == 19 && b.second - a.second == 19);
+        a = columns("sw_20#1", 5, false), b = columns("sw_20#1", 5, true);
+        CHECK(a.second > a.first && a.first - b.first == 28 && a.second - b.second == 28);
+        CHECK(columns("sw_12#1", 4, false) == columns("sw_12#1", 4, true));
+    }
     SDL_DestroyRenderer(r);
     SDL_DestroySurface(surface);
 }

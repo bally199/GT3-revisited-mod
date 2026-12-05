@@ -16,12 +16,19 @@
 #include "game/data/mod_cars.h"
 #include "exact_drive.h"
 #include "race/exact_setup.h"
+#include "race/paint.h"
+#include "race/results.h"
 #include "sim/car_spec.h"
+#include "sim/exact/race_flow.h"
+#include "sim/exact/race_record.h"
+#include "sim/exact/start.h"
+#include "sim/exact/tick.h"
 #include "vfs/vfs.h"
 
 #include <algorithm>
 #include <cmath>
 #include <filesystem>
+#include <memory>
 #include <tuple>
 #include <vector>
 
@@ -120,10 +127,47 @@ TEST(modcar_parse) {
     CHECK(!data::parse_mod_car("[car]\nlabel = x\nname = X\n", &err) && err.find("donor") != std::string::npos);
     CHECK(!data::parse_mod_car("[car]\nlabel = Bad Label\nname = X\ndonor = y\n", &err));
     CHECK(!data::parse_mod_car("[car]\nlabel = x\nname = X\ndonor = y\n[powertrain]\ntype = electric\n", &err));
+    // The driver's side: left or right, unset without the key.
+    CHECK(!d->driver_side);
+    auto side = data::parse_mod_car("[car]\nlabel = x\nname = X\ndonor = y\ndriver_side = Right\n", &err);
+    CHECK(side && side->driver_side && *side->driver_side == data::DriverSide::Right);
+    CHECK(!data::parse_mod_car("[car]\nlabel = x\nname = X\ndonor = y\ndriver_side = middle\n", &err) &&
+          err.find("driver_side") != std::string::npos);
     // Unknown keys are warnings, not errors.
     warns.clear();
     CHECK(data::parse_mod_car("[car]\nlabel = x\nname = X\ndonor = y\nspoiler = big\n", &err, &warns).has_value());
     CHECK(warns.size() == 1);
+}
+
+TEST(modcar_model_scenes) {
+    // Issue 412: a menu model (no driver) and race models (with one), each falling back so
+    // any single file serves every scene.
+    using data::CarScene;
+    auto files = [](const std::string& model) {
+        std::string err;
+        auto d = data::parse_mod_car("[car]\nlabel = x\nname = X\ndonor = y\n[model]\n" + model, &err);
+        CHECK(d.has_value());
+        return d ? data::resolve_model_files(*d) : std::array<std::string, data::kCarScenes>{};
+    };
+    auto is = [](const std::array<std::string, data::kCarScenes>& f, const char* menu, const char* day,
+                 const char* eve, const char* night) {
+        return f[size_t(CarScene::Menu)] == menu && f[size_t(CarScene::Day)] == day &&
+               f[size_t(CarScene::Eve)] == eve && f[size_t(CarScene::Night)] == night;
+    };
+    CHECK(is(files("wheel = a\n"), "", "", "", ""));
+    CHECK(is(files("file = a.glb\n"), "a.glb", "a.glb", "a.glb", "a.glb"));
+    CHECK(is(files("menu = m.glb\n"), "m.glb", "m.glb", "m.glb", "m.glb"));
+    CHECK(is(files("race = r.glb\n"), "r.glb", "r.glb", "r.glb", "r.glb"));
+    CHECK(is(files("menu = m.glb\nrace = r.glb\n"), "m.glb", "r.glb", "r.glb", "r.glb"));
+    CHECK(is(files("file = a.glb\nrace = r.glb\n"), "a.glb", "r.glb", "r.glb", "r.glb"));
+    CHECK(is(files("file = a.glb\nmenu = m.glb\n"), "m.glb", "a.glb", "a.glb", "a.glb"));
+    CHECK(is(files("menu = m.glb\nrace = r.glb\nnight = n.glb\n"), "m.glb", "r.glb", "r.glb", "n.glb"));
+    // Only some times of day: the others take the first given, then the menus do too.
+    CHECK(is(files("night = n.glb\n"), "n.glb", "n.glb", "n.glb", "n.glb"));
+    CHECK(is(files("eve = e.glb\nnight = n.glb\nmenu = m.glb\n"), "m.glb", "e.glb", "e.glb", "n.glb"));
+    std::string err;
+    auto d = data::parse_mod_car("[car]\nlabel = x\nname = X\ndonor = y\n[model]\nfile = a.glb\nmenu = a.glb\nday = d.glb\n", &err);
+    CHECK(d && data::model_files_of(*d) == std::vector<std::string>({"a.glb", "d.glb"}));
 }
 
 TEST(adpcm_encode_roundtrip) {
@@ -228,6 +272,17 @@ TEST(modcar_texts_game_text) {
     if (!c || !m) return;
     CHECK(c->name == "Caf\x81\xE9 \x80\x92 Racer"); // é Latin-1, ’ the Latin font's (Windows-1252) code
     CHECK(c->latin_name == c->name);
+    // One name: a blank second name, so the results and records show it once. The same in every language's fields
+    // (car_name_fields: US +0xE4 / +0xE6, Japanese +0xF2 / +0xF4, British English +0x100 / +0x102).
+    CHECK(c->name_alt.find_first_not_of(' ') == std::string::npos);
+    CHECK(race::result_car_name(*db, "syn_mod", true) == c->latin_name);
+    const ByteSpan* r = db->record(data::TableId::Car, "syn_mod");
+    CHECK(r != nullptr);
+    if (r) {
+        auto text = [&](size_t o) { return db->unistrings().at(rd16(*r, o)); };
+        for (size_t o : {0xE4, 0xF2, 0x100}) CHECK(text(o) == c->name);
+        for (size_t o : {0xE6, 0xF4, 0x102}) CHECK(text(o).find_first_not_of(' ') == std::string::npos);
+    }
     CHECK(c->maker == disc_maker && c->maker_id == 77); // the disc's maker found
     CHECK(m->description == "Tr\x81\xE8s vite");
     CHECK(m->paints.size() == 1 && m->paints[0].first == "Bleu \x81\xC9lectrique");
@@ -239,9 +294,15 @@ TEST(modcar_texts_game_text) {
     // Bytes that are not UTF-8 (a file saved in Latin-1) draw as '?', not as stray kanji.
     def->label = "syn_mod2";
     def->name = "Citro\xEBn";
+    def->driver_side = data::DriverSide::Right;
     CHECK(data::add_mod_car(*db, *def, &err));
     db->rebuild();
     CHECK(db->car("syn_mod2") && db->car("syn_mod2")->name == "Citro?n");
+    // The driver's side: the file's own, whatever the body shows; without it the body's (and
+    // unknown here with no body: no makers' countries were read).
+    CHECK(db->driver_side(*db->car("syn_mod")) == data::DriverSide::Unknown);
+    CHECK(db->driver_side(*db->car("syn_mod"), data::DriverSide::Left) == data::DriverSide::Left);
+    CHECK(db->car("syn_mod2") && db->driver_side(*db->car("syn_mod2"), data::DriverSide::Left) == data::DriverSide::Right);
     // A maker file: its name and description as game text too (matched with the cars' makers).
     // (Joined with '/', as the mod scan joins its paths: the maker's id is the file name after the last '/'.)
     const std::string maker_file = temp_dir("modcar_texts").generic_string() + "/citroen.ini";
@@ -252,6 +313,65 @@ TEST(modcar_texts_game_text) {
         CHECK(db->mod_makers()[0].name == disc_maker);
         CHECK(db->mod_makers()[0].description == "\x81\xC0 Paris");
     }
+}
+
+// Issue 413: a mod car's own paints ([paints]) are listed for the race under the car (mod cars may share a body), with
+// the ids GT Mode gives them, so a chosen paint holds and "draw at start" draws from the car's own list, not paint 0.
+TEST(modcar_race_paints) {
+    auto db = cardb::empty_database();
+    CHECK(db != nullptr);
+    if (!db) return;
+    cardb::add_car(*db, "syn_donor", 300, 75, "zz0001");
+    const ByteSpan* rec = db->record(data::TableId::Car, "syn_donor");
+    CHECK(rec != nullptr);
+    if (!rec) return;
+    Bytes car(rec->begin(), rec->end());
+    for (const auto& [t, slot, l] : {std::tuple{data::TableId::Drivetrain, 13, "dt_syn_donor"},
+                                     std::tuple{data::TableId::Gear, 18, "ge_syn_donor"}}) {
+        db->add_label(l);
+        Bytes r(0x40);
+        cardb::put64(r, 0, db::id_hash(l));
+        cardb::put64(r, 8, db::id_hash("syn_donor"));
+        db->put_record(t, r);
+        cardb::put64(car, size_t(8 + 8 * slot), db::id_hash(l));
+    }
+    db->put_record(data::TableId::Car, car);
+    db->rebuild();
+    std::string err;
+    auto plain = data::parse_mod_car("[car]\nlabel = syn_plain\nname = Plain\ndonor = syn_donor\n", &err);
+    auto painted = data::parse_mod_car("[car]\nlabel = syn_painted\nname = Painted\ndonor = syn_donor\n"
+                                       "[paints]\nRed = #FF0000\nGreen = #00FF00\nBlue = #0000FF\n",
+                                       &err);
+    CHECK(plain && painted);
+    if (!plain || !painted) return;
+    CHECK(data::add_mod_car(*db, *plain, &err) && data::add_mod_car(*db, *painted, &err));
+    db->rebuild();
+    const std::string model = db->model_of(*db->car("syn_painted"));
+    CHECK(model == "zz0001"); // the donor's body
+    CHECK(race::paint_key(*db, "syn_donor", model) == model);
+    CHECK(race::paint_key(*db, "syn_plain", model) == "mod:syn_plain"); // (the body's list, when the disc has one)
+    const std::string key = race::paint_key(*db, "syn_painted", model);
+    CHECK(key == "mod:syn_painted");
+    size_t mod_no = size_t(db->mod_car("syn_painted") - db->mod_cars().data());
+    race::CarColors colors;
+    colors.add_mod_cars(*db);
+    const std::vector<u32>* ids = colors.ids(key);
+    CHECK(ids && ids->size() == 3);
+    CHECK(colors.ids(model) == nullptr); // the disc's list (none here) is left alone
+    CHECK(colors.id_at(key, 1) == race::mod_paint_id(mod_no, 1) && colors.index_of(key, race::mod_paint_id(mod_no, 2)) == 2);
+    CHECK(colors.rgb(colors.id_at(key, 0)) == 0x0000FFu && colors.rgb(colors.id_at(key, 2)) == 0xFF0000u); // bytes R, G, B
+    // A chosen paint holds; unset ones are drawn from the car's own three, so the field is not all paint 0.
+    std::vector<race::PaintEntry> e(4, race::PaintEntry{key});
+    e[1].id = colors.id_at(key, 2);
+    race::PaintRng rng;
+    std::vector<int> p = race::assign_paints(colors, e, rng);
+    CHECK(p.size() == 4 && p[1] == 2);
+    bool all_first = true;
+    for (int k : p) {
+        CHECK(k >= 0 && k < 3);
+        all_first = all_first && k == 0;
+    }
+    CHECK(!all_first);
 }
 
 // Through CarDatabase::load with a mods list: the disc's JIS table (font/jis2uni.dat) encodes Japanese in a mod's names
@@ -310,22 +430,380 @@ TEST(modcar_disc_end_to_end) {
     CHECK(!db.parts_for(data::TableId::FrontTire, "test_ev").empty());
     CHECK(db.parts_for(data::TableId::TurbineKit, "test_ev").empty());
     CHECK(db.mod_car("test_ev") && db.mod_car("test_ev")->fit.active());
-    // The game's physics has no EV drive yet: an electric mod car races on its donor's engine, engine parts, driveline and
-    // gearbox (and their settings), on its own body and tyres.
+    // An electric mod car races on its own motor, drivetrain and reduction, with the electric drive; its equipment with
+    // its donor's engine in it (a race recorded before the drive existed) races on that engine.
     using T = data::TableId;
     std::optional<sim::exact::Equipment> ev = race::exact_equipment(db, {"test_ev"});
     std::optional<sim::exact::Equipment> donor = race::exact_equipment(db, {"legacy_gtb_96"});
     CHECK(ev && donor);
     if (ev && donor) {
-        for (T t : {T::Engine, T::Drivetrain, T::Gear}) CHECK(ev->part[size_t(t)] == donor->part[size_t(t)]);
-        CHECK(ev->word(0x110) == donor->word(0x110) && ev->word(0xF4) == donor->word(0xF4)); // final drive, first gear
-        CHECK(ev->part[size_t(T::FrontTire)] != donor->part[size_t(T::FrontTire)]);
+        for (T t : {T::Engine, T::Drivetrain, T::Gear}) CHECK(ev->part[size_t(t)] != donor->part[size_t(t)]);
+        const sim::exact::ElectricDrive d = sim::exact::electric_drive(&db, *ev);
+        CHECK(d.on && d.regen_torque.host() > 0 && d.regen_power.host() > 0);
+        sim::exact::Equipment old = *ev;
+        old.part[size_t(T::Engine)] = donor->part[size_t(T::Engine)];
+        CHECK(!sim::exact::electric_drive(&db, old).on);
+        CHECK(!sim::exact::electric_drive(&db, *donor).on);
     }
     const std::vector<float> v = straight_kmh(*disc, db, "test_ev", {6.0});
-    CHECK(v.size() == 1 && v[0] > 60); // (it drives, on the donor's engine)
+    CHECK(v.size() == 1 && v[0] > 60);
     // A second definition with a disc car's label is refused.
     def->label = "legacy_gtb_96";
     CHECK(!data::add_mod_car(db, *def, &err));
+}
+
+TEST(modcar_regen_not_negative) {
+    std::string err;
+    std::string bad = std::string(kMinimal) + "\n[powertrain]\nregen_g = -0.2\n";
+    CHECK(!data::parse_mod_car(bad, &err) && err.find("regen") != std::string::npos);
+}
+
+// The electric drive's steps (sim/exact/tick_engine.cpp, tick_gear.cpp) on a hand-built car, without a disc. The
+// numbers are INVENTED: a flat 500 N m motor curve, 400 N m / 100 kW of regen, a 9:1 reduction, a 10,000 rpm top speed,
+// rear drive, tyres whose best braking slip is 0.1.
+TEST(modcar_electric_steps) {
+    namespace ex = sim::exact;
+    auto approx = [](float a, float b) { return std::fabs(a - b) < 0.05f; };
+    auto car = std::make_unique<ex::Car>();
+    ex::Car& c = *car;
+    c.ev = {true, ex::F(400.0f), ex::F(100000.0f)};
+    c.p.d.layout = 0; // rear drive: the motor turns with the rear axle
+    c.gear = 1;
+    c.p.d.ratio[1] = ex::F(9.0f);
+    c.p.d.gear_speed[1] = ex::F(27.0f); // motor rad/s per m/s: 5 km/h is 37.5 rad/s at the motor
+    c.p.e.rev_limit = 10000;            // 1,047 rad/s at the motor
+    c.p.e.torque.n = 2;
+    c.p.e.torque.x[0] = ex::F(0.0f), c.p.e.torque.y[0] = ex::F(500.0f);
+    c.p.e.torque.x[1] = ex::F(2000.0f), c.p.e.torque.y[1] = ex::F(500.0f);
+    c.p.tire[0].slip_brake = ex::F(0.1f); // (every wheel's tyre record, on every surface)
+    c.p.brake_slip_scale = {ex::F(1.0f), ex::F(1.0f)};
+    // The motor's torque with the rear axle at `axle` rad/s and the accelerator at `pedal`.
+    auto out_f = [&](float axle, float pedal) {
+        c.axle_speed = {ex::F(axle), ex::F(axle)};
+        c.throttle_pedal = ex::F(pedal);
+        return ex::engine_output(c, ex::F(pedal));
+    };
+    auto out = [&](float axle, float pedal) { return out_f(axle, pedal).host(); };
+    CHECK(approx(out(0, 1), 500)); // full torque from standstill
+    CHECK(approx(out(10, 0.1f), 50) && approx(out(10, 1), 500));
+    // Lift-off regen against the motor's turning: its torque at town speeds, capped by its power at speed, faded in over
+    // the accelerator's first 10 % and out below the motor's speed at 5 km/h.
+    CHECK(approx(out(10, 0), -400));            // 90 rad/s at the motor
+    CHECK(approx(out(60, 0), -100000.0f / 540)); // 540 rad/s: 100 kW
+    CHECK(approx(out(10, 0.05f), 25 - 200));     // half the regen, and 5 % of the drive
+    CHECK(approx(out(2, 0), -400 * 18 / 37.5f)); // 18 rad/s: below 5 km/h
+    CHECK(approx(out(-10, 0), 400));             // rolling against the gear: still against the turning
+    CHECK(out(0, 0) == 0);
+    // ... eased off as the driven tyres slip past their best braking slip, none at twice it. The front tyres are not
+    // driven: their slip does not count.
+    c.w[0].slip_ratio = ex::F(0.5f);
+    CHECK(approx(out(10, 0), -400));
+    c.w[2].slip_ratio = ex::F(0.15f);
+    CHECK(approx(out(10, 0), -200));
+    c.w[3].slip_ratio = ex::F(0.25f);
+    CHECK(out(10, 0) == 0);
+    for (ex::Wheel& w : c.w) w.slip_ratio = ex::F();
+    // The top speed: the drive fades out over the last 2 % below the motor's limit.
+    const float top = 10000 * 6.2831853f / 60 / 9; // the axle's speed there
+    CHECK(approx(out(top * 0.99f, 1), 250) && c.rev_limiter == 1);
+    CHECK(approx(out(top * 1.01f, 1), 0));
+    CHECK(approx(out(top * 0.9f, 1), 500) && c.rev_limiter == 0);
+    // Nothing while the race holds the car.
+    c.race_hold = 1;
+    CHECK(out(10, 1) == 0);
+    c.race_hold = 0;
+    // The clutch stays locked: the motor is never disconnected (GT3's opens it when nothing asks for it).
+    c.clutch = 1, c.clutch_req = ex::F();
+    ex::clutch_engage(c);
+    CHECK(c.clutch == 1);
+    // The stop and hold: below 5 km/h with the accelerator up, the friction brakes take over the regen's torque at the
+    // wheels (400 x 9 = 3,600 N m, a quarter on each), fading in as the regen fades out.
+    auto hold_f = [&](float kmh, float pedal) {
+        c.speed = ex::F(kmh / 3.6f);
+        c.throttle_pedal = ex::F(pedal);
+        ex::brakes_and_clutch(c);
+        return c.t[0].brake_torque;
+    };
+    auto hold = [&](float kmh, float pedal) { return hold_f(kmh, pedal).host(); };
+    CHECK(approx(hold(0, 0), 900) && c.t[3].brake_torque.host() == c.t[0].brake_torque.host());
+    CHECK(approx(hold(2.5f, 0), 450));
+    CHECK(hold(6, 0) == 0 && hold(0, 0.01f) == 0);
+    // Forward and reverse (gear 0) only below 5 km/h, the clutch locked through the change: the automatic gearbox asked
+    // for reverse at 150 km/h keeps the gear; at 3 km/h it changes. Back to forward the same way, rolling backwards.
+    // While the change waits, the pedal that asked for it (in GT3's automatic the reverse button is the reverse
+    // accelerator) brakes like a lifted accelerator instead of driving the car on the way it is going.
+    const ex::GearSettings gs;
+    c.throttle_pedal = ex::F();
+    c.throttle = ex::F();
+    c.reverse_req = 1;
+    c.speed = ex::F(150.0f / 3.6f);
+    ex::gear_step(c, gs);
+    CHECK(c.gear == 1 && c.ev.waiting == 1);
+    CHECK(approx(out(10, 1), -400)); // the reverse button's pedal, rolling forwards in gear 1: regen, no drive
+    c.speed = ex::F(3.0f / 3.6f);
+    ex::gear_step(c, gs);
+    CHECK(c.gear == 0 && c.clutch == 1 && c.ev.waiting == 0);
+    c.reverse_req = 0;
+    c.throttle = ex::F(1.0f);
+    c.speed = ex::F(-20.0f / 3.6f);
+    ex::gear_step(c, gs);
+    CHECK(c.gear == 0 && c.ev.waiting == 1);
+    c.gear = 1; // (the reverse ratio here: gear 1's)
+    CHECK(approx(out(-10, 1), 400)); // the accelerator, rolling backwards in reverse: regen against it, no drive
+    c.gear = 0;
+    c.speed = ex::F(-3.0f / 3.6f);
+    ex::gear_step(c, gs);
+    CHECK(c.gear == 1 && c.clutch == 1 && c.ev.waiting == 0);
+    CHECK(approx(out(-2, 1), 500)); // changed: the accelerator drives forwards again
+    c.throttle = ex::F();
+    // Nothing asked: nothing waits.
+    c.ev.waiting = 1;
+    c.speed = ex::F(50.0f / 3.6f);
+    ex::gear_step(c, gs);
+    CHECK(c.gear == 1 && c.ev.waiting == 0);
+    // Pinned: the drive's outputs over speeds, pedals and slips, and the hold. A change to the drive that moves them must
+    // also change kElectricDriveVersion (race/exact_setup.cpp), so that replays recorded with the old drive are refused
+    // rather than played differently; then update the value here.
+    u64 h = 1469598103934665603ull; // FNV-1a over the outputs' bits
+    auto mix = [&](ex::F v) { h = (h ^ v.bits) * 1099511628211ull; };
+    for (float slip : {0.0f, 0.12f, 0.3f}) {
+        c.w[2].slip_ratio = c.w[3].slip_ratio = ex::F(slip);
+        for (float axle : {-30.0f, -2.0f, 0.0f, 2.0f, 10.0f, 60.0f, 115.5f, 117.0f})
+            for (float pedal : {0.0f, 0.03f, 0.1f, 1.0f}) mix(out_f(axle, pedal));
+    }
+    for (float kmh : {0.0f, 1.0f, 4.9f}) mix(hold_f(kmh, 0));
+    std::printf("    drive outputs %016llx\n", static_cast<unsigned long long>(h));
+    CHECK(h == 0xc3bcf97606a3f908ull);
+    // Off, the car is GT3's: its clutch opens when nothing asks for it, and a change into reverse slips it.
+    c.ev.on = false;
+    c.clutch = 1, c.clutch_req = ex::F();
+    ex::clutch_engage(c);
+    CHECK(c.clutch == 0);
+    c.clutch = 1, c.gear = 1, c.speed = ex::F(), c.reverse_req = 1;
+    ex::gear_step(c, gs);
+    CHECK(c.gear == 0 && c.clutch == 2);
+}
+
+// A snapshot keeps its car's electric drive: a restore takes it along with the car's parameters, so a free run's ghost
+// recorded on another car, or on a donor's engine, drives as it was recorded; and a replay file keeps it (record
+// version 6). Without a disc.
+TEST(modcar_electric_snapshot) {
+    namespace ex = sim::exact;
+    auto car = std::make_unique<ex::Car>();
+    car->ev = {true, ex::F(400.0f), ex::F(100000.0f)};
+    car->ghost = 2, car->index = 1, car->control = 1;
+    auto snap = std::make_unique<ex::Snapshot>();
+    snap->car.p.e.rev_limit = 7000; // the recorded car's own parameters, without the drive
+    ex::restore_car(*car, *snap, 0);
+    CHECK(!car->ev.on && car->p.e.rev_limit == 7000);
+    CHECK(car->ghost == 2 && car->index == 1 && car->control == 1);
+    snap->car.ev = {true, ex::F(123.45f), ex::F(67000.0f), 1}; // (a change of direction waiting)
+    ex::restore_car(*car, *snap, 0);
+    CHECK(car->ev.on && car->ev.regen_torque.bits == snap->car.ev.regen_torque.bits && car->ev.waiting == 1);
+    ex::RaceRecord r;
+    r.entries.resize(1);
+    r.pads.resize(1);
+    auto rec = std::make_shared<ex::SoloRecorders>(true);
+    rec->snapshot[1].car.ev = snap->car.ev;
+    r.recorders = rec;
+    const ex::RaceRecord back = ex::RaceRecord::parse(r.serialize());
+    CHECK(back.recorders != nullptr);
+    if (!back.recorders) return;
+    const ex::ElectricDrive& d = back.recorders->snapshot[1].car.ev;
+    CHECK(d.on && d.regen_torque.bits == snap->car.ev.regen_torque.bits);
+    CHECK(d.regen_power.bits == snap->car.ev.regen_power.bits && d.waiting == 1);
+    CHECK(!back.recorders->snapshot[0].car.ev.on && back.recorders->snapshot[0].car.ev.waiting == 0);
+}
+
+namespace {
+
+// A database with the minimal electric car (kMinimal), changed by `edit`.
+template <class Edit>
+bool electric_db(Disc& disc, data::CarDatabase& db, Edit&& edit) {
+    std::string err;
+    auto def = data::parse_mod_car(kMinimal, &err);
+    if (!def || !db.load(disc.volume())) return false;
+    edit(*def);
+    if (!data::add_mod_car(db, *def, &err)) return false;
+    db.rebuild();
+    return true;
+}
+
+} // namespace
+
+// The electric drive on the race's physics, the minimal electric car on the machine tests' straight: the clutch locked
+// at rest and through the launch (the donor's, GT3's, is not at rest), its one gear, lift-off regen, the stop and hold,
+// the top speed held at the motor's limit.
+TEST(modcar_electric_drive) {
+    Disc* disc = test_disc();
+    if (!disc) SKIP("GT3R_DISC not set");
+    data::CarDatabase db;
+    // max_rpm 9000: 136 km/h through 9.04 on the 275/35R21 rears (r 0.363 m), within the car's power.
+    CHECK(electric_db(*disc, db, [](data::ModCarDef& d) { d.max_rpm = 9000; }));
+    sim::ControlInputs in;
+    in.controller_kind = 2;
+    {
+        StraightRun donor = straight_run(*disc, db, "legacy_gtb_96");
+        CHECK(donor.field != nullptr);
+        if (donor.field) {
+            while (donor.field->race_time() < 1.0) donor.step(in);
+            const sim::VehicleTelemetry* t = donor.field->player().telemetry();
+            std::printf("    at rest: the donor's clutch state %d\n", t ? t->clutch_state : -1);
+            CHECK(t && t->clutch_state != 1);
+        }
+    }
+    StraightRun run = straight_run(*disc, db, "test_ev");
+    CHECK(run.field != nullptr);
+    if (!run.field) return;
+    const sim::VehicleState& s = run.field->player().state();
+    const sim::VehicleTelemetry* t = run.field->player().telemetry();
+    CHECK(t != nullptr);
+    if (!t) return;
+    auto drive = [&](double seconds) { // true when it stayed in gear 1 with the clutch locked
+        const double end = run.field->race_time() + seconds;
+        bool locked = true;
+        while (run.field->race_time() < end) {
+            run.step(in);
+            locked = locked && s.gear == 1 && t->clutch_state == 1;
+        }
+        return locked;
+    };
+    while (run.field->race_time() < 0) run.step(in); // the countdown
+    CHECK(drive(1.0) && s.speed_kmh < 0.5f);
+    in.throttle = 1;
+    CHECK(drive(0.25) && s.speed_kmh > 5); // full torque from standstill, nothing to slip
+    CHECK(drive(1.5));
+    // Lift-off at town speeds: the motor brakes at about the default 0.2 g.
+    in.throttle = 0;
+    drive(0.5);
+    const float v0 = s.speed_kmh;
+    drive(1.0);
+    const float g = (v0 - s.speed_kmh) / 3.6f / 9.81f;
+    std::printf("    lift-off from %.2f km/h: %.4f g\n", double(v0), double(g));
+    CHECK(v0 > 49.5f && v0 < 50.5f && g > 0.177f && g < 0.183f); // (0.180 g from 50.1 km/h)
+    // Below 5 km/h the regen has faded out and GT3's rolling resistance is 0 under 4 km/h (physics §3.5): the hold
+    // stops the car in about half a second (without it, about 3 s), and keeps it stopped.
+    while (s.speed_kmh >= 5 && run.field->race_time() < 60) run.step(in);
+    const double slow = run.field->race_time();
+    while (s.speed_kmh >= 0.05f && run.field->race_time() < slow + 10) run.step(in);
+    std::printf("    from 5 km/h to a stop: %.2f s\n", run.field->race_time() - slow);
+    CHECK(run.field->race_time() - slow < 1.0);
+    drive(3.0);
+    CHECK(s.speed_kmh < 0.05f);
+    // Top speed: the motor's limit; the drive fades out over its last 2 %.
+    in.throttle = 1;
+    CHECK(drive(30.0));
+    std::printf("    top speed %.1f km/h at %.0f rpm\n", double(s.speed_kmh), double(s.engine_rpm));
+    CHECK(s.engine_rpm > 8930 && s.engine_rpm < 8950 && s.speed_kmh > 130);
+}
+
+// A change of direction asked at speed, the way GT3's automatic asks for it: the reverse button (the reverse
+// accelerator) at 40 km/h, then the accelerator while reversing at about 15 km/h. Each waits until 5 km/h and brakes the car
+// down to it, instead of driving it on the way it is going; then the car drives off the other way.
+TEST(modcar_electric_direction_change) {
+    Disc* disc = test_disc();
+    if (!disc) SKIP("GT3R_DISC not set");
+    data::CarDatabase db;
+    CHECK(electric_db(*disc, db, [](data::ModCarDef&) {}));
+    StraightRun run = straight_run(*disc, db, "test_ev");
+    CHECK(run.field != nullptr);
+    if (!run.field) return;
+    const sim::VehicleState& s = run.field->player().state();
+    sim::ControlInputs in;
+    in.controller_kind = 2;
+    while (run.field->race_time() < 0) run.step(in);
+    in.throttle = 1;
+    while (s.speed_kmh < 40 && run.field->race_time() < 20) run.step(in);
+    // Reverse at 40 km/h: the car slows in gear 1 (never faster than it was), takes reverse near standstill, and reverses.
+    // (speed_kmh is the speed either way. Each pedal is let go half a second before the next is pressed: the car still
+    // gains a little speed for a few steps after a pedal is let go. The gearbox decides after the drive in a step, as in
+    // GT3, so the pressed pedal drives for one step before the change waits: about 1 km/h.)
+    in.throttle = 0;
+    for (const double end = run.field->race_time() + 0.5; run.field->race_time() < end;) run.step(in);
+    run.field->player().set_reverse_request(true);
+    float v = s.speed_kmh, fastest = v, slowest = v;
+    double t0 = run.field->race_time();
+    while (s.gear == 1 && run.field->race_time() < t0 + 20) {
+        run.step(in);
+        fastest = std::max(fastest, s.speed_kmh), slowest = std::min(slowest, s.speed_kmh);
+    }
+    while (s.speed_kmh < 15 && run.field->race_time() < t0 + 20) run.step(in);
+    std::printf("    reverse from %.1f km/h: at most %.1f km/h before reverse, at %.1f km/h; reversing at 15 km/h after %.2f s\n",
+                double(v), double(fastest), double(slowest), run.field->race_time() - t0);
+    CHECK(fastest <= v + 2 && slowest < 5.5f); // (the change at 5 km/h of the car's own forward speed)
+    CHECK(s.gear == -1 && s.speed_kmh >= 15 && run.field->race_time() - t0 < 8);
+    // The accelerator while reversing at about 15 km/h: the car slows in reverse, takes gear 1 near standstill, and drives off.
+    run.field->player().set_reverse_request(false);
+    for (const double end = run.field->race_time() + 0.5; run.field->race_time() < end;) run.step(in);
+    CHECK(s.gear == -1); // (still in reverse, rolling backwards)
+    in.throttle = 1;
+    v = s.speed_kmh, fastest = v, slowest = v;
+    t0 = run.field->race_time();
+    while (s.gear == -1 && run.field->race_time() < t0 + 20) {
+        run.step(in);
+        fastest = std::max(fastest, s.speed_kmh), slowest = std::min(slowest, s.speed_kmh);
+    }
+    while (s.speed_kmh < 15 && run.field->race_time() < t0 + 20) run.step(in);
+    std::printf("    forward from %.1f km/h reversing: at most %.1f km/h before gear 1, at %.1f km/h; 15 km/h after %.2f s\n",
+                double(v), double(fastest), double(slowest), run.field->race_time() - t0);
+    CHECK(fastest <= v + 2 && slowest < 5.5f); // (the change at 5 km/h of the car's own forward speed)
+    CHECK(s.gear == 1 && s.speed_kmh >= 15 && run.field->race_time() - t0 < 8);
+}
+
+// Regen far past the driven axle's grip (rear drive, 2,000 N m at the motor, 1 MW): it eases off as the rear tyres
+// slip, so they keep turning near the road's speed instead of being dragged down while the car slides on.
+TEST(modcar_electric_regen_grip) {
+    Disc* disc = test_disc();
+    if (!disc) SKIP("GT3R_DISC not set");
+    data::CarDatabase db;
+    CHECK(electric_db(*disc, db, [](data::ModCarDef& d) {
+        d.drive = u8(data::DriveType::FR), d.front_torque_pct.reset();
+        d.regen_torque_nm = 2000.0f, d.regen_kw = 1000.0f;
+    }));
+    StraightRun run = straight_run(*disc, db, "test_ev");
+    CHECK(run.field != nullptr);
+    if (!run.field) return;
+    const sim::VehicleState& s = run.field->player().state();
+    sim::ControlInputs in;
+    in.controller_kind = 2;
+    while (run.field->race_time() < 0) run.step(in);
+    in.throttle = 1;
+    while (s.speed_kmh < 100 && run.field->race_time() < 20) run.step(in);
+    in.throttle = 0;
+    const float v0 = s.speed_kmh;
+    float slip = 0;
+    for (const double end = run.field->race_time() + 2.0; run.field->race_time() < end;) {
+        run.step(in);
+        slip = std::max({slip, s.wheels[2].slip_ratio, s.wheels[3].slip_ratio});
+    }
+    std::printf("    lift-off from %.0f km/h: %.0f km/h after 2 s, the rear tyres' slip at most %.3f\n", double(v0),
+                double(s.speed_kmh), double(slip));
+    CHECK(v0 >= 100 && slip < 0.3f && s.speed_kmh < v0 - 20);
+}
+
+// The replay's data fingerprint: an electric car on its own motor adds its regen and the drive's version, which no
+// record holds; the same car on its donor's engine (a race recorded before the drive) is its records' alone, as before.
+TEST(modcar_electric_fingerprint) {
+    Disc* disc = test_disc();
+    if (!disc) SKIP("GT3R_DISC not set");
+    data::CarDatabase a, b;
+    CHECK(electric_db(*disc, a, [](data::ModCarDef&) {}));
+    CHECK(electric_db(*disc, b, [](data::ModCarDef& d) { d.regen_g = 0.3f; })); // the same records, more regen
+    std::optional<sim::exact::Equipment> ev = race::exact_equipment(a, {"test_ev"});
+    std::optional<sim::exact::Equipment> donor = race::exact_equipment(a, {"legacy_gtb_96"});
+    CHECK(ev && donor);
+    if (!ev || !donor) return;
+    sim::exact::StartEntry own, old;
+    own.eq = *ev;
+    old.eq = *ev;
+    old.eq.part[size_t(data::TableId::Engine)] = donor->part[size_t(data::TableId::Engine)];
+    auto print = [](const data::CarDatabase& db, const sim::exact::StartEntry& e) {
+        return race::exact_data_fingerprint(db, std::span<const sim::exact::StartEntry>(&e, 1), {});
+    };
+    CHECK(sim::exact::electric_drive(&a, own.eq).on && !sim::exact::electric_drive(&a, old.eq).on);
+    CHECK(print(a, own) != print(b, own)); // the regen is in it
+    CHECK(print(a, old) == print(b, old)); // not without the drive
+    CHECK(print(a, own) != print(a, old));
 }
 
 // --- custom bodies: JSON, PNG and binary glTF -------------------------------------
@@ -455,7 +933,7 @@ TEST(example_mod_car) {
     }
 
     // The body: a glTF the loader reads, sized like the [body] numbers, with paint and glass.
-    auto glb = read_host_file(m->model_file);
+    auto glb = read_host_file(m->model_file(data::CarScene::Menu));
     CHECK(glb.has_value() && glb->size() < 4u * 1024 * 1024);
     if (!glb) return;
     scene::Model body = load_glb(*glb, GlbOptions{}, label);
@@ -476,6 +954,37 @@ TEST(example_mod_car) {
     CHECK(std::fabs((body.bounds_max[0] - body.bounds_min[0]) - 2.34f) < 0.03f); // with the mirrors
     CHECK(body.bounds_min[2] < -2.2f && body.bounds_max[2] < 2.1f);               // longer front overhang
     CHECK(body.bounds_min[1] > 0.05f && body.bounds_min[1] < 0.15f && std::fabs(body.bounds_max[1] - 1.149f) < 0.02f);
+    // One `file`: every scene draws it.
+    for (size_t i = 1; i < data::kCarScenes; ++i) CHECK(m->model_files[i] == m->model_files[0]);
+    {
+        // A menu model and a race model (issue 412): the menus draw one, races of every time
+        // of day the other.
+        const std::filesystem::path dir2 = test::temp_path("scene_models");
+        std::filesystem::create_directories(dir2 / "cars");
+        const std::string race_glb = (dir2 / "race.glb").string();
+        CHECK(write_host_file(race_glb, *glb));
+        std::string ini(text->begin(), text->end());
+        const size_t at = ini.find("\nfile = ");
+        CHECK(at != std::string::npos);
+        if (at == std::string::npos) return;
+        ini.replace(at, ini.find('\n', at + 1) - at, "\nmenu = " + m->model_files[0] + "\nrace = race.glb");
+        const std::string file2 = (dir2 / "cars" / (label + ".ini")).string();
+        CHECK(write_host_file(file2, Bytes(ini.begin(), ini.end())));
+        data::CarDatabase db2;
+        CHECK(db2.load(disc->volume()));
+        data::load_mod_maker_file(db2, dir + "/makers/gt3r.ini", "example_coupe");
+        data::load_mod_car_files(db2, {file2}, "scene_models");
+        db2.rebuild();
+        CHECK(db2.mod_car_errors().empty());
+        const data::ModCar* m2 = db2.mod_car(label);
+        CHECK(m2 && m2->model_file(data::CarScene::Menu) == m->model_files[0]);
+        if (!m2) return;
+        for (data::CarScene sc : {data::CarScene::Day, data::CarScene::Eve, data::CarScene::Night})
+            CHECK(m2->model_file(sc) == race_glb);
+        CarBodyMod menu_body = body_mod_for_car(db2, label, 0, data::CarScene::Menu);
+        CarBodyMod race_body = body_mod_for_car(db2, label, 0, data::CarScene::Night);
+        CHECK(menu_body.glb && race_body.glb && menu_body.glb != race_body.glb);
+    }
     // The engine's wheels match the modelled ones (768 mm across).
     auto ws = wheel_spec_for_car(db, label);
     CHECK(ws.has_value() && std::fabs(ws->radius[0] - 0.384f) < 0.01f && std::fabs(ws->radius[1] - 0.384f) < 0.01f);
@@ -490,6 +999,53 @@ TEST(example_mod_car) {
     std::printf("    %s: %.0f km/h at 8 s, %.0f km/h at 20 s\n", label.c_str(), v[0], v[1]);
     CHECK(v[0] > 100);
     CHECK(v[1] > 180 && v[1] < 290);
+}
+
+// The example's electric car: the same body on its own motor (docs/MODDING.md "Electric cars").
+TEST(example_mod_car_electric) {
+    Disc* disc = test_disc();
+    if (!disc) SKIP("GT3R_DISC not set");
+    const std::string dir = std::string(GT3R_SOURCE_DIR) + "/examples/mods/example_coupe";
+    const std::string coupe = "gt3r_concept_coupe_24", label = "gt3r_concept_coupe_e_24";
+    data::CarDatabase db;
+    CHECK(db.load(disc->volume()));
+
+    auto text = read_host_file(dir + "/cars/" + label + ".ini");
+    CHECK(text.has_value());
+    if (!text) return;
+    std::string err;
+    std::vector<std::string> warns;
+    auto def = data::parse_mod_car(std::string_view(reinterpret_cast<const char*>(text->data()), text->size()), &err, &warns);
+    CHECK(def.has_value() && warns.empty() && def->electric);
+
+    data::load_mod_maker_file(db, dir + "/makers/gt3r.ini", "example_coupe");
+    data::load_mod_car_files(db, {dir + "/cars/" + coupe + ".ini", dir + "/cars/" + label + ".ini"}, "example_coupe");
+    db.rebuild();
+    CHECK(db.mod_car_errors().empty());
+    const data::ModCar* m = db.mod_car(label);
+    const data::ModCar* c = db.mod_car(coupe);
+    CHECK(m && c && m->electric && !c->electric && m->model_files == c->model_files);
+    if (!m) return;
+    CHECK(m->for_sale && !m->picture.empty() && !m->thumb.empty());
+    for (const std::string* png : {&m->picture, &m->thumb}) {
+        auto b = read_host_file(*png);
+        CHECK(b.has_value());
+        if (b) {
+            PngImage img = decode_png(*b);
+            CHECK((img.width == 640 && img.height == 448) || (img.width == 51 && img.height == 27));
+        }
+    }
+
+    // It races on its own motor: the electric drive is on, it passes 100 km/h well before the coupe does (3.8 s in
+    // gt3tool modcar), and its motors' top speed holds it at 250 km/h.
+    std::optional<sim::exact::Equipment> eq = race::exact_equipment(db, {label});
+    CHECK(eq.has_value() && sim::exact::electric_drive(&db, *eq).on);
+    const std::vector<float> v = straight_kmh(*disc, db, label, {4.5, 30.0});
+    CHECK(v.size() == 2);
+    if (v.size() < 2) return;
+    std::printf("    %s: %.0f km/h at 4.5 s, %.0f km/h at 30 s\n", label.c_str(), v[0], v[1]);
+    CHECK(v[0] > 100);
+    CHECK(v[1] > 235 && v[1] < 252);
 }
 
 // --- a mod car races the same from its arcade record as from its own parts ----------
@@ -602,4 +1158,30 @@ TEST(mod_car_arcade_matches_garage) {
     const data::Car* none = db.car("test_arcade_none");
     const ByteSpan* en = none ? db.record(T::Engine, none->parts[6]) : nullptr;
     CHECK(en && en->size() > 0x45 && (*en)[0x45] == 72);
+}
+
+// A glTF body's textures the game draws white are named for the modder: a JPEG, a file beside the .glb.
+TEST(mod_car_glb_image_warnings) {
+    auto glb_with = [](const std::string& images) {
+        std::string json = R"({"asset":{"version":"2.0"},"images":)" + images + "}";
+        while (json.size() % 4) json += ' ';
+        Bytes g;
+        auto u32le = [&](u32 v) { for (int i = 0; i < 4; ++i) g.push_back(u8(v >> (8 * i))); };
+        g.insert(g.end(), {'g', 'l', 'T', 'F'});
+        u32le(2);
+        u32le(u32(12 + 8 + json.size()));
+        u32le(u32(json.size()));
+        u32le(0x4E4F534A);
+        g.insert(g.end(), json.begin(), json.end());
+        return g;
+    };
+    CHECK(glb_image_warnings(glb_with(R"([{"bufferView":0,"mimeType":"image/png"}])")).empty());
+    const std::vector<std::string> w =
+        glb_image_warnings(glb_with(R"([{"bufferView":0,"mimeType":"image/png"},{"bufferView":1,"mimeType":"image/jpeg","name":"door"},{"uri":"x.png"}])"));
+    CHECK(w.size() == 2);
+    if (w.size() == 2) {
+        CHECK(w[0] == "texture \"door\": JPEG, shows white (use PNG)");
+        CHECK(w[1] == "texture 2: separate file, shows white (embed it)");
+    }
+    CHECK(glb_image_warnings(Bytes{'n', 'o'}).empty());
 }

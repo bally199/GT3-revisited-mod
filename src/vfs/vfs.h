@@ -1,9 +1,12 @@
 #pragma once
 
 #include "disc/volume.h"
+#include "formats/texture_pack.h"
+#include "vfs/mod_wheels.h"
 
 #include <functional>
 #include <map>
+#include <memory>
 #include <optional>
 #include <string>
 #include <vector>
@@ -13,9 +16,14 @@ namespace gt3r {
 class IniDocument;
 
 // A mod is a directory under <user data>/mods/<id>/ containing:
-//   mod.ini   [mod] name, version, author, description, priority
+//   mod.ini   [mod] name, version, author, description, priority, discs
 //   files/    files mirroring GT3.VOL paths; each overrides or adds a file
 //   cars/     new car definitions (*.ini, see game/data/mod_cars.h)
+//   events/   GT Mode events (*.ini, see game/data/mod_events.h)
+//   textures/ replacement textures (PNGs named by key, formats/texture_pack.h)
+//   liveries/ custom paint colours (*.ini or <name>/livery.ini, race/custom_paints.h)
+//   wheels/   rims of their own (*.ini, vfs/mod_wheels.h): served where the disc keeps its rims
+//             (Vfs::WheelDirs; GT3: wheel/<label>, menu/wheel/<label>)
 // See docs/MODDING.md.
 struct ModInfo {
     std::string id; // directory name
@@ -24,20 +32,46 @@ struct ModInfo {
     std::string author;
     std::string description;
     int priority = 0; // higher wins
-    bool enabled = true;
+    bool enabled = true; // the player's choice for this disc ([mods.<disc key>], else [mods])
+    // mod.ini's discs: the discs the mod is for (disc keys or serials: "eu, SCEF-50294"), and those it is not
+    // for ("!eu"); empty: every disc.
+    std::vector<std::string> discs;
+    bool for_disc = true; // the open disc is one of `discs`
+    bool active() const { return enabled && for_disc; }
+    size_t texture_count() const { return textures.size() + pcsx2_pictures.size(); }
     std::string root; // absolute path to the mod directory
     std::vector<std::string> files; // VOL-relative paths provided
     std::vector<std::string> cars;  // host paths of cars/*.ini (game/data/mod_cars.h)
     std::vector<std::string> makers; // host paths of makers/*.ini
+    std::vector<std::string> events; // host paths of events/*.ini (game/data/mod_events.h)
+    std::vector<std::string> liveries; // host paths of liveries/*.ini and liveries/*/livery.ini (race/custom_paints.h)
+    std::string pcsx2_folder; // PCSX2 replacements: the registered pack's folder, or mods/<id>/replacements
+    std::vector<std::pair<std::string, std::string>> pcsx2_pictures; // their PCSX2 names and host paths
+    std::vector<std::pair<u64, std::string>> textures; // textures/: key and host path of each picture
+    std::vector<std::string> wheels; // host paths of wheels/*.ini (vfs/mod_wheels.h)
 };
 
 // Layered read-only filesystem: enabled mods (by priority) over GT3.VOL.
 // All engine asset loads go through here, so every asset is moddable.
-class Vfs {
+// A Vfs held by a shared_ptr (the app's, which keeps its disc) lives as long as what may still read it on another
+// thread: the readers made from it (menu::flow::vfs_reader), its disc streams and the Mods screen's texture export.
+class Vfs : public std::enable_shared_from_this<Vfs> {
 public:
     explicit Vfs(Volume* base);
 
-    // Scans `mods_dir` for mods; enable state comes from `[mods]` in `config`.
+    // Where the game's disc keeps its wheels' rims, as folder prefixes: the races' and the menus'.
+    // Mod wheels' rims are served there (wheel/<label> on GT3), "disc:<wheel>" rims are read from
+    // there, and a label found in `race` is a wheel of the disc. GT3 (the default): wheel/<w> and
+    // menu/wheel/<w>; another game sets its own (Gran Turismo 4: wheel/lod/<w>, wheel/menu/<w>).
+    struct WheelDirs {
+        std::string race = "wheel/";
+        std::string menu = "menu/wheel/";
+    };
+    const WheelDirs& wheel_dirs() const { return wheel_dirs_; }
+    void set_wheel_dirs(WheelDirs dirs);
+
+    // Scans `mods_dir` for mods; the player's choices come from `config`: [mods.<disc key>] for
+    // this disc, else [mods] (the choices before discs had their own).
     void scan_mods(const std::string& mods_dir, const IniDocument* config);
     const std::vector<ModInfo>& mods() const { return mods_; }
     void set_mod_enabled(const std::string& id, bool enabled);
@@ -55,48 +89,82 @@ public:
     std::optional<Stream> open_stream(const std::string& path) const;
     // "disc" or the providing mod's id; empty if missing.
     std::string source_of(const std::string& path) const;
+    // The enabled mods' replacement textures, the higher priority's picture winning a key; null
+    // when there are none.
+    std::shared_ptr<const texture_pack::Pack> textures() const { return textures_; }
+    // The enabled mods' wheels, as kModWheelsList lists them (errors included).
+    const std::vector<ModWheelDef>& mod_wheels() const { return wheels_; }
     // Merged listing (mod-added files included). Dirs end with '/'.
     std::vector<std::string> list_dir(const std::string& dir) const;
 
     Volume* base() const { return base_; }
     // The disc's regional data set (NTSC-U when there is no disc).
-    RegionData region() const { return {base_ ? base_->region() : Region::America}; }
+    RegionData region() const { return base_ ? base_->region_data() : RegionData{}; }
+    // Where the disc keeps its saves, replays and mod choices (DiscInfo::key; "us" when there is no disc).
+    std::string disc_key() const { return base_ ? base_->disc_key() : region_key(Region::America); }
+    // The config section of this disc's mod choices: "mods.<disc key>".
+    std::string mods_section() const { return "mods." + disc_key(); }
     // The game's language (disc/region.h), which the app sets from its config; the region's
     // own (RegionData::default_language) until then.
     Language language() const { return language_ ? *language_ : region().default_language(); }
     void set_language(Language l) { language_ = l; }
 
-    // Virtual file listing the enabled mods' car definitions, one "<mod id>\t<host
-    // path>" line each (ascending priority), so loaders that only get a reader
-    // (game/data/mod_cars.h) still see mod cars.
+    // Virtual file listing the enabled mods' definitions (makers, cars, then events), one
+    // "<mod id>\t<host path>" line each (ascending priority), so loaders that only get a reader
+    // (game/data/mod_cars.h, mod_events.h) still see them.
     static constexpr const char* kModCarsList = "mods/.cars";
+    // Virtual file listing the enabled mods' wheels (vfs/mod_wheels.h mod_wheels), one
+    // "<mod id>\t<host path>\t<mod folder>\t<error>" line each (ascending priority); the error
+    // is the Vfs's (a disc wheel's label, or one a higher priority mod also gives), else empty.
+    static constexpr const char* kModWheelsList = "mods/.wheels";
     // Virtual file: the disc's packed program (CORE.GT3, Volume::read_program), for loaders
     // that read a reference table from it. Not moddable.
     static constexpr const char* kProgramFile = "disc/.core.gt3";
     // Virtual file: the disc's region key ("jp", "us", "eu"; region_key), for loaders that
-    // only get a reader. Not moddable.
+    // only get a reader; a disc whose program names its own files (Gran Turismo Concept) adds
+    // them on further lines (RegionData::to_text). Not moddable.
     static constexpr const char* kRegionFile = "disc/.region";
     // Virtual file: the game's language code ("US", "BR", ...; language()). Not moddable.
     static constexpr const char* kLanguageFile = "disc/.language";
+    // Virtual file: the disc key (disc_key()). Not moddable.
+    static constexpr const char* kDiscKeyFile = "disc/.key";
 
 private:
     void rebuild_index();
     Volume* base_;
+    WheelDirs wheel_dirs_;
     std::optional<Language> language_;
     std::vector<ModInfo> mods_;
     std::map<std::string, std::string> overrides_; // vol path -> host path
     std::map<std::string, std::string> override_source_; // vol path -> mod id
+    std::shared_ptr<const texture_pack::Pack> textures_;
+    std::vector<ModWheelDef> wheels_;
+    // Mod wheels' rims that are not a file to read as it is (a disc rim, or one reshaped): vol path -> where it comes
+    // from (a host path, else a vol path of the disc's) and its shape. Read wraps them (formats/model/wheel_model.h).
+    struct ModRim {
+        std::string host, vol;
+        RimShape shape;
+    };
+    std::map<std::string, ModRim> rims_;
 };
 
 std::string normalize_vfs_path(std::string_view path);
 
-// The region of a reader's disc (its Vfs::kRegionFile); NTSC-U when it has none.
+// The data set of a reader's disc (its Vfs::kRegionFile); NTSC-U GT3 when it has none.
 RegionData region_data(const std::function<std::optional<Bytes>(const std::string&)>& read);
 // The game's language through a reader (Vfs::kLanguageFile), else the region's own.
 Language language_of(const std::function<std::optional<Bytes>(const std::string&)>& read);
+// The disc key through a reader (Vfs::kDiscKeyFile), else its region's key.
+std::string disc_key_of(const std::function<std::optional<Bytes>(const std::string&)>& read);
+// A mod.ini discs list names the disc (its key or serial, either way written; any case), and does
+// not exclude it ("!SCES-50858": every disc but that one; an exported car's mod stays off on the
+// disc it came from).
+bool mod_for_disc(const std::vector<std::string>& discs, std::string_view key, std::string_view serial);
 
 // A course file's path: the one the game reads (RegionData::course_path in the language),
 // else another folder's that has it; "" when none does.
 std::string course_file_path(const Vfs& vfs, std::string_view label);
+// The names of a host folder's immediate children, sorted (none when it is missing).
+std::vector<std::string> list_host_dir(const std::string& dir);
 
 } // namespace gt3r

@@ -2,6 +2,7 @@
 
 #include "input/bindings.h"
 #include "input/force_feedback.h"
+#include "platform/device_tilt.h"
 
 #include <SDL3/SDL_events.h>
 #include <SDL3/SDL_gamepad.h>
@@ -65,10 +66,19 @@ bool gt3_rumble(std::string_view mode);
 // never is: its type says so.
 bool is_wheel(SDL_JoystickType type, bool wheel_forces);
 
+// A Logitech G29, G27 or G25 driven by SDL's own Logitech driver over USB (`driver`: the joystick
+// GUID's driver byte, 'h' for SDL's USB drivers; macOS, Linux and Android use it, Windows doesn't).
+// That driver sends the pedals as axes 2 gas, 3 brake, 1 clutch.
+bool logitech_driver_pedals(u16 vendor, u16 product, u8 driver);
+// The SDL axis the game reads as joystick axis `axis` of such a wheel: the pedals in the order
+// Windows gives them (1 gas, 2 brake, 3 clutch), the wheel preset's, so a binding means the same
+// pedal everywhere.
+int logitech_driver_axis(int axis);
+
 // What a device is to Auto: a wheel SDL lists, a wheel only by its forces (is_wheel; it may be a
-// Link Hub with just pedals on it), a gamepad SDL maps, or any other joystick (flight sticks,
-// but also odd HID devices such as some keyboards, mice and macro pads).
-enum class AutoRank : u8 { Wheel, LikelyWheel, Gamepad, Other };
+// Link Hub with just pedals on it), a gamepad SDL maps, the VR controllers' gamepad, or any other
+// joystick (flight sticks, but also odd HID devices such as some keyboards, mice and macro pads).
+enum class AutoRank : u8 { Wheel, LikelyWheel, Gamepad, VrControllers, Other };
 // An "auto" player's device among the ones no other player has, in connection order: the first
 // of the best rank. -1 = none.
 int pick_auto_device(const std::vector<AutoRank>& devices);
@@ -124,6 +134,8 @@ public:
     void set_overlay(int player, const PadState& overlay) { players_[player].overlay = overlay; }
     // Device/controller roll for this player, -1..1 = full lock (the `tilt` source).
     float tilt(int player) const { return players_[player].tilt; }
+    // The same roll unclamped, in radians (the touch controls normalize it by their own range).
+    float tilt_roll(int player) const { return players_[player].tilt_roll; }
     void set_rumble(int player, const PadRumble& rumble);
     // Phone vibration (see use_phone_vibrator). Available on Android, where SDL exposes the
     // device's vibrator as a haptic device.
@@ -162,6 +174,15 @@ public:
     // On: controllers are read in the background whatever the setting, until held off again
     // (macOS: a file dialog's sheet takes the window's focus while the page waits for it).
     void hold_background(bool on);
+    // Whether controllers drive the game while its window lacks the focus now: the setting, the hold, or a
+    // VR build (always).
+    bool reads_background() const;
+    // Desktop: the game's window has the focus again (App::event). Each controller's motors get the
+    // level they should play now, sent so that it really reaches the device, and again 0.1 s later
+    // (ours): SDL writes a rumble level to a device only when it changes, and a stop sent while the
+    // window was away can be lost (Windows), which left a pad rumbling after the player came back.
+    // Not wheels (rumble resets a wheel's force feedback) nor the VR controllers.
+    void window_focus_gained();
 
     // The kind of device driving the player now; it picks the controller's bindings.
     DeviceKind kind(int player) const { return players_[player].kind; }
@@ -215,6 +236,19 @@ public:
     static constexpr float kSteeringDeadzoneMax = 0.3f;
     float steering_deadzone(int player) const { return steering_deadzone(players_[player]); }
     void set_steering_deadzone(int player, float deadzone);
+    // Ours, computers only: [playerN] mouse_steering steers races with the mouse, as a wheel, by where
+    // the cursor is across the game's window (its middle is straight ahead): `off` (the default),
+    // `steer`, or `pedals` (steer, and the left button accelerates, the right one brakes). It adds to
+    // the race controls in use, whatever the layout; the menus never read it. [playerN]
+    // mouse_steering_width: the part of the window's width from full lock left to full lock right
+    // (0.1..1, default 0.5). The `mouse.x` / `mouse.y` sources read the same place.
+    enum class MouseSteering : u8 { Off, Steer, Pedals };
+    static constexpr float kMouseWidthMin = 0.1f, kMouseWidthMax = 1.0f;
+    MouseSteering mouse_steering(int player) const { return players_[player].mouse_steering; }
+    void set_mouse_steering(int player, MouseSteering m);
+    float mouse_steering_width(int player) const { return players_[player].mouse_width; }
+    void set_mouse_steering_width(int player, float width);
+    bool any_mouse_steering() const; // a player steers with the mouse (App keeps its cursor in view)
     // [playerN] controller: "auto" (pick_auto_device), part of a device name (any device,
     // whatever its type), or kKeyboardOnly. Reassigns devices.
     static constexpr const char* kKeyboardOnly = "keyboard";
@@ -238,10 +272,17 @@ public:
     // Human label for a source on this player's device (e.g. "Cross" on a
     // PlayStation pad, "A" on Xbox, "Right paddle").
     std::string describe(int player, const InputSource& src) const;
+    // The player's Controller as SDL maps it as a gamepad (its type and face button labels pick
+    // the button prompts, app/button_prompts.h); null for the keyboard, wheels and joysticks.
+    SDL_Gamepad* gamepad(int player) const;
+    // The last input pressed was a keyboard key (false after a controller's button, d-pad or
+    // stick): the button prompts show keys while the player uses the keyboard.
+    bool last_input_was_key() const { return last_input_key_; }
 
     // Ours: the player's chords for actions beyond the pad's buttons (bindings.h PadAction),
     // saved in [playerN.actions]. Pressed: the chord went down in the last update() (once per
-    // press); held: it is down.
+    // press); held: it is down. A chord that is down takes its inputs from the player's pads, each
+    // until it is let go (bindings.h Chord).
     const ActionBindings& actions(int player) const { return players_[player].actions; }
     void bind_action(int player, PadAction a, const Chord& c, bool replace) {
         players_[player].actions.bind(a, c, replace);
@@ -292,6 +333,8 @@ private:
         bool has_accel = false;
         bool wheel = false; // is_wheel (Auto takes it first)
         bool listed_wheel = false; // SDL identifies it (not its forces alone)
+        bool logitech_pedals = false; // logitech_driver_pedals: joystick axes read through logitech_driver_axis
+        bool vr_pad = false; // the VR controllers' gamepad (xr::Session; Auto takes a real pad before it)
         u32 moved_axes = 0; // axes seen away from where they started (note_moved_axes)
         bool dualsense = false; // a PlayStation 5 controller (Modern rumble's mix for it, dualsense_rumble)
         std::string serial, path; // for device tags (DeviceId); empty when not reported
@@ -303,6 +346,10 @@ private:
         std::string rumble_mode = "auto"; // [playerN] rumble
         float steering_curve = 1.0f, wheel_steering_curve = 1.0f; // [playerN]
         float steering_deadzone = kStickDeadzone, wheel_steering_deadzone = 0.0f; // [playerN]
+        MouseSteering mouse_steering = MouseSteering::Off; // [playerN] mouse_steering
+        float mouse_width = 0.5f;                          // [playerN] mouse_steering_width
+        Profile mouse;                                     // its race bindings (refresh)
+        std::vector<float> mouse_ramps;                    // parallel to them
         SDL_JoystickID device = 0; // 0 = none
         DeviceKind kind = DeviceKind::Keyboard; // of `device` (assign_devices)
         PlayerBindings bindings;
@@ -313,17 +360,22 @@ private:
         std::vector<float> race_ramps;  // parallel to the race pad's bindings
         PadState race_state;
         PadRumble rumble;
-        float tilt = 0.0f;
+        float tilt = 0.0f;      // roll / 45 degrees, clamped: the `tilt` source
+        float tilt_roll = 0.0f; // the same roll unclamped, in radians (touch steering)
+        platform::RollFilter tilt_filter; // the roll's smoothing: sensor jitter
         PadState overlay; // set_overlay()
         ActionBindings actions;
         u8 actions_held = 0, actions_pressed = 0; // bit (1 << PadAction)
         std::array<std::vector<bool>, kPadActionCount> chord_down; // per chord, last update()
+        std::vector<InputSource> chord_taken; // inputs of chords down, kept off the pads until let go
         ForceFeedbackState ffb;
         double ffb_age = 1e9; // seconds since set_force_feedback()
     };
 
     void add_device(SDL_JoystickID id);
     void remove_device(SDL_JoystickID id);
+    // The SDL axis behind joystick axis `a` of a device (logitech_driver_axis for its pedals).
+    static int sdl_axis(const Device& d, int a) { return d.logitech_pedals ? logitech_driver_axis(a) : a; }
     void assign_devices();
     const Device* find_device(SDL_JoystickID id) const;
     std::vector<DeviceId> device_ids() const; // the connected devices, for device tags
@@ -349,15 +401,20 @@ private:
     void evaluate_profile(const Player& p, const Device* dev, bool keyboard, const Profile& prof,
                           std::vector<float>& ramps, PadState& out, double dt, bool race = false) const;
     void evaluate_any_device(double dt); // any_device_pad()
+    // The chords (actions_held / actions_pressed) and the inputs they take (chord_taken), from the
+    // sources as they are: before evaluate(), which leaves the taken inputs out.
     void evaluate_actions(Player& p, bool keyboard);
+    bool chord_takes(const Player& p, const InputSource& source) const;
     // A chord capture's new input (from an event or a moved axis), if it fits the chord.
     void add_chord_input(const InputSource& s);
     void update_chord_capture();
-    void update_tilt(Player& p, const Device* dev);
+    void update_tilt(Player& p, const Device* dev, double dt);
+    void update_mouse(); // mouse_axis_: where the cursor is in the focused window
     // SDL trigger axis bound to a pedal (Square the brake, Cross the throttle), or -1.
     int pedal_trigger(const Player& p, PadButton pedal) const;
     void vibrate_phone(float strength);       // 0 stops it
     void apply_background() const;            // SDL's background hint: background_ or background_held_
+    void resend_rumble();                     // window_focus_gained's writes
 
     std::vector<Device> devices_;
     std::array<Player, kMaxPlayers> players_;
@@ -369,8 +426,10 @@ private:
     double time_ = 0;
     bool phone_vibration_ = false;
     bool background_ = false;      // [input] background
+    std::optional<float> mouse_axis_[2]; // the `mouse.x` / `mouse.y` sources; none without the window's focus
     bool xbox_rawinput_ = true;    // [input] xbox_driver
     bool background_held_ = false; // hold_background()
+    Uint64 rumble_resend_at_ = 0;  // SDL_GetTicks() of window_focus_gained's second round (0: none)
     SDL_Haptic* vibrator_ = nullptr; // the device's own motor, opened on first use
     bool vibrator_tried_ = false;
     float vibrator_level_ = 0;      // strength last sent (0 = stopped)
@@ -380,6 +439,7 @@ private:
     std::vector<bool> key_latch_;
 
     bool capturing_ = false;
+    bool last_input_key_ = false; // last_input_was_key
     bool chord_capture_ = false; // capturing_ is on for a chord (begin_chord_capture)
     std::vector<InputSource> chord_inputs_;
     std::optional<Chord> captured_chord_;

@@ -83,8 +83,8 @@ SDL_FRect GameFont::render(const TextLayout& lay, const TextStyle& style) {
             SDL_SetTextureAlphaMod(t, style.color.a);
             SDL_RenderTexture(r, t, &src, &dst);
         } else if (atlas) {
-            const SDL_FPoint k = atlas_scale_[v];
-            SDL_FRect src{float(q.sx) * k.x, float(q.sy) * k.y, float(q.sw) * k.x, float(q.sh) * k.y};
+            const float* k = atlas_scale_[v];
+            SDL_FRect src{q.sx * k[0], q.sy * k[1], q.sw * k[0], q.sh * k[1]};
             SDL_RenderTexture(r, atlas, &src, &dst);
         }
     }
@@ -145,26 +145,30 @@ bool GameFonts::load(const Vfs& vfs, SDL_Renderer* renderer) {
             for (int v = 0; v < kFontVariants; ++v) {
                 const Tex1::Image& img = lf.atlas[v];
                 if (!img.width || !img.height) continue;
+                // This fork's packs (set_atlas_pack) first, then a texture pack's atlas, then the disc's.
+                std::optional<Tex1::Image> hd;
                 if (const AtlasPack& pack = atlas_pack(); pack && img.rgba.size() >= size_t(img.width) * img.height) {
-                    std::optional<Tex1::Image> hd = pack(img);
-                    if (hd && hd->width >= img.width && hd->height >= img.height &&
-                        hd->rgba.size() >= size_t(hd->width) * hd->height &&
-                        (hd->width != img.width || hd->height != img.height)) {
-                        f->atlas_[v] = make_texture(renderer, int(hd->width), int(hd->height), hd->rgba.data());
-                        if (f->atlas_[v]) {
-                            f->atlas_scale_[v] = {float(hd->width) / float(img.width), float(hd->height) / float(img.height)};
-                            ++hd_atlases;
-                            continue;
-                        }
-                    }
+                    hd = pack(img);
+                    if (hd && !(hd->width >= img.width && hd->height >= img.height &&
+                                hd->rgba.size() >= size_t(hd->width) * hd->height &&
+                                (hd->width != img.width || hd->height != img.height)))
+                        hd.reset();
                 }
-                f->atlas_[v] = make_texture(renderer, int(img.width), int(img.height), img.rgba.data());
+                const Tex1::Image& shown = hd ? *hd : lf.pack_atlas[v].width ? lf.pack_atlas[v] : img;
+                f->atlas_[v] = make_texture(renderer, int(shown.width), int(shown.height), shown.rgba.data());
+                f->atlas_scale_[v][0] = float(shown.width) / float(img.width);
+                f->atlas_scale_[v][1] = float(shown.height) / float(img.height);
+                if (hd && f->atlas_[v]) ++hd_atlases;
             }
             fonts_.push_back(std::move(f));
         }
     try {
         if (auto d = vfs.read("font/jis2uni.dat")) jis_ = JisTable::parse(*d);
-        if (auto d = vfs.read("font/system.kf")) kanji_ = std::make_unique<KanjiFont>(KanjiFont::parse(*d));
+        // The language's cell font (Korean and Chinese have their own on later discs of this
+        // engine), else the kanji font.
+        auto d = vfs.read(kanji_font_path(vfs.language()));
+        if (!d) d = vfs.read("font/system.kf");
+        if (d) kanji_ = std::make_unique<KanjiFont>(KanjiFont::parse(*d));
     } catch (const std::exception& e) {
         LOG_WARN("fonts: kanji support unavailable: %s", e.what());
     }

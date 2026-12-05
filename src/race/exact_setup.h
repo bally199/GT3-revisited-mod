@@ -29,12 +29,23 @@ namespace gt3r::race {
 
 namespace ex = sim::exact;
 
-// The program data of the disc in `vfs` (its CORE.GT3), checked once per program; null with *error set only when the disc
-// has no program that decodes.
+// The program data of the disc in `vfs` (its CORE.GT3): the open disc's as prepare_program_data worked it out (waiting for
+// it when it is not done), the same object until the disc closes; a disc not prepared has its program checked here, on
+// first use. Null with *error set only when the disc has no program that decodes.
 std::shared_ptr<const ex::ProgramData> exact_program_data(const Vfs& vfs, std::string* error = nullptr);
+// Starts working out the open disc's program data on a thread (App::open_disc), so the first race does not wait for it:
+// exact_program_data gives it for that disc. The thread decodes its own copy of CORE.GT3. forget_program_data
+// (App::close_disc) waits for it and drops it.
+void prepare_program_data(const Vfs& vfs);
+void forget_program_data();
+// The program data a race record plays on: `d` when the record has its fingerprint, else `d`'s GT3 tables
+// (ProgramData::gt3_tables: an online race's or one of the game's demos on a disc with changed tables); null for another
+// program's or tables' record.
+std::shared_ptr<const ex::ProgramData> record_program_data(const std::shared_ptr<const ex::ProgramData>& d, u64 program);
 // Which physics a disc's races run on: the one place a game's core is chosen from its program. GT3's for GT3's releases
-// (own); any other program races on GT3's core too (own false: GT3's tables, NTSC-U's rules for the routines not
-// recognised) until a core of its own exists.
+// and builds of GT3's code (own; with the disc's own values where it changes GT3's tables: ProgramData::changed); any
+// other program races on GT3's core too (own false: GT3's tables where its own are not placed by GT3's code, its nearest
+// release's rules for the routines not recognised) until a core of its own exists.
 enum class RaceCore : u8 { Gt3 };
 struct RacePhysics {
     RaceCore core = RaceCore::Gt3;
@@ -43,6 +54,12 @@ struct RacePhysics {
 RacePhysics race_physics(const ex::ProgramData& d);
 // "Gran Turismo 3".
 const char* race_core_name(RaceCore c);
+// Whose rules an online race follows (docs/dev/ONLINE.md "Model"): NTSC-U's on GT3's own tables on every disc of Gran
+// Turismo 3's code, so players on any of its releases race one physics; unset (the disc's own rules and tables) on a Gran
+// Turismo Concept release, whose lobby has players on that disc alone (net::OnlineDisc).
+std::optional<sim::Program> online_rules(const ex::ProgramData& d);
+// The program data online cars are built on (their digests, game::online_car_params): `d` with online_rules' rules.
+ex::ProgramData online_program_data(const ex::ProgramData& d);
 // The course of a course file (the last one loaded is kept: a restart and a replay of the race reuse it).
 std::shared_ptr<const ex::RaceCourse> exact_course(ByteSpan course_file, const std::string& label, const ex::ProgramData& d);
 
@@ -50,14 +67,12 @@ std::shared_ptr<const ex::RaceCourse> exact_course(ByteSpan course_file, const s
 // entry's variant record or an arcade car's (variant_equipment; an arcade car's tyres switched to the stage's records), a
 // database car with its own parts. nullopt with *error set for an unknown label. The race fits the course's tyres to it
 // (sim::exact::course_tires).
-// An electric mod car races on its donor car's engine (its stock engine, engine parts, drivetrain and gearbox): the exact
-// core has no EV drive yet.
+// An electric mod car's motor, drivetrain and single reduction are its own (the race gives it the electric drive:
+// sim::exact::electric_drive).
 std::optional<ex::Equipment> exact_equipment(const data::CarDatabase& db, const ExactCarSource& src, std::string* error = nullptr);
-// The same without the electric mod cars' donor engine (the equipment as the database builds it).
-std::optional<ex::Equipment> exact_equipment_as_built(const data::CarDatabase& db, const ExactCarSource& src,
-                                                      std::string* error = nullptr);
 // An online player's car (game::OnlineCar, docs/dev/ONLINE.md "Cars") as a car source: a garage car with its parts and
-// settings, an arcade car with its arcade tyres for the course (race::arcade_car's stage), a disc or mod car by its label;
+// settings, an arcade car with its chosen tyres (else its racing set) for the course (race::arcade_car_on's stage), a disc or
+// mod car by its label, or with its parts and settings when the lobby gave it other tyres or settings;
 // its engine condition (a garage car's) in *condition.
 ExactCarSource exact_online_source(const data::CarDatabase& db, const game::OnlineCar& c, const std::string& course,
                                    sim::EngineCondition* condition = nullptr);
@@ -72,7 +87,9 @@ u8 exact_course_category(const data::CarDatabase& db, const std::string& course)
 // A hash of the game data a race on the exact core is built from besides the program's tables: the course file and, for
 // every entry, the database records its equipment names (the car, each part, the tyre parts' compound, force and size
 // records). A replay keeps it and is refused on data that differ (another disc's cars or courses, a changed mod car).
-u64 exact_data_fingerprint(const data::CarDatabase& db, std::span<const ex::StartEntry> entries, ByteSpan course_file);
+// `course` (when given, the one `course_file` was loaded into): the file's hash it holds.
+u64 exact_data_fingerprint(const data::CarDatabase& db, std::span<const ex::StartEntry> entries, ByteSpan course_file,
+                           const std::shared_ptr<const ex::RaceCourse>& course = {});
 // Whether car 0 of a free practice on this course has a pit box (the stop line, AI line 4, has at least 4 points; with
 // fewer the program reads outside the line, and the race start refuses the race). GT3 offers no free practice on such a
 // course (every one on the discs is a dirt course, where its pre-race menu turns FREE RUN off).
