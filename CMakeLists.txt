@@ -120,7 +120,14 @@ endif()
 # build.gradle reads the same line. A local build may add a suffix
 # (-DGT3R_VERSION_SUFFIX=-dev): it still counts as x.y.z for online play, but shows the
 # update notice once a release of x.y.z or later exists.
-set(GT3R_VERSION_SUFFIX "" CACHE STRING "Suffix for local builds, e.g. -dev (empty for releases)")
+# This fork's console builds say which they are (0.9.3-xbox, 0.9.3-switch), apart from upstream's.
+set(_gt3r_suffix "")
+if(GT3R_UWP)
+  set(_gt3r_suffix "-xbox")
+elseif(GT3R_SWITCH)
+  set(_gt3r_suffix "-switch")
+endif()
+set(GT3R_VERSION_SUFFIX "${_gt3r_suffix}" CACHE STRING "Suffix for local builds, e.g. -dev (empty for releases)")
 if(NOT GT3R_VERSION_SUFFIX STREQUAL "" AND NOT GT3R_VERSION_SUFFIX MATCHES "^-[A-Za-z0-9.]+$")
   message(FATAL_ERROR "GT3R_VERSION_SUFFIX must look like -dev (got '${GT3R_VERSION_SUFFIX}')")
 endif()
