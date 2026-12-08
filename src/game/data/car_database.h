@@ -24,6 +24,7 @@
 #include <deque>
 #include <functional>
 #include <map>
+#include <memory>
 #include <optional>
 #include <span>
 #include <string>
@@ -32,6 +33,9 @@
 namespace gt3r {
 class Vfs;
 class Volume;
+}
+namespace gt3r::race {
+struct ModLamps;
 }
 
 namespace gt3r::data {
@@ -274,6 +278,15 @@ struct Course {
     u8 surface = 0;    // 0 tarmac, 2 dirt (1 = ? on 6 courses)
 };
 
+// A mod's own course (courses/<label>.ini): its name and pictures (PNG paths, "" = none) in the menus.
+struct ModCourse {
+    std::string label, name;
+    std::string icon;    // the small tile (55 x 42)
+    std::string logo;    // the course picker's logo
+    std::string map;     // the course picker's map
+    std::string picture; // the still behind the course picker (4:3)
+};
+
 struct Regulation {
     std::string label;             // e.g. "reg_80s"
     std::vector<std::string> cars; // allowed car labels
@@ -317,6 +330,7 @@ struct ModCar {
     std::string wheel; // rim (wheel/<label> on the disc); empty = the donor's
     std::optional<DriverSide> driver_side; // the side its file gives (CarDatabase::driver_side)
     float model_lower = 0; // metres to move a glTF body down from its own ground line
+    std::shared_ptr<const race::ModLamps> lamps; // [lamps]: a body of its own's lamp glows (race/car_lamp_list.h)
     std::vector<std::pair<std::string, std::array<float, 3>>> paints;
     // GT Mode dealer: sold at its maker's dealer (a disc dealer, or a mod maker's) for its
     // price. Pictures are host paths of PNGs the mod bundles (empty = none): the full-screen
@@ -454,6 +468,12 @@ public:
     const std::vector<ModMaker>& mod_makers() const { return mod_makers_; }
     void add_mod_maker(ModMaker m);
     const ModCar* mod_car(const std::string& label) const;
+    // A course of a mod's own, from <mod>/courses/<label>.ini ([course] name, surface = tarmac | dirt, pictures): a record
+    // in the course table, and its menu art in mod_courses(). Its course file is <label> in the disc's course folder
+    // (the mod's files/courses/US/<label>). A label the disc has is refused. Call rebuild() afterwards.
+    bool load_mod_course_file(const std::string& file, const Reader& read);
+    const std::vector<ModCourse>& mod_courses() const { return mod_courses_; }
+    bool mod_course(const std::string& label) const;
     // --- mod events (game/data/mod_events.h) ---
     void add_mod_event(ModEvent e);
     const std::vector<ModEvent>& mod_events() const { return mod_events_; }
@@ -492,6 +512,7 @@ private:
     std::deque<Bytes> extra_records_; // records added by mods (stable addresses)
     std::vector<ModCar> mod_cars_;
     std::vector<ModMaker> mod_makers_;
+    std::vector<ModCourse> mod_courses_;
     std::vector<ModEvent> mod_events_;
     std::vector<std::string> mod_car_errors_;
     std::vector<std::string> mod_car_warnings_;

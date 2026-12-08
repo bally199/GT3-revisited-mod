@@ -6,6 +6,12 @@ program, so there is no i.LINK traffic to tunnel. The mode is rebuilt on our own
 netcode over UDP instead. Choosing i.LINK Battle in the arcade menu opens the
 online lobby (`src/app/online_lobby.*` with GT3's side, `src/app/screen_online.cpp`; also `gt3r --screen online`).
 
+`gt3r --host` and `gt3r --join <code>` start in the lobby (over the title menu) with a session opened from its
+start page, as Create session (Host (IP) when no relay server is set) and Join with a code would
+(`LaunchSession`, `src/app/online_lobby.h`; any game on this engine reads the same two options). The host prints
+`Session code: ABCD-EFGH` (or `Hosting on port 47630 (LAN address ...)`) on standard output and in the log once it
+is known. Joining fills in the code on the start page, so a code the relay does not know is one Cross from editing.
+
 ## Model: every player owns their car
 
 - Each player runs **only their own car**, on the exact core (GT3's own race step,
@@ -1100,6 +1106,17 @@ x·10000 + y·100 + z. A local build may add `-DGT3R_VERSION_SUFFIX=-dev`.
   `update_min_online`, `update_url`, `update_checked`), so a start without a
   network still knows. `--shot` and other scripted runs ([TESTING.md](TESTING.md#scripted-runs))
   use only the cache unless `GT3R_UPDATE_CHECK=1`, so they never reach a live server.
+- Under a launcher that installs releases itself (`RECOMPLAUNCHER=1`,
+  `platform/launcher.h`): the check runs the same (startup setting, Check now,
+  scripted runs, cache), but only "required" is shown: `net::update_prompt` /
+  `net::show_startup_prompt` with `launcher` never return Available (tested in
+  `net_update_prompt_rules`), so a newer release online play doesn't need gets
+  no dialog and no badge. The "required" dialog says the launcher installs
+  updates and has one **OK** button: no Download update, Later or Release notes
+  (OK still remembers the release, so the startup dialog shows once per release).
+  Settings → General names the toggle "Online version check", says "Up to date
+  for online play" instead of "Version x is available", and hides Download
+  update and Release notes.
 
 **The update dialog** (`src/app/updates.*`; drawn by App over any screen,
 modal; pad, keyboard, mouse and touch):

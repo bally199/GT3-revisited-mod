@@ -243,16 +243,66 @@ the vertex colours (course scenery is lit by them: its materials are unlit,
 `KHR_materials_unlit`), and a node per mesh (a car's body, each wheel and tyre). Reflection
 passes and the passes drawn over other surfaces are left out. Material names follow the car
 model loader's (see "Car models"), so an exported body, edited and saved as `.glb` without its
-wheel and tyre nodes, can come back as a mod car's own body.
+wheel and tyre nodes, can come back as a mod car's own body. Each material also carries the
+game's own draw state as custom properties (`gt3r`: its flags, alpha reference, lighting,
+reflection pass...), and the game reads them back; docs/formats/gltf.md lists them.
 
 From the command line: `gt3tool model <iso> <vol-path> <outdir> --gltf` (cars, wheels, prize
 models) writes `<outdir>/<name>.glb`, a single binary glTF file with its textures inside, the
 file mod cars and mod wheels read (it also writes an OBJ of the model with its textures as
-PNGs, for other programs). Courses: `gt3tool course-obj <iso> <vol-path> <outdir> glb`.
+PNGs, for other programs).
+
+**Whole courses**: `gt3tool course-obj <iso> <vol-path> <outdir> glb` writes `<course>.glb`
+with everything the course draws, each model in a group of its own: the scenery, the scenery of
+the cars' reflections, the backdrop, the skies, the licence driving line and the road
+reflection's mirrored scenery and mask. Every pass is kept (the road sheen, reflections, the
+masks that switch the sheen off), and the course file's other sections (lighting and fog, the
+road, the AI lines, the cameras...) travel inside the file unchanged. A course with a road
+reflection also gets `<course>.ini` with its settings (`[road_reflection]`: picture size, blur,
+blend, color and gain...). Read back, the course is the one exported, down to every texture,
+vertex color and draw setting. The moving parts (waving flags, spinning wheels, flip-book
+crowds) are one glTF animation that Blender plays (set the end frame to its length): scale it
+to make them all faster or slower, or change an animator's `speed` in the custom properties. Each texture color animation's colors are a small picture on a quad below the
+course (a row per frame) that you can paint. docs/formats/gltf.md describes the file.
+
+In Blender's glTF export, tick **Include > Custom Properties** (or the draw settings and the
+course's other sections are lost and the materials fall back to what glTF itself says) and
+**Data > Mesh > Attributes** (the moving parts' second key frames), and set **Data > Mesh > Use
+Vertex Color** to **Active** (otherwise Blender writes white for many surfaces' vertex colors).
+Opened and exported again that way, the course reads back as it was apart from what you
+changed: the same triangles, colors, textures and draw settings (Blender only lays the
+meshes out differently). Texture wrap and filter settings come
+from the course's custom properties (`textures` on each layer), since Blender does not keep
+them.
+
+A surface's **roughness** sets the road reflection of a course you make: 0 reflects fully,
+0.5 (Blender's default) and above not at all, and a roughness texture sets it per texel. The
+game mirrors the rest of the scenery below those surfaces for the reflection.
 
 When you save your edit from Blender, keep its default glTF format, **glTF Binary (.glb)**:
 the game reads `.glb` only, not the **glTF Separate** (`.gltf` + `.bin` + pictures) or
 **glTF Embedded** formats.
+
+**Back to a course file**: `gt3tool course-import <iso> <course.glb> <mod>/files/courses/US/<course>`
+turns an exported course, edited, into a course file of the game's own format, which a mod's
+`files/` folder puts in place of the disc's (see "Layout"), or, under a label of your own with a
+`courses/<label>.ini`, lists next to the disc's courses (see "Adding courses"). Each layer is made again from its
+meshes and their draw settings (custom properties), the course's other sections come from the
+file as they were, and every picture you changed goes into its texture. A texture takes its
+picture's size (the power of two at or below each side, up to 1024), so a sharper picture
+makes a sharper texture.
+
+The course file is then measured against what the game loads: a texture set, a layer's sets
+or the course's sets together using more of the PS2's video memory than the disc's own courses
+do, or a file larger than the disc's largest, is reported as a warning, and the file is written
+anyway (an emulator may load more than the PS2 does). A texture whose picture is larger than
+the file holds (over 1024, or a side that is not a power of two) keeps the picture in the mod's
+`textures/` folder (beside `files/`, as `<key>.png`, see "Texture packs"), so this game shows
+the full picture.
+`textures=<dir>` puts the pictures elsewhere.
+
+Not yet read back from the `.glb`: textures that are not the course's own (new pictures under
+new names), the course's lower-detail texture sets, and the color animations' painted colors.
 
 ## Exporting cars
 
@@ -598,8 +648,62 @@ mode is **Mask** (Blender: "Alpha Clip") is cut out where its texture's alpha
 is under the cutoff, for grilles and spokes.
 
 The body is lit with GT3's car lighting and gets GT3's reflection pass on paint
-and glass. Wheels, tyres, the ground shadow, lamp glows and camera points still
-come from the donor's car file; the shadow is stretched to the car's size.
+and glass. Wheels, tyres, the ground shadow and camera points still come from
+the donor's car file; the shadow is stretched to the car's size. The lamp glows
+(the flares round the lamps at night and on the brake lamps) are the donor's
+too, unless the car file places them:
+
+#### Lamps
+
+```ini
+[lamps]
+head = 0.62 0.62 2.07, -0.62 0.62 2.07   ; lit with the lights on
+tail = 0.62 0.86 -2.08, -0.62 0.86 -2.08 ; lit with the lights on (rear)
+; brake: left out, the tail lamps' points
+```
+
+Each list is the glow's points, a comma between them: x y z in the body's own
+glTF frame (metres, the car facing +Z, the origin on the ground). Blender's
+glTF export turns its Z up into +Y, so a point Blender shows at (x, y, z) is
+written `x z -y`. The glows move with the body (`lower_mm` too).
+
+- `head` is every lamp lit with the lights on: headlamps, but also markers, fog
+  lamps or a racing car's single rear light. `tail` and `brake` are the rear
+  lamps lit with the lights on and while braking.
+- A list replaces the donor's. One left out keeps the donor's, except `brake`,
+  which takes `tail`'s points. Write a list empty (`brake =`) for none.
+- Each glow is drawn like the donor's nearest lamp of the same list, turned to
+  its side of the car: its colour, beam, size and so on.
+- `head_scale`, `tail_scale` and `brake_scale` size a list's glows against the
+  course's lamp (1 = normal, 1.5 = half again as big); two numbers make a bar,
+  wide and high (`brake_scale = 2.5 0.3` for a strip).
+
+Any lamp can also set its own look after its point, in any order:
+
+```ini
+brake = 0.62 0.86 -2.08, -0.62 0.86 -2.08, 0 1.10 -1.90 scale 2.7 0.25 color 1 0 0
+```
+
+| Field | Meaning |
+|---|---|
+| `faces x y z` | the way it shines (glTF frame), 1 long; shorter dims a lamp with a power above 0 |
+| `across x y z` | the direction of its width (a bar's long side), 1 long; longer widens a bar |
+| `scale a [b]` | as `<list>_scale`, for this lamp |
+| `test x y z` | the point tested for being in sight: on the lens, or a little outside it |
+| `color r g b` | its own colour, 0 to 1 (the course's lamp colour and brightness multiply it) |
+| `power n` | how narrow its beam is, 0 to 32: 0 the same from every side, 16 a headlamp's, 4 a tail lamp's |
+| `fade 0` / `fade 1` | a brake lamp lit only while the brake is down (0), or fading in and out with it (1) |
+| `flash n phase`, `spoiler 0` / `spoiler 1` | Gran Turismo 4 Revisited: a flashing lamp's pattern (1, 2) and phase in seconds; a lamp on the stock spoiler. Read here and ignored |
+
+A lamp that sets `faces`, `color` and `power` needs nothing from the donor (its
+other fields: as wide as high, scale 1, tested at its point, fading).
+`gt3tool car-lamps <label>` prints a disc car's lamps in this form, every field
+set, in the frame of a body standing where that car does: a starting point to
+move, or to compare against.
+
+```bash
+gt3tool car-lamps game.iso r34_gtr_v_99
+```
 
 ## Adding wheels
 
@@ -761,6 +865,31 @@ stock wheels in saves and replays. Taking the last wheel out removes the mod.
 The file can be edited like any wheel (a `picture`, a `[shape]`), and the mod
 turned off on the Mods screen. Any wheel without a `picture` whose rim is the
 disc's (`disc:`) shows a picture of that rim as its tile.
+
+## Adding courses
+
+`courses/<label>.ini` lists a course of your own next to the disc's, in the custom race and the
+Event creator:
+
+```ini
+[course]
+name = My Circuit
+surface = tarmac     ; or dirt: the cars get dirt tires
+icon = icon.png      ; the small tile on GT Mode's race buttons and in the course picker (55 x 42, or a multiple)
+logo = logo.png      ; the course picker's logo (3:1 fills its space)
+map = map.png        ; the course picker's map
+picture = still.png  ; the picture behind the course picker (4:3)
+```
+
+The pictures are PNGs in the mod's folder, each optional. GT Mode's race pages show the name either way.
+
+The course itself is a course file ([formats/course.md](formats/course.md)) at
+`files/courses/US/<label>` in the same mod. The game loads it when the mod loads, as a race
+would: a course whose file is missing, or whose road, AI lines, driver sets or scenery do not read,
+is left out, and the reason is in the mod's errors. A label the disc already has is refused (put a
+replacement for a disc course in `files/` alone), and so is one starting `L_` (the license
+sections' labels, which the course lists leave out). Online battle does not offer these courses: the
+other players may not have them.
 
 ## Adding events
 
@@ -1151,6 +1280,8 @@ tune playing (the log says why).
 | Liveries (`liveries/<name>/`) | Works now: pictures painted over a disc or mod car on a template of it (New livery on the Mods screen), any size, shown at every distance and sent to the players you race online (see "Liveries") |
 | Wheels (`wheels/*.ini`) | Works now: new rims as glTF models or the disc's rims reshaped (depth, dish, lip), sold at the wheel shop by its makers or new ones, worn by mod cars and shared online (see "Adding wheels") |
 | GT Mode events (`events/*.ini`) | Works now: your own series and championships on the disc's courses, with entry rules, prizes, prize cars (with the roulette), starts, tire wear and points, listed on a league page; made with the Event creator or by hand (see "Adding events") |
+| Course edits | Works now: a course exported to `.glb`, edited and turned back into a course file of the game's own format with `gt3tool course-import`, warning where it passes the PS2's limits, its larger pictures as a texture pack (see "Exporting models") |
+| New courses (`courses/*.ini`) | Works now: a course file of your own listed next to the disc's courses (see "Adding courses") |
 | Any other file | Overrides are loaded wherever the game reads the file (menus, models, courses, sounds, databases, movies) |
 
 ## HD texture packs
@@ -1221,7 +1352,6 @@ Xbox is fine with twice the original size).
 - **Data patches**: small text files that change individual database
   records (e.g. one car's power or price) instead of replacing whole
   databases, so several mods can combine.
-- **New content**: courses as new entries.
 - **Scripting** (Lua) for rule sets.
 
 ## Rules

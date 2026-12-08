@@ -10,7 +10,7 @@ run interactively; "unverified" means neither.
 |---|---|---|---|
 | macOS 26 arm64 | Apple clang 21 | ✅ verified | Daily development platform; full game, Metal |
 | macOS arm64 | Homebrew GCC 16 (libstdc++) | ✅ built, tests pass | `-Wall -Wextra` clean, `gt3r_tests` 0 failures |
-| Linux x86_64/arm64 (Ubuntu 24.04) | GCC 13 | ✅ built, tests pass | Docker `ubuntu:24.04` with the CI apt list; SDL 3.4.12 fetched; warning-free; ctest passes |
+| Linux x86_64/arm64 (Ubuntu 24.04) | GCC 13 | ✅ built, tests pass | Docker `ubuntu:24.04` with the CI apt list; SDL 3.4.22 fetched; warning-free; ctest passes |
 | Linux (Ubuntu 24.04) | clang 18 | ✅ built, tests pass | Same container, `CC=clang CXX=clang++` |
 | Linux desktop session | GCC 11 (Ubuntu 22.04 container) | ✅ verified | Linux Mint 22.3 (X11), Intel HD 520 (Mesa 25.2): races on Vulkan and on the OpenGL ES renderer (OpenGL ES 3.2), which also takes over when SDL_GPU fails |
 | Windows x64 | MinGW-w64 GCC 13 (cross) | ✅ built | All executables link; see below for the wine test run |
@@ -111,7 +111,7 @@ See [android/README.md](../../android/README.md). Short version:
 
 ```bash
 export JAVA_HOME=$(/usr/libexec/java_home -v 21)   # JDK 17 or 21
-android/fetch-sdl.sh                                 # SDL 3.4.12 into android/third_party/SDL
+android/fetch-sdl.sh                                 # SDL 3.4.22 into android/third_party/SDL
 cd android && ./gradlew assembleDebug
 adb install -r app/build/outputs/apk/debug/app-debug.apk
 ```
@@ -320,6 +320,15 @@ system or Homebrew SDL.
 | Linux x86_64 | `bin/gt3r`, `bin/gt3tool`, `share/applications/gt3r.desktop`, icon, README, LICENSE, `Barlow-OFL.txt`, `PromptFont-OFL.txt` (`share/doc/gt3r`) | same; `tar czf` (built on Ubuntu 22.04 for an older glibc) |
 | Android | `gt3r-<tag>-android.apk`, signed with the project's release key (CI secrets; [android/README.md](../../android/README.md#release-signing)) | `./gradlew assembleRelease` |
 | Meta Quest | `gt3r-<tag>-quest.apk`, the VR build, same key | `android/fetch-sdl.sh --xr`, `./gradlew assembleRelease -Pquest` ([VR](VR.md)) |
+
+Every desktop package also has `recomplauncher.json` at its top, beside `gt3r.exe` or `gt3r.app`
+(Linux: above `bin/gt3r`), copied from the repository root by job `package`. A third-party launcher
+that installs and updates the game from these releases reads it: which program starts the game, how
+the disc image is passed (`gt3r <disc image>`), the discs' serials, and the save folders under its
+data folder. Its format is `docs/recomplauncher.schema.json` in `elripalda/RecompLauncher`; under that
+launcher the game keeps all its data in `RECOMPLAUNCHER_DATA` and shows only updates online play
+needs (README, "Started from a launcher"). Change the file when the program's name, its command line, the supported
+discs or the save folders change.
 
 CI jobs `package`, `package-android` and `package-quest` build these on `v*` tags and manual
 runs (`workflow_dispatch`) and upload them as artifacts. The macOS app is

@@ -285,7 +285,15 @@ SDL's trigger rumble does nothing there.
   (`Mount::Hood`: `CarVisual::hood_profile` gives 17 fore/aft eyes 0.4 m above the body's top
   surface and a downward pitch bounded at 22 degrees, all from the decoded LOD-0 body mesh, no
   per-car table; `race/hood_camera.h`; the x/y/z offset nudges the seat sideways, up and
-  fore/aft along the mounts) or the driver's seat (`Mount::Incar`: the fixed mount's frame at
+  fore/aft along the mounts), the roof (`Mount::Roof`: the same profile's `roof_eye`, from the centre strip's height profile
+  in 2 cm slices over 25–75% of the body's length, faces under 60 degrees only (no aerials),
+  slices more than 3 cm over the 0.3 m running median read as the median (roof vents and
+  fittings); the top is the highest slice at 30–65% (not a rear spoiler); the windshield header
+  is the frontmost slice within 0.25 m of the top whose next 25 cm stay within 20 degrees up or
+  down (not a short flat kink in a raked windshield; from the front, so a rear roof intake
+  doesn't pull it back), and the eye sits 0.10 m over it and
+  0.05 m behind it; `roof_camera_eye`, the offset a nudge of ±0.4 m sideways,
+  0..0.5 m up and ±0.6 m fore/aft; its look back never fades the car: it looks over the roof) or the driver's seat (`Mount::Incar`: the fixed mount's frame at
   the driver's eye; the offset is a seat nudge from it, bounded to the cabin's reach). Follow and
   fixed take an eye offset from the driver's eye (point 0); every anchor a yaw / pitch / roll
   (the editor's Tilt). `body_roll` is the share of the body's roll the view rolls with, the rest
@@ -2348,6 +2356,11 @@ by the course area):
   `in_order` items inserted right after the scenery (before the cars and their shadows); the frame alpha's GS range above 0x80 (weights up to 2) is clamped
   to 1; the main view only (not 2P halves or the mirror). Slots 9 / 13 were drawn as visible
   scenery before.
+  A course made from a glTF file takes the same pass from models of its own
+  (`WetRoad::load` with a reflection and a mask model, `course::glb_road_reflection`) and
+  the `[road_reflection]` settings of its settings file (`course::RoadReflectionSettings`, the
+  fields above plus Env0 +0xC10..+0xC1C, the composite's color times its gain); both models
+  are drawn whole (no visibility lists). docs/formats/gltf.md "Road reflection".
 - **Draw order of translucent scenery**: the PS2 draws a course's packets in file order, opaque
   and blended interleaved, all before the wet-road pass and the cars (presentation §I7).
   Trial Mountain's tree avenue has untextured white light-shaft sheets (vertex alpha <= 0x34)
@@ -2387,7 +2400,14 @@ triggers, `force_feedback_1p` / `2p` for the wheel. Player 2 too in a 2P battle.
 ## Performance
 
 `Race perf [...]` is logged every 3 s (frame time, 3D pass time, meshes
-drawn/culled, draw calls, triangles, active voices). This Mac (Metal,
+drawn/culled, draw calls, triangles, active voices). The race's first frame
+logs `Race: 3D view WxH pixels`, and a `Display:` line gives what the game
+draws with: the window's size in pixels, the display's refresh rate, the 3D
+scale (and whether dynamic resolution moves it), then every `[video]`
+setting that changes the picture or its cost, in `config.ini`'s words
+(`render/video_settings.h`). It is written at the start, when the
+fullscreen mode changes, from Settings' Display page and as a race draws
+its first frame, each time only when it differs from the last one. This Mac (Metal,
 4× MSAA, 2560×1440, 120 Hz vsync), auto-drive, `gpusync=1`:
 
 | Course | Frame | 3D pass (CPU+GPU) | Meshes drawn / total | Draw calls | Triangles |

@@ -6,6 +6,7 @@
 #include "formats/ps2/memcard.h"
 #include "game/concept_game.h"
 #include "game/ps2_save_parts.h"
+#include "platform/launcher.h"
 #include "race/custom_paints.h"
 #include "race/race_playlist.h"
 
@@ -415,6 +416,10 @@ std::string save_to_text(const GameState& s) {
     if (s.ending_short_seen || s.ending_long_seen)
         o << "endings " << int(s.ending_short_seen) << " " << int(s.ending_long_seen) << "\n";
     if (s.concept_transfer) o << "concepttransfer 1\n";
+    // (Ours) the game's Expert mode rules (GameState::expert), only when not the defaults.
+    if (s.expert.custom())
+        o << "expert " << s.expert.laps_x << " " << s.expert.wear_x << " " << s.expert.opponents << " "
+          << int(s.expert.catch_up) << "\n";
     for (int i = 0; i < kLicenseCount * kTestsPerLicense; ++i) {
         const LicenseTestRecord& t = s.license_tests[size_t(i)];
         if (t.medal == Medal::None && t.best_time < 0) continue;
@@ -580,6 +585,10 @@ GameState load_from_text(const std::string& text) {
             int a, b;
             need(bool(l >> a >> b));
             s.ending_short_seen = a != 0, s.ending_long_seen = b != 0;
+        } else if (key == "expert") {
+            int laps_x = 1, wear_x = 0, opponents = 0, catch_up = 1;
+            need(bool(l >> laps_x >> wear_x >> opponents >> catch_up));
+            s.expert = ExpertRules{laps_x, wear_x, opponents, catch_up != 0}.valid();
         } else if (key == "concepttransfer") {
             int a = 0;
             need(bool(l >> a));
@@ -672,6 +681,10 @@ std::string user_data_dir() {
     // Switch: the game's folder on the SD card (there is no home folder for SDL to find).
     return platform::switch_data_dir();
 #endif
+    // RECOMPLAUNCHER_DATA (platform/launcher.h): the launcher that installed the game keeps all of
+    // its data in one folder of its own, which it moves, backs up and keeps through updates. It wins
+    // over portable.ini and the per-user folder.
+    if (std::string launcher = platform::launcher_data_dir(); !launcher.empty()) return launcher;
 #if defined(SDL_PLATFORM_IOS)
     // iOS: the app's Documents, which the Files app and Finder show as GT3 Revisited
     // (UIFileSharingEnabled): mods and the disc image go in, screenshots and saves come out, as

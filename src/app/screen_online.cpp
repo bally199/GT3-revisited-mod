@@ -228,6 +228,8 @@ private:
     void open_update_dialog() override { updates().open_dialog(net::UpdatePrompt::Required); }
     void note_update_required(const net::UpdateRequired& u) override { updates().note_required(*app_, u); }
     std::string start_hint() const override { return "i.LINK Battle over the internet or a LAN"; }
+    // Joining from Discord (app/presence.h).
+    std::optional<std::string> take_discord_join() override { return discord_status().take_join(); }
     std::string default_server() const override { return kDefaultServer; }
     // ASM / TCS on the start page.
     enum StartRow { kStartAsm, kStartTcs };
@@ -352,8 +354,8 @@ private:
             car_picker_.set_database(db_);
             colors_.load(*app.vfs());
             build_car_list(app);
-            for (const data::Course& c : db_.courses())
-                if (c.label.rfind("L_", 0) != 0 && has_course(*app.vfs(), c.label))
+            for (const data::Course& c : db_.courses()) // (not the mods' own: the other players may lack them)
+                if (c.label.rfind("L_", 0) != 0 && !db_.mod_course(c.label) && has_course(*app.vfs(), c.label))
                     courses_.push_back({c.label, ascii(c.name.empty() ? c.label : c.name)});
         }
         IniDocument& cfg = app.config();

@@ -243,6 +243,14 @@ If a `portable.ini` file sits next to the executable (on macOS, next to
 `gt3r.app`), all user data is kept beside it instead. Saves and replays can go
 in another folder of your choice ([Saves](#saves)).
 
+**Started from a launcher.** A launcher that installs the game and gives it a
+data folder of its own (the `RECOMPLAUNCHER_DATA` variable) gets all of it:
+settings, saves, replays, screenshots, logs and mods go there, with caches in
+its `cache/` folder, instead of the folders above or a `portable.ini` folder.
+Such a launcher installs updates itself, so the game only tells you when online
+play needs a newer version ([Updates](#online)). A release package says how to start the game from one in
+`recomplauncher.json`, beside the program.
+
 | In the folder | |
 |---|---|
 | `config.ini` | settings (below) |
@@ -255,6 +263,7 @@ in another folder of your choice ([Saves](#saves)).
 | `screenshots/` | F12 screenshots |
 | `gt3r.log` | this session's log, for bug reports (Settings → Disc & saves → **Show the log**); after a crash it ends with why the game closed. Your home folder shows as `~` and your user name as `<user>`; it stops at a few MB |
 | `gt3r.prev.log` | the session before this one's log (the one that crashed, once you start the game again) |
+| `vulkan_pipelines.cache` | the graphics driver's compiled shaders, so races start sooner (safe to delete; `cache/` under a launcher) |
 
 ### Your music
 
@@ -450,6 +459,12 @@ players, each on their own machine, with CPU cars up to 32 cars in all:
   - Turn the startup check off under Settings → General ("Check for updates at
     startup", or `[online] update_check = off`). **Check now** there asks on
     demand; **Download update** and **Release notes** are there too.
+  - Started from a launcher that installs updates itself (it sets
+    `RECOMPLAUNCHER=1`), the startup check still runs, but only "Update
+    required to play online" is ever shown, with an **OK** button: update from
+    the launcher. A newer release that online play doesn't need shows nothing.
+    Settings → General calls the check **Online version check** and has no
+    **Download update** or **Release notes**.
 
 How it works, and how to run your own relay: [ONLINE](docs/dev/ONLINE.md).
 
@@ -464,6 +479,17 @@ It's off until you turn on **Show what you're playing** under Settings → Gener
   nothing when Discord is closed, and nothing over the internet itself.
 - Windows, macOS and Linux (including Discord's Flatpak and Snap packages).
   Phones and Meta Quest headsets don't have it.
+- **Show the join code** (`[discord] join_code = on`) adds the session code
+  to the status while you're in an online battle through a relay server
+  ("Hosting · Code ABCD-2345"), so friends can join you with it. It's off
+  until you turn it on, since anyone who can see your profile can read it.
+- In an online battle through a relay server, your profile gets Discord's
+  **Join** button, and you can invite friends from a Discord chat (the **+**
+  next to the message box). Anyone who can see your status can join, as anyone
+  with the code can. When you click Join (or accept an invite), GT3 Revisited
+  opens Online battle from the main menus and joins through your friend's relay
+  server. If you're already in another session, it asks you first. If the game
+  isn't running, Discord starts it (once it has run with the status on).
 - `[discord] app_id` shows the status as another Discord application.
 
 ### Mods
@@ -564,13 +590,17 @@ read [CONTRIBUTING](CONTRIBUTING.md) before sending changes.
 ### Command line
 
 ```text
-gt3r [disc.iso] [--hub] [--screen <id>] [--browse <vol path>] [--shot <out.png>]
+gt3r [disc.iso] [--hub] [--host | --join <code>] [--screen <id>] [--browse <vol path>] [--shot <out.png>]
      [--visible] [--headless] [--pace <n>|display|off]
      [--msaa <n>] [--render-scale <s>] [--no-gpu] [--gles] [--gles-driver] [--help]
 ```
 
 - `--help` lists the options, every screen id and the testing variables (`GT3R_*`).
 - `--hub` starts in Developer options (or set `start = hub` under `[app]`).
+- `--host` starts in Online battle with a session created, and prints its code
+  (`Session code: ABCD-EFGH`) when the relay server gives it. With no relay server set,
+  it hosts by address and prints the port and LAN addresses instead.
+- `--join <code>` starts in Online battle joining the session with that code.
 - `--screen <id>` opens a screen: the main menu's `online`, `settings`,
   `mods`, `jukebox`, `quickrace`, `race` (time trial), `movies`,
   `database`, `saveeditor`, or a developer tool (`browser`, `gt3menu`, `cars`,

@@ -22,6 +22,9 @@ const char kOptions[] = R"(Usage: gt3r [disc.iso|disc.chd] [options]
   disc.iso|disc.chd      a GT3 disc image (default: the one opened last)
   --screen <id>          open a screen instead of the game (ids below)
   --hub                  start in Developer options ([app] start = hub)
+  --host                 start in Online battle hosting a session; its code is printed
+                         (Host (IP) when no relay server is set)
+  --join <code>          start in Online battle joining the session with this code
   --browse <vol path>    open the asset browser on a file in GT3.VOL
   --shot <out.png>       save frame 30 (GT3R_SHOT_FRAME) as a PNG and quit
   --dump-all             dump every texture, menu image and font for HD packs, then quit
@@ -58,6 +61,8 @@ Testing variables (in the environment, or --env NAME=value):
 
  General
   GT3R_DATA_DIR=<dir>          the user data folder (config.ini, saves, replays, mods)
+  RECOMPLAUNCHER_DATA=<dir>    a launcher's data folder: the user data folder after GT3R_DATA_DIR
+  RECOMPLAUNCHER=1             started by a launcher that installs updates: only required ones shown
   GT3R_LANG=<code>             the game's language, any the disc has menus for: US JP BR FR GR IT SP
   GT3R_SKIP_MOVIES=1           game-flow movies end at once
   GT3R_PHONE=1                 desktop: a 20:9 phone-shaped window with the touch UI

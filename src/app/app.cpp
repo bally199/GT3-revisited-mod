@@ -1,6 +1,7 @@
 #include "app/app.h"
 #include "base/hitch.h"
 #include "app/button_prompts.h"
+#include "app/online_lobby.h"
 #include "app/screen_registry.h"
 #include "app/presence.h"
 #include "app/updates.h"
@@ -24,6 +25,7 @@
 #include "platform/document_tree.h"
 #include "platform/aspect.h"
 #include "platform/ios_files.h"
+#include "platform/launcher.h"
 #include "platform/music_folder.h"
 #include "platform/recent_discs.h"
 #include "platform/switch_nx.h"
@@ -41,6 +43,7 @@
 #include "race/custom_paints.h"
 #include "race/exact_setup.h"
 #include "race/replay_library.h"
+#include "render/video_settings.h"
 
 #include <algorithm>
 #include <exception>
@@ -218,7 +221,8 @@ bool App::init(int argc, char** argv) {
 
     // Portable mode: a portable.ini next to the executable (on macOS, next to gt3r.app) keeps
     // all user data beside it (handy for USB sticks); otherwise use the OS location
-    // (GT3R_DATA_DIR overrides both; game::user_data_dir, shared with the saves).
+    // (GT3R_DATA_DIR, then a launcher's RECOMPLAUNCHER_DATA, override both; game::user_data_dir,
+    // shared with the saves).
     data_dir_ = game::user_data_dir();
 #if GT3R_SWITCH
     // (No debugger on the console: an exception nobody catches says what it was in gt3r.log.)
@@ -258,6 +262,7 @@ bool App::init(int argc, char** argv) {
     set_speed_unit(parse_speed_unit(config_.get("race", "units").value_or(""))); // menus and races
     game::set_new_car_aids({game::parse_new_car_aid_off(config_.get("game", "new_car_asm").value_or("")),
                             game::parse_new_car_aid_off(config_.get("game", "new_car_tcs").value_or(""))});
+    game::set_expert_mode(game::parse_expert_mode(config_.get("game", "expert_mode").value_or(""))); // ours
 
     SDL_SetHint(SDL_HINT_ORIENTATIONS, "LandscapeLeft LandscapeRight"); // mobile: racing is landscape
     // macOS: the menu bar (and the title bar's green button) appears at the top of the screen in
@@ -350,7 +355,10 @@ bool App::init(int argc, char** argv) {
     if (auto v = config_.get("video", "gles_base_vertex")) gpu_opts.base_vertex = to_lower(*v) != "off";
     if (auto v = config_.get("video", "spin_copies")) gpu_opts.spin_copies = to_lower(*v) != "off";
     if (auto v = config_.get("video", "gles_probe")) gpu_opts.gles_probe = std::atoi(v->c_str());
-    gpu_opts.pipeline_cache = data_dir_ + "vulkan_pipelines.cache";
+    // Caches under a launcher go in <data>/cache, which its save copies leave out (platform/launcher.h).
+    const std::string cache = platform::cache_dir(data_dir_);
+    if (cache != data_dir_) SDL_CreateDirectory(cache.c_str());
+    gpu_opts.pipeline_cache = cache + "vulkan_pipelines.cache";
     show_fps_ = to_lower(config_.get("video", "show_fps").value_or("off")) == "on";
     gamma_ = render::parse_gamma(config_.get("video", "gamma").value_or(""));
     // [video] render_scale = auto | 0.5..4.0 (auto: native on desktop, capped on mobile)
@@ -479,9 +487,11 @@ bool App::init(int argc, char** argv) {
 
     std::string disc_path, browse, screen;
     bool hub = to_lower(config_.get("app", "start").value_or("")) == "hub";
+    LaunchSession online;
     for (size_t i = 0; i < args.size(); ++i) {
         const std::string& a = args[i];
         bool has_value = i + 1 < args.size();
+        if (read_launch_session(args, i, online)) continue;
         if (a == "--browse" && has_value) browse = args[++i];
         else if (a == "--shot" && has_value) auto_shot_path_ = args[++i];
         else if (a == "--screen" && has_value) screen = args[++i];
@@ -523,10 +533,17 @@ bool App::init(int argc, char** argv) {
     }
     UWP_STEP("screens");
     push(disc_ ? make_hub_screen() : make_setup_screen());
+    // --host / --join <code>: Online battle over the title menu, the session opened there (app/online_lobby.h).
+    const bool launch_online = disc_ && online.kind != LaunchSession::Kind::None && browse.empty() && screen.empty();
+    if (launch_online) request_launch_session(online);
     // Normal start is the game itself (opening movie, then the title menu);
     // the home menu sits underneath (backing out of the title menu shows it).
     // --hub or [app] start = hub opens Developer options instead.
-    if (disc_ && hub && browse.empty() && screen.empty()) push(make_developer_screen());
+    if (launch_online) {
+        push_game_start(false);
+        for (const ScreenEntry& entry : screen_registry())
+            if (std::string_view(entry.id) == "online") push(entry.factory());
+    } else if (disc_ && hub && browse.empty() && screen.empty()) push(make_developer_screen());
     else if (disc_ && browse.empty() && screen.empty() && !dump_all_) push_game_start();
     if (disc_ && !browse.empty()) push(make_browser_screen(browse));
     if (!screen.empty())
@@ -539,11 +556,13 @@ bool App::init(int argc, char** argv) {
     discord_status().startup(*this, !scripted || (dc && *dc == '1'));
     // The update check (README "Online"; [online] update_check): in the background, never waited for.
     // --shot and windowless runs use only the cached answer (no traffic to a live server) unless
-    // GT3R_UPDATE_CHECK=1.
+    // GT3R_UPDATE_CHECK=1. Under a launcher that installs updates (RECOMPLAUNCHER=1) it runs the same, and
+    // only an update online play needs is shown.
     UWP_STEP("update check");
     const char* uc = SDL_getenv("GT3R_UPDATE_CHECK");
     updates().startup(*this, !scripted || (uc && *uc == '1'));
     reset_dynamic_scale();
+    log_display();
     last_ticks_ = SDL_GetTicksNS();
     LOG_INFO("Started (%s)", disc_ ? "disc open" : "no disc yet");
     return true;
@@ -736,6 +755,18 @@ void App::set_fullscreen(bool on) {
     if (!windowless_) SDL_SetWindowFullscreen(window_, on);
     config_.set("video", "fullscreen", on ? "on" : "off");
     save_config();
+}
+
+void App::log_display() {
+    int pw = 0, ph = 0;
+    if (window_) SDL_GetWindowSizeInPixels(window_, &pw, &ph);
+    const SDL_DisplayMode* mode = window_ ? SDL_GetCurrentDisplayMode(SDL_GetDisplayForWindow(window_)) : nullptr;
+    std::string line = render::describe_display(pw, ph, fullscreen(), mode ? mode->refresh_rate : 0,
+                                                gpu_ ? gpu_->render_scale() : 0, dyn_on_) +
+                       "; " + render::describe_video_settings(config_, platform::is_mobile());
+    if (line == display_logged_) return;
+    LOG_INFO("Display: %s", line.c_str());
+    display_logged_ = std::move(line);
 }
 
 // [video] limit_60fps: on high-refresh displays, draw every Nth refresh (120 Hz -> 60 fps,
@@ -1441,8 +1472,8 @@ SDL_AppResult App::iterate() {
     updates().poll(*this);
     music_.poll();
     apply_screen_changes();
-    discord_status().frame(*this);
     Screen* top = screens_.empty() ? nullptr : screens_.back().get();
+    discord_status().frame(*this, top && top->update_prompts());
     updates().frame(*this, top && top->update_prompts());
     const bool modal = updates().modal(); // the update dialog takes the input
     TouchLayout touch_layout = modal ? TouchLayout::None : top ? top->touch_layout() : TouchLayout::None;
@@ -1458,6 +1489,7 @@ SDL_AppResult App::iterate() {
 #endif
     pointer_script();
     touch_.controls().set_menu_top_row(!top || top->touch_top_row());
+    touch_.controls().set_switches(top ? top->touch_switches() : TouchSwitches{});
     touch_.update(dt, touch_layout, !modal && top && top->touch_fades(), *input_);
     input_->update(dt);
 #if GT3R_XR
@@ -1725,6 +1757,7 @@ SDL_AppResult App::event(const SDL_Event& e) {
             config_.set("video", "fullscreen", v);
             save_config();
         }
+        log_display(); // (the window's new size)
     }
     if (e.type == SDL_EVENT_WINDOW_DISPLAY_CHANGED && limit_60fps()) apply_frame_limit(); // another refresh rate
     // Songs copied in while the game was away (the Files app on phones), and music access
