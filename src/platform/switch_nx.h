@@ -26,6 +26,9 @@ void switch_spread_thread(int index);
 // Cores the game may run threads on.
 // The console's own reading of player 1's buttons (libnx HidNpadButton bits), past SDL: for gt3r.log.
 unsigned long long switch_pad_buttons();
+// Memory in use, MB: the process's (the system's count) and the C heap's share of it: for gt3r.log (a leak).
+unsigned switch_memory_used_mb();
+unsigned switch_heap_used_mb();
 int switch_cores();
 
 } // namespace gt3r::platform

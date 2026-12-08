@@ -472,10 +472,10 @@ index 47ce42c..7e7ef4d 100644
  // Ends C function definitions when using C++
 diff --git a/src/joystick/switch/SDL_sysjoystick.c b/src/joystick/switch/SDL_sysjoystick.c
 new file mode 100644
-index 0000000..7e0c017
+index 0000000..c49f693
 --- /dev/null
 +++ b/src/joystick/switch/SDL_sysjoystick.c
-@@ -0,0 +1,240 @@
+@@ -0,0 +1,262 @@
 +/*
 +  Simple DirectMedia Layer
 +  Copyright (C) 1997-2026 Sam Lantinga <slouken@libsdl.org>
@@ -530,10 +530,17 @@ index 0000000..7e0c017
 +
 +static PadState g_pad;
 +
++// Rumble: the two motors of each way player 1 can hold the pad (handheld, a Joy-Con pair, a Pro Controller).
++static HidVibrationDeviceHandle g_vibration[3][2];
++static bool g_vibration_ready[3];
++
 +static bool SWITCH_JoystickInit(void)
 +{
 +    padConfigureInput(1, HidNpadStyleSet_NpadStandard);
 +    padInitializeDefault(&g_pad);
++    g_vibration_ready[0] = R_SUCCEEDED(hidInitializeVibrationDevices(g_vibration[0], 2, HidNpadIdType_Handheld, HidNpadStyleTag_NpadHandheld));
++    g_vibration_ready[1] = R_SUCCEEDED(hidInitializeVibrationDevices(g_vibration[1], 2, HidNpadIdType_No1, HidNpadStyleTag_NpadJoyDual));
++    g_vibration_ready[2] = R_SUCCEEDED(hidInitializeVibrationDevices(g_vibration[2], 2, HidNpadIdType_No1, HidNpadStyleTag_NpadFullKey));
 +    SDL_PrivateJoystickAdded(1);
 +    return true;
 +}
@@ -591,12 +598,27 @@ index 0000000..7e0c017
 +    joystick->nbuttons = NB_BUTTONS;
 +    joystick->naxes = 4; // left stick X/Y, right stick X/Y
 +    joystick->nhats = 0;
++    SDL_SetBooleanProperty(SDL_GetJoystickProperties(joystick), SDL_PROP_JOYSTICK_CAP_RUMBLE_BOOLEAN, true);
 +    return true;
 +}
 +
 +static bool SWITCH_JoystickRumble(SDL_Joystick *joystick, Uint16 low_frequency_rumble, Uint16 high_frequency_rumble)
 +{
-+    return SDL_Unsupported();
++    // Both motors alike: the low band carries the heavy motor's strength, the high band the light one's.
++    HidVibrationValue values[2];
++    const u32 style = padGetStyleSet(&g_pad);
++    const int which = (style & HidNpadStyleTag_NpadHandheld) ? 0 : (style & HidNpadStyleTag_NpadFullKey) ? 2 : 1;
++    bool sent = false;
++
++    values[0].amp_low = (float)low_frequency_rumble / 65535.0f;
++    values[0].freq_low = 160.0f;
++    values[0].amp_high = (float)high_frequency_rumble / 65535.0f;
++    values[0].freq_high = 320.0f;
++    values[1] = values[0];
++    if (g_vibration_ready[which]) {
++        sent = R_SUCCEEDED(hidSendVibrationValues(g_vibration[which], values, 2));
++    }
++    return sent ? true : SDL_Unsupported();
 +}
 +
 +static bool SWITCH_JoystickRumbleTriggers(SDL_Joystick *joystick, Uint16 left_rumble, Uint16 right_rumble)

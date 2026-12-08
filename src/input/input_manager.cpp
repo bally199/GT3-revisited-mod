@@ -1094,10 +1094,11 @@ void InputManager::update(double dt) {
         menu |= players_[0].state.buttons, race |= players_[0].race_state.buttons;
         if (time_ - last >= 3.0) {
             LOG_INFO("Input check: console 0x%llx, SDL 0x%x, menu pad 0x%x, race pad 0x%x; %d events (%d pad); device %u%s%s, "
-                     "%zu devices, capture %d",
+                     "%zu devices, capture %d; memory %u MB (heap %u MB)",
                      raw, sdl, menu, race, g_diag_events, g_diag_pad_events, unsigned(players_[0].device),
                      d ? "" : " (none)", d && d->gamepad && !SDL_GamepadConnected(d->gamepad) ? " (not connected)" : "",
-                     devices_.size(), int(capturing_));
+                     devices_.size(), int(capturing_), platform::switch_memory_used_mb(),
+                     platform::switch_heap_used_mb());
             last = time_, raw = 0, sdl = menu = race = 0, g_diag_events = g_diag_pad_events = 0;
         }
     }

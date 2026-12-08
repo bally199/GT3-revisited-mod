@@ -6,6 +6,7 @@
 #include "platform/switch_nx.h"
 
 #include <dirent.h>
+#include <malloc.h>
 #include <sys/stat.h>
 
 #include <algorithm>
@@ -83,6 +84,14 @@ std::vector<std::string> switch_find_discs() {
     std::sort(out.begin(), out.end());
     return out;
 }
+
+unsigned switch_memory_used_mb() {
+    u64 used = 0;
+    svcGetInfo(&used, InfoType_UsedMemorySize, CUR_PROCESS_HANDLE, 0);
+    return unsigned(used >> 20);
+}
+
+unsigned switch_heap_used_mb() { return unsigned(size_t(mallinfo().uordblks) >> 20); }
 
 unsigned long long switch_pad_buttons() {
     // (A pad state of its own, beside SDL's: reading one does not take from the other.)

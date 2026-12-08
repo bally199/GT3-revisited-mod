@@ -43,3 +43,11 @@ jobs:
           name: gt3r-switch
           path: build-switch/gt3r.nro
           if-no-files-found: error
+      # The unstripped program: turns the addresses of an Atmosphere crash report into function names.
+      - uses: actions/upload-artifact@v4
+        with:
+          name: gt3r-switch-symbols
+          path: |
+            build-switch/gt3r
+            build-switch/gt3r.elf
+          if-no-files-found: warn
