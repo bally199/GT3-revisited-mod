@@ -24,6 +24,8 @@ std::vector<std::string> switch_find_discs();
 // (a new thread otherwise shares the main thread's core), preferring core `index` mod their count.
 void switch_spread_thread(int index);
 // Cores the game may run threads on.
+// The console's own reading of player 1's buttons (libnx HidNpadButton bits), past SDL: for gt3r.log.
+unsigned long long switch_pad_buttons();
 int switch_cores();
 
 } // namespace gt3r::platform

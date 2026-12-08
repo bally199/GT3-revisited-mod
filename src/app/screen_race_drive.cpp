@@ -514,6 +514,20 @@ void RaceScreen::update_drive(App& app, double dt) {
         ev.queue(std::move(b));
         ev.queue(std::move(c));
     }
+#if GT3R_SWITCH
+    { // gt3r.log, every 3 s: who drives and what holds the race (a time trial with dead controls)
+        static double since = 0;
+        if ((since += dt) >= 3.0) {
+            since = 0;
+            LOG_INFO("Race check: t %.1f s, %.0f km/h; paused %d, menu %d, editor %d, photo %d, exit %d, replay %d, demo %d, "
+                     "attract %d, preview %d, backdrop %d, finished %d, autodrive %d, run-up %d/%d, from menu %d, online %d",
+                     race_time_, vehicle_ ? double(vehicle_->state().speed_kmh) : 0.0, int(paused_), int(quick_),
+                     int(editor_ != nullptr), int(bool(photo_)), exit_transition_, int(replaying_), int(demo_),
+                     int(attract_), int(race_preview_), int(backdrop_), int(finished_), int(preset_.autodrive),
+                     int(rolling_runup()), int(flying_runup()), int(from_menu_), int(online_));
+        }
+    }
+#endif
     if (editor_) {
         update_camera_editor(app, dt);
         return;

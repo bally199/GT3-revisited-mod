@@ -43,4 +43,7 @@ int default_msaa(bool mobile);
 // True on Android and iOS builds.
 bool is_mobile();
 
+// The lighter graphics defaults (car detail, depth of field, showroom wheels): phones and tablets, and the Switch.
+bool lean_defaults();
+
 } // namespace gt3r::platform

@@ -763,7 +763,7 @@ void App::log_display() {
     const SDL_DisplayMode* mode = window_ ? SDL_GetCurrentDisplayMode(SDL_GetDisplayForWindow(window_)) : nullptr;
     std::string line = render::describe_display(pw, ph, fullscreen(), mode ? mode->refresh_rate : 0,
                                                 gpu_ ? gpu_->render_scale() : 0, dyn_on_) +
-                       "; " + render::describe_video_settings(config_, platform::is_mobile());
+                       "; " + render::describe_video_settings(config_, platform::lean_defaults());
     if (line == display_logged_) return;
     LOG_INFO("Display: %s", line.c_str());
     display_logged_ = std::move(line);
@@ -1249,11 +1249,11 @@ void App::set_aspect(platform::Aspect a) {
 }
 
 bool App::full_car_detail() const {
-    return to_lower(config_.get("video", "full_car_detail").value_or(platform::is_mobile() ? "off" : "on")) == "on";
+    return to_lower(config_.get("video", "full_car_detail").value_or(platform::lean_defaults() ? "off" : "on")) == "on";
 }
 
 std::string App::depth_of_field() const {
-    return to_lower(config_.get("video", "depth_of_field").value_or(platform::is_mobile() ? "off" : "high"));
+    return to_lower(config_.get("video", "depth_of_field").value_or(platform::lean_defaults() ? "off" : "high"));
 }
 
 bool App::sharp_menu_models() const {
@@ -1273,7 +1273,7 @@ SDL_Point App::menu_model_size() const {
 }
 
 bool App::showroom_wheels() const {
-    return to_lower(config_.get("video", "showroom_wheels").value_or(platform::is_mobile() ? "off" : "on")) == "on";
+    return to_lower(config_.get("video", "showroom_wheels").value_or(platform::lean_defaults() ? "off" : "on")) == "on";
 }
 
 bool App::dynamic_resolution() const {

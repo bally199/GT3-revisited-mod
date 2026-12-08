@@ -57,6 +57,14 @@ int default_msaa(bool mobile) {
 #endif
 }
 
+bool lean_defaults() {
+#if GT3R_SWITCH
+    return true; // (a Tegra X1: a phone's chip of 2015)
+#else
+    return is_mobile();
+#endif
+}
+
 bool is_mobile() {
 #if defined(SDL_PLATFORM_ANDROID) || defined(SDL_PLATFORM_IOS)
     return true;

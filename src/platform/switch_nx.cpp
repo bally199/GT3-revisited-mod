@@ -84,6 +84,15 @@ std::vector<std::string> switch_find_discs() {
     return out;
 }
 
+unsigned long long switch_pad_buttons() {
+    // (A pad state of its own, beside SDL's: reading one does not take from the other.)
+    static PadState pad;
+    static bool ready = false;
+    if (!ready) padInitializeDefault(&pad), ready = true;
+    padUpdate(&pad);
+    return padGetButtons(&pad);
+}
+
 int switch_cores() {
     const u32 mask = core_mask();
     int n = 0;

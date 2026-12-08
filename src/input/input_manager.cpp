@@ -5,6 +5,9 @@
 #include "base/log.h"
 #include "platform/device_tilt.h"
 #include "platform/render_scale.h"
+#if GT3R_SWITCH
+#include "platform/switch_nx.h"
+#endif
 
 #include <SDL3/SDL_hints.h>
 #include <SDL3/SDL_init.h>
@@ -602,7 +605,17 @@ SDL_Gamepad* InputManager::gamepad(int player) const {
     return d ? d->gamepad : nullptr;
 }
 
+#if GT3R_SWITCH
+namespace {
+int g_diag_events = 0, g_diag_pad_events = 0; // gt3r.log's input check (update())
+}
+#endif
+
 void InputManager::handle_event(const SDL_Event& e) {
+#if GT3R_SWITCH
+    ++g_diag_events;
+    if (e.type >= SDL_EVENT_JOYSTICK_AXIS_MOTION && e.type <= SDL_EVENT_GAMEPAD_STEAM_HANDLE_UPDATED) ++g_diag_pad_events;
+#endif
     switch (e.type) { // last_input_was_key
     case SDL_EVENT_KEY_DOWN: // not a phone's or remote's system keys (Back, volume, media)
         if (!e.key.repeat && (e.key.scancode < SDL_SCANCODE_MUTE ||
@@ -1068,6 +1081,27 @@ void InputManager::update(double dt) {
     }
     std::fill(key_latch_.begin(), key_latch_.end(), false);
 
+#if GT3R_SWITCH
+    { // gt3r.log, every 3 s: what the console, SDL and the game each see of player 1's pad (a race with dead controls)
+        static double last = 0;
+        static unsigned long long raw = 0;
+        static unsigned sdl = 0, menu = 0, race = 0;
+        const Device* d = find_device(players_[0].device);
+        raw |= platform::switch_pad_buttons();
+        if (d && d->gamepad)
+            for (int b = 0; b < SDL_GAMEPAD_BUTTON_COUNT; ++b)
+                if (SDL_GetGamepadButton(d->gamepad, SDL_GamepadButton(b))) sdl |= 1u << b;
+        menu |= players_[0].state.buttons, race |= players_[0].race_state.buttons;
+        if (time_ - last >= 3.0) {
+            LOG_INFO("Input check: console 0x%llx, SDL 0x%x, menu pad 0x%x, race pad 0x%x; %d events (%d pad); device %u%s%s, "
+                     "%zu devices, capture %d",
+                     raw, sdl, menu, race, g_diag_events, g_diag_pad_events, unsigned(players_[0].device),
+                     d ? "" : " (none)", d && d->gamepad && !SDL_GamepadConnected(d->gamepad) ? " (not connected)" : "",
+                     devices_.size(), int(capturing_));
+            last = time_, raw = 0, sdl = menu = race = 0, g_diag_events = g_diag_pad_events = 0;
+        }
+    }
+#endif
     time_ += dt;
     if (rumble_resend_at_ && SDL_GetTicks() >= rumble_resend_at_) {
         rumble_resend_at_ = 0;
