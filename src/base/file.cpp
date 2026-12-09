@@ -198,7 +198,23 @@ bool host_rename(const std::string& from, const std::string& to) {
 #endif
     // SDL_RenamePath takes UTF-8 on every platform (std::filesystem would use the ANSI code
     // page on Windows) and replaces an existing file.
+#if GT3R_SWITCH
+    // The SD card's rename does not replace ("file already exists"): the old file steps aside
+    // first, and comes back if the new one cannot take its place.
+    if (SDL_RenamePath(from.c_str(), to.c_str())) return true;
+    if (!SDL_GetPathInfo(to.c_str(), nullptr)) return false; // (nothing in the way: another failure)
+    const std::string old = to + ".old";
+    SDL_RemovePath(old.c_str());
+    if (!SDL_RenamePath(to.c_str(), old.c_str())) return false;
+    if (SDL_RenamePath(from.c_str(), to.c_str())) {
+        SDL_RemovePath(old.c_str());
+        return true;
+    }
+    SDL_RenamePath(old.c_str(), to.c_str());
+    return false;
+#else
     return SDL_RenamePath(from.c_str(), to.c_str());
+#endif
 }
 
 bool host_copy_file(const std::string& from, const std::string& to) {
