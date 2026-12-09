@@ -42,6 +42,8 @@ bool angle();
 // this one; returns the milliseconds waited. Keeps one frame in flight, and makes the wait for
 // a GPU that is behind happen here, measured with the present (dynamic resolution), instead of
 // in whichever later call the driver blocks (ANGLE on the Xbox: in the next frame's drawing).
+// After a present, where frame_fence() is not used: collects the frame's pass timers (gpu_ms()).
+void frame_times();
 double frame_fence();
 // The GPU time of the passes and blits of a recent frame, in ms (Xbox: time-elapsed queries,
 // read a few frames late); -1 when not measured.

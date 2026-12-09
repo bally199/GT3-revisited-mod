@@ -1028,6 +1028,8 @@ void GpuContext::frame_presented() {
     pending_gpu_work().frame_presented();
 #if GT3R_UWP && GT3R_GLES
     if (gles_ && gles::active()) gles::frame_fence();
+#elif GT3R_GLES
+    if (gles_ && gles::active()) gles::frame_times(); // (uncollected, the timers only pile up)
 #endif
 }
 

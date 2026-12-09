@@ -767,7 +767,9 @@ void restore_defaults() {
 }
 
 GLuint time_begin(SDL_GPUDevice* dev) {
-    if (!dev->timing || dev->pending_times.size() > 6) return 0;
+    // (No more than a frame's worth waiting to be collected: queries nobody collects must not pile up.
+    // On the Switch's driver that ran its query memory out after some minutes, and crashed.)
+    if (!dev->timing || dev->pending_times.size() > 6 || dev->frame_times.size() > 64) return 0;
     GLuint q = 0;
     if (!dev->free_queries.empty()) q = dev->free_queries.back(), dev->free_queries.pop_back();
     else glGenQueries(1, &q);
@@ -978,6 +980,12 @@ void finish() {
     if (!g_device || !g_device->renderer) return;
     begin_gl(g_device);
     glFinish();
+}
+
+void frame_times() {
+    if (!g_device || !g_device->renderer || !g_device->timing) return;
+    begin_gl(g_device);
+    time_frame(g_device);
 }
 
 double frame_fence() {

@@ -271,6 +271,9 @@ bool open(const std::string& dir) {
         std::lock_guard<std::mutex> lock(g_mutex);
         if (file_open()) return true;
         const std::string path = dir + file_name(false);
+#if GT3R_SWITCH
+        SDL_RemovePath((dir + file_name(true)).c_str()); // (the SD card's rename does not replace a file)
+#endif
         SDL_RenamePath(path.c_str(), (dir + file_name(true)).c_str()); // none the first time
         if (!raw_open(path)) return false;
         g_path = path;
