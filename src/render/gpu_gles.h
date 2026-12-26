@@ -17,6 +17,7 @@
 // GL; front faces are flipped to match).
 
 #include <string>
+#include <vector>
 #include <SDL3/SDL.h>
 
 #if GT3R_GLES
@@ -56,6 +57,19 @@ void set_program_cache(const std::string& folder);
 void save_programs();
 // glFinish (diagnostics).
 void finish();
+// Sends the 2D renderer's queued draws. The first of a frame that touch the window wait there for the display to
+// give back a buffer (Switch, with vsync), so a caller that times its own work does this first.
+void flush_2d();
+// New texels for levels of RGBA8 2D textures, many small ones at once: packed into one picture, sent in one piece and
+// copied from there into each texture by the GPU. A glTexSubImage2D each costs more than its texels there: Mesa's
+// nouveau makes and unmakes a memory object for every one (the Switch: three system calls and two cache flushes).
+// False, with nothing sent, where the context has no glCopyImageSubData or a level does not suit.
+struct LevelUpdate {
+    SDL_GPUTexture* texture = nullptr;
+    Uint32 level = 0, width = 0, height = 0;
+    const Uint32* rgba = nullptr;
+};
+bool update_levels(const std::vector<LevelUpdate>& levels);
 // Draws without glDrawElementsInstancedBaseVertex from now on (GpuOptions::base_vertex).
 void disable_base_vertex();
 // Diagnostic probes: SDL_GPUDevice::probe in gpu_gles.cpp ([video] gles_probe, GT3R_GLES_PROBE).

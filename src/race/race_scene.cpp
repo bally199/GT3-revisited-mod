@@ -318,6 +318,13 @@ int CourseScene::upload_animations(double budget_ms) {
     return n;
 }
 
+// Nouveau writes a part of a buffer in use through a copy; Direct3D under ANGLE may wait for the draws that use it.
+#if GT3R_SWITCH || GT3R_CONSOLE_PATHS
+constexpr bool kInPlace = true;
+#else
+constexpr bool kInPlace = false;
+#endif
+
 void CourseScene::upload_moving(bool all) {
     moving_ms_ = 0, moving_built_ = 0;
     if (!moving_changed_) return;
@@ -335,7 +342,7 @@ void CourseScene::upload_moving(bool all) {
             if (all || !m->built[k].made || m->gpu->mesh_drawn(k, 4) || (moving_turn_ + k) % 8 == 0) due.push_back(k);
         }
         const size_t textures = m->gpu->textures().size();
-        frame_parallel(due.size(), [&](size_t d) {
+        auto build = [&](size_t d) {
             Moving::Built& b = m->built[due[d]];
             const gtm1::AnimatedNodes& a = m->nodes[b.set];
             std::vector<gtm1::Draw> draws = a.draws(b.node);
@@ -343,11 +350,17 @@ void CourseScene::upload_moving(bool all) {
             b.draws = std::move(draws), b.made = true;
             a.build(b.node, b.draws, b.mesh);
             render::GpuModel::make_piece(b.mesh, textures, b.piece);
-        });
+        };
+        // (A few thousand vertices, SSR5's 7,736 in all: waking the helpers takes longer.)
+        size_t vertices = 0;
+        for (size_t k : due) vertices += m->built[k].made ? m->built[k].mesh.vertices.size() : 0;
+        if (all || vertices > 20000) frame_parallel(due.size(), build);
+        else
+            for (size_t d = 0; d < due.size(); ++d) build(d);
         int changed = 0;
         for (const Moving::Built& b : m->built) changed += b.piece.changed;
         moving_built_ += changed;
-        if (changed || m->resend) m->resend = !m->gpu->update_pieces(m->pieces);
+        if (changed || m->resend) m->resend = !m->gpu->update_pieces(m->pieces, kInPlace && !all);
         moving_changed_ = moving_changed_ || m->resend;
     }
     moving_ms_ = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();

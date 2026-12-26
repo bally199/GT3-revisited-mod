@@ -142,6 +142,11 @@ GT3R_GL_FUNCTIONS(X)
 // Program binaries (the program cache): used when the context has them.
 PFNGLGETPROGRAMBINARYPROC glGetProgramBinary = nullptr;
 PFNGLPROGRAMBINARYPROC glProgramBinary = nullptr;
+// OpenGL ES 3.2, or GL_EXT_copy_image / GL_OES_copy_image (gles::update_levels).
+using CopyImageProc = void(GL_APIENTRYP)(GLuint src, GLenum src_target, GLint src_level, GLint src_x, GLint src_y, GLint src_z,
+                                         GLuint dst, GLenum dst_target, GLint dst_level, GLint dst_x, GLint dst_y, GLint dst_z,
+                                         GLsizei width, GLsizei height, GLsizei depth);
+CopyImageProc glCopyImage = nullptr;
 
 bool load_gl() {
 #define X(type, name)                                                         \
@@ -151,6 +156,13 @@ bool load_gl() {
 #undef X
     glGetProgramBinary = reinterpret_cast<PFNGLGETPROGRAMBINARYPROC>(SDL_GL_GetProcAddress("glGetProgramBinary"));
     glProgramBinary = reinterpret_cast<PFNGLPROGRAMBINARYPROC>(SDL_GL_GetProcAddress("glProgramBinary"));
+    GLint major = 0, minor = 0;
+    glGetIntegerv(GL_MAJOR_VERSION, &major), glGetIntegerv(GL_MINOR_VERSION, &minor);
+    const char* copy_image = major > 3 || (major == 3 && minor >= 2)            ? "glCopyImageSubData"
+                             : SDL_GL_ExtensionSupported("GL_EXT_copy_image")   ? "glCopyImageSubDataEXT"
+                             : SDL_GL_ExtensionSupported("GL_OES_copy_image")   ? "glCopyImageSubDataOES"
+                                                                                : nullptr;
+    glCopyImage = copy_image ? reinterpret_cast<CopyImageProc>(SDL_GL_GetProcAddress(copy_image)) : nullptr;
     return true;
 }
 
@@ -432,6 +444,8 @@ struct SDL_GPUDevice {
     bool ubo_ranges = true;
     GLuint slot_ubo[2][kSlots] = {};
     GLuint scratch_read = 0, scratch_draw = 0; // frame buffers for resolves and copies
+    GLuint pack_tex = 0;                       // gles::update_levels: the picture the levels are packed into,
+    std::vector<Uint32> pack_texels;           // and its texels
     std::map<std::pair<GLuint, GLuint>, GLuint> programs;
     // Render pass frame buffers: (colour object, colour layer, colour mip, depth object);
     // objects are GL names with bit 32 set for renderbuffers.
@@ -1001,6 +1015,70 @@ void finish() {
     if (!g_device || !g_device->renderer) return;
     begin_gl(g_device);
     glFinish();
+}
+
+void flush_2d() {
+    if (g_device) begin_gl(g_device);
+}
+
+bool update_levels(const std::vector<LevelUpdate>& levels) {
+    constexpr Uint32 kSize = 512; // the picture they are packed into
+    if (!g_device || !g_device->renderer || !glCopyImage) return false;
+    for (const LevelUpdate& u : levels)
+        if (!u.texture || !u.texture->tex || u.texture->target != GL_TEXTURE_2D || u.texture->fmt.internal != GL_RGBA8 ||
+            !u.rgba || !u.width || !u.height || u.width > kSize || u.height > kSize)
+            return false;
+    if (levels.empty()) return true;
+    SDL_GPUDevice* dev = g_device;
+    begin_gl(dev);
+    glActiveTexture(GL_TEXTURE0);
+    if (!dev->pack_tex) {
+        glGenTextures(1, &dev->pack_tex);
+        glBindTexture(GL_TEXTURE_2D, dev->pack_tex);
+        glTexStorage2D(GL_TEXTURE_2D, 1, GL_RGBA8, GLsizei(kSize), GLsizei(kSize));
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+    }
+    // Shelves, the tallest first.
+    std::vector<size_t> order(levels.size());
+    for (size_t i = 0; i < order.size(); ++i) order[i] = i;
+    std::stable_sort(order.begin(), order.end(), [&](size_t a, size_t b) { return levels[a].height > levels[b].height; });
+    struct Place {
+        size_t i;
+        Uint32 x, y;
+    };
+    std::vector<Place> places;
+    std::vector<Uint32>& texels = dev->pack_texels;
+    Uint32 x = 0, y = 0, shelf = 0, width = 0;
+    auto send = [&] {
+        if (places.empty()) return;
+        // Only the corner in use.
+        const Uint32 height = y + shelf;
+        texels.resize(size_t(width) * height);
+        for (const Place& p : places) {
+            const LevelUpdate& u = levels[p.i];
+            for (Uint32 r = 0; r < u.height; ++r)
+                std::memcpy(&texels[size_t(p.y + r) * width + p.x], u.rgba + size_t(r) * u.width, size_t(u.width) * 4);
+        }
+        glBindTexture(GL_TEXTURE_2D, dev->pack_tex);
+        glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, GLsizei(width), GLsizei(height), GL_RGBA, GL_UNSIGNED_BYTE, texels.data());
+        glBindTexture(GL_TEXTURE_2D, 0);
+        for (const Place& p : places) {
+            const LevelUpdate& u = levels[p.i];
+            glCopyImage(dev->pack_tex, GL_TEXTURE_2D, 0, GLint(p.x), GLint(p.y), 0, u.texture->tex, GL_TEXTURE_2D, GLint(u.level), 0, 0,
+                        0, GLsizei(u.width), GLsizei(u.height), 1);
+        }
+        places.clear();
+        x = y = shelf = width = 0;
+    };
+    for (size_t i : order) {
+        const LevelUpdate& u = levels[i];
+        if (x > 0 && x + u.width > (u.width > 256 ? kSize : 256)) y += shelf, x = shelf = 0; // (256 wide where that does)
+        if (y + u.height > kSize) send();
+        places.push_back({i, x, y});
+        x += u.width, shelf = std::max(shelf, u.height), width = std::max(width, x);
+    }
+    send();
+    return true;
 }
 
 void frame_times() {

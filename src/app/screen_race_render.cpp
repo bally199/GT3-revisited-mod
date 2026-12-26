@@ -955,6 +955,13 @@ void RaceScreen::render_drive(App& app, Ui& ui) {
     if (replaying_ || attract_ || demo_) app.request_half_rate(); // [video] replay_30fps
     // Once per frame; photo mode's renders upload their own times' (photo_animate), and its
     // finished photo draws nothing.
+#if GT3R_SWITCH || GT3R_CONSOLE_PATHS
+    // The frame's first GL call waits here for the display to give back a buffer; timed on its own, or whatever is
+    // drawn first looks slow (the course's animations, by as much as the frame had to spare).
+    const Uint64 h_d0 = SDL_GetTicksNS();
+    if (render::gles::active()) render::gles::flush_2d();
+    perf_parts_.wait += double(SDL_GetTicksNS() - h_d0) / 1e6;
+#endif
     const Uint64 h_a0 = SDL_GetTicksNS();
     if (!(photo_ && photo_->still())) upload_course_animations();
     perf_parts_.course += double(SDL_GetTicksNS() - h_a0) / 1e6;

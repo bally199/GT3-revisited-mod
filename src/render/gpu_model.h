@@ -6,6 +6,7 @@
 // index list per mesh for wireframe display.
 
 #include "render/gpu_context.h"
+#include "render/gpu_gles.h"
 #include "render/math3d.h"
 #include "scene/model.h"
 
@@ -57,6 +58,11 @@ public:
     // Whether a draw sampled texture `index` within the last `frames` presented frames.
     bool texture_drawn(size_t index, u32 frames) const;
     bool update_textures(const std::vector<TextureUpdate>& updates);
+#if GT3R_GLES
+    // Instead of that, for an update with its `levels` made: adds its levels to `out` for gles::update_levels, which sends
+    // those of many textures at once. False where the texture has to go through update_textures.
+    bool add_levels(const TextureUpdate& update, std::vector<gles::LevelUpdate>& out);
+#endif
     // Replaces the geometry: the meshes and the vertex and index buffers (grown when needed);
     // no wireframe lines. E.g. the course's animated nodes, every frame.
     bool update_geometry(const std::vector<scene::Mesh>& meshes);
@@ -161,10 +167,14 @@ public:
         bool changed = false;
     };
     static void make_piece(const scene::Mesh& mesh, size_t texture_count, MeshPiece& piece);
-    bool update_pieces(const std::vector<const MeshPiece*>& pieces);
+    // `in_place`: the pieces that kept their size are written over in the buffers there are (on nouveau a copy the GPU makes
+    // in its turn), instead of the whole model into new ones.
+    bool update_pieces(const std::vector<const MeshPiece*>& pieces, bool in_place = false);
     // Its CPU part: `pieces` one after another into `g` and `meshes` (as an earlier call left them). True when the
     // indices are not what they were.
-    static bool lay_pieces(const std::vector<const MeshPiece*>& pieces, Geometry& g, std::vector<MeshInfo>& meshes);
+    // `moved`: whether any piece starts elsewhere than it did (`changed` alone does not tell what to send).
+    static bool lay_pieces(const std::vector<const MeshPiece*>& pieces, Geometry& g, std::vector<MeshInfo>& meshes,
+                           bool* moved = nullptr);
     // Whether mesh `index` was drawn in any view within the last `frames` presented frames.
     bool mesh_drawn(size_t index, u32 frames) const;
     // The meshes of GTM1 node `node` (MeshInfo::node) as indices into meshes(), in model order
@@ -207,6 +217,8 @@ private:
         SDL_GPUBuffer* buffer;
         const void* data;
         u32 size;
+        u32 offset = 0; // in `buffer`; another part than the start leaves the rest as it is
+        bool part = false;
     };
     // Copies the uploads into their buffers through staging_ in one command buffer.
     bool stage(const Upload* uploads, int count);

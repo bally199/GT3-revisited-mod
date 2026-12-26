@@ -434,8 +434,8 @@ bool GpuModel::stage(const Upload* uploads, int count) {
     for (int i = 0, at = 0; i < count; at += int(aligned(uploads[i].size)), ++i) {
         if (!uploads[i].size) continue;
         SDL_GPUTransferBufferLocation src{staging_, u32(at)};
-        SDL_GPUBufferRegion dst{uploads[i].buffer, 0, uploads[i].size};
-        SDL_UploadToGPUBuffer(cp, &src, &dst, true);
+        SDL_GPUBufferRegion dst{uploads[i].buffer, uploads[i].offset, uploads[i].size};
+        SDL_UploadToGPUBuffer(cp, &src, &dst, !uploads[i].part);
     }
     SDL_EndGPUCopyPass(cp);
     if (!SDL_SubmitGPUCommandBuffer(cmd)) return false;
@@ -497,6 +497,25 @@ bool GpuModel::update_textures(const std::vector<TextureUpdate>& updates) {
     return up.submit() && ok;
 }
 
+#if GT3R_GLES
+bool GpuModel::add_levels(const TextureUpdate& u, std::vector<gles::LevelUpdate>& out) {
+    TextureInfo* t = u.index < textures_.size() ? &textures_[u.index] : nullptr;
+    if (!t || !t->texture || !u.rgba || !u.levels || t->compressed || t->coverage_ref ||
+        u.rgba->size() != size_t(t->width) * t->height || u.levels->size() + 1 != mip_levels(t->width, t->height) ||
+        !ctx_->take_texture(t->texture))
+        return false;
+    u32 w = t->width, h = t->height;
+    out.push_back({t->texture, 0, w, h, u.rgba->data()});
+    for (size_t i = 0; i < u.levels->size(); ++i) {
+        w = std::max(1u, w / 2), h = std::max(1u, h / 2);
+        out.push_back({t->texture, u32(i + 1), w, h, (*u.levels)[i].data()});
+    }
+    t->min_alpha = u.min_alpha;
+    t->dynamic = true;
+    return true;
+}
+#endif
+
 GpuModel::GpuModel(GpuContext& ctx, const GpuModel& textures)
     : ctx_(&ctx), device_(ctx.device()), texture_source_(&textures) {}
 
@@ -532,7 +551,8 @@ void GpuModel::make_piece(const scene::Mesh& mesh, size_t texture_count, MeshPie
     piece.changed = true;
 }
 
-bool GpuModel::lay_pieces(const std::vector<const MeshPiece*>& pieces, Geometry& g, std::vector<MeshInfo>& meshes) {
+bool GpuModel::lay_pieces(const std::vector<const MeshPiece*>& pieces, Geometry& g, std::vector<MeshInfo>& meshes,
+                          bool* moved_out) {
     size_t nv = 0, ni = 0;
     bool moved = meshes.size() != pieces.size(); // a piece starts elsewhere than it did
     for (size_t k = 0; k < pieces.size(); ++k) {
@@ -541,6 +561,7 @@ bool GpuModel::lay_pieces(const std::vector<const MeshPiece*>& pieces, Geometry&
     }
     moved = moved || g.vertices.size() != nv || g.indices.size() != ni || g.positions.size() != 3 * nv;
     if (moved) g.vertices.resize(nv), g.indices.resize(ni), g.positions.resize(3 * nv), meshes.resize(pieces.size());
+    if (moved_out) *moved_out = moved;
     bool indices_changed = moved;
     size_t v = 0, i = 0;
     for (size_t k = 0; k < pieces.size(); ++k) {
@@ -564,18 +585,30 @@ bool GpuModel::lay_pieces(const std::vector<const MeshPiece*>& pieces, Geometry&
     return indices_changed;
 }
 
-bool GpuModel::update_pieces(const std::vector<const MeshPiece*>& pieces) {
+bool GpuModel::update_pieces(const std::vector<const MeshPiece*>& pieces, bool in_place) {
     index_baked_ = index16_ = false; // (as update_geometry)
-    if (lay_pieces(pieces, geometry_, meshes_)) pieces_indices_sent_ = false;
-    index_nodes();
+    bool moved = true;
+    if (lay_pieces(pieces, geometry_, meshes_, &moved)) pieces_indices_sent_ = false;
+    if (moved) index_nodes(); // (a piece keeps its node)
     vertex_count_ = geometry_.vertices.size();
     const u32 vsize = u32(geometry_.vertices.size() * sizeof(scene::Vertex));
     const u32 isize = u32(geometry_.indices.size() * sizeof(u32));
     if (vsize == 0 || isize == 0) return true;
     bool vok = true, iok = true;
-    ensure_buffer(device_, SDL_GPU_BUFFERUSAGE_VERTEX, vertices_, vertex_capacity_, vsize, vok);
+    const bool new_vertices = ensure_buffer(device_, SDL_GPU_BUFFERUSAGE_VERTEX, vertices_, vertex_capacity_, vsize, vok);
     if (ensure_buffer(device_, SDL_GPU_BUFFERUSAGE_INDEX, indices_, index_capacity_, isize, iok))
         pieces_indices_sent_ = false;
+    if (in_place && !moved && !new_vertices && vok && iok && pieces_indices_sent_) {
+        std::vector<Upload> parts;
+        for (size_t k = 0; k < pieces.size(); ++k)
+            if (pieces[k]->changed && !pieces[k]->vertices.empty())
+                parts.push_back({vertices_, &geometry_.vertices[size_t(meshes_[k].vertex_offset)],
+                                 u32(pieces[k]->vertices.size() * sizeof(scene::Vertex)),
+                                 u32(size_t(meshes_[k].vertex_offset) * sizeof(scene::Vertex)), true});
+        if (parts.empty() || stage(parts.data(), int(parts.size()))) return true;
+        meshes_.clear(), node_start_.clear(), node_meshes_.clear(), geometry_ = {};
+        return pieces_indices_sent_ = false;
+    }
     const Upload uploads[2] = {{vertices_, geometry_.vertices.data(), vsize}, {indices_, geometry_.indices.data(), isize}};
     const bool ok = vok && iok && stage(uploads, pieces_indices_sent_ ? 1 : 2);
     pieces_indices_sent_ = ok;

@@ -1094,6 +1094,9 @@ TEST(gpu_model_pieces_laid_as_afresh) {
     infos[2].drawn = 7;
     Model::make_piece(mesh(2, 3, 5), 0, pieces[2]); // moved: the same indices
     CHECK(!lay());
+    bool shifted = true;
+    Model::make_piece(mesh(2, 3, 5), 0, pieces[2]);
+    CHECK(!Model::lay_pieces(list, g, infos, &shifted) && !shifted); // (what update_pieces may write over in place)
     CHECK(infos[2].drawn == 7 && infos[2].center.x == 5.5f);
     Model::make_piece(mesh(1, 6, 1), 0, pieces[1]); // another picture, larger: the ones after it move along
     CHECK(lay());

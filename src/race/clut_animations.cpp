@@ -68,11 +68,15 @@ int ClutAnimations::upload_drawn(double budget_ms) {
     if (n == 0) return 0;
     const auto first = std::partition_point(work_.begin(), work_.begin() + std::ptrdiff_t(n), [&](const Work& w) { return w.place < turn_; });
     std::rotate(work_.begin(), first, work_.begin() + std::ptrdiff_t(n));
-    constexpr size_t kBatch = 6;
     size_t done = 0;
     while (done < n) {
-        const size_t count = std::min(kBatch, n - done);
-        frame_parallel(count, [&](size_t i) {
+        // As many as make a piece of work worth its transfer.
+        size_t count = 0, texels = 0;
+        while (done + count < n && count < 32 && texels < 64 * 1024) {
+            const Work& w = work_[done + count++];
+            texels += w.set->textures.record_list()[w.record].texels.size();
+        }
+        auto make = [&](size_t i) {
             Work& w = work_[done + i];
             w.set->textures.recolour_record(w.record);
             const ClutTextures::Record& r = w.set->textures.record_list()[w.record];
@@ -86,12 +90,28 @@ int ClutAnimations::upload_drawn(double budget_ms) {
             u32 lo = 0xFFFFFFFFu;
             for (u32 c : r.rgba) lo = std::min(lo, c); // (alpha is the top byte)
             w.min_alpha = u8(lo >> 24);
-        });
-        for (size_t i = done; i < done + count; ++i) {
-            const Work& w = work_[i];
+        };
+        // Waking the helpers takes longer than recolouring a course's signs (16 x 16 to 128 x 32 texels).
+        if (texels >= 64 * 1024) frame_parallel(count, make);
+        else
+            for (size_t i = 0; i < count; ++i) make(i);
+        auto update = [&](const Work& w) {
             const ClutTextures::Record& r = w.set->textures.record_list()[w.record];
-            w.gpu->update_textures({{size_t(w.set->first) + r.index, &r.rgba, &w.levels, w.min_alpha}});
+            return render::GpuModel::TextureUpdate{size_t(w.set->first) + r.index, &r.rgba, &w.levels, w.min_alpha};
+        };
+        std::vector<size_t> alone; // to send by themselves
+#if GT3R_GLES
+        std::vector<render::gles::LevelUpdate> levels;
+        for (size_t i = done; i < done + count; ++i)
+            if (!render::gles::active() || !work_[i].gpu->add_levels(update(work_[i]), levels)) alone.push_back(i);
+        if (!render::gles::update_levels(levels)) {
+            alone.clear();
+            for (size_t i = done; i < done + count; ++i) alone.push_back(i);
         }
+#else
+        for (size_t i = done; i < done + count; ++i) alone.push_back(i);
+#endif
+        for (size_t i : alone) work_[i].gpu->update_textures({update(work_[i])});
         done += count;
         turn_ = work_[done - 1].place + 1;
         if (double(SDL_GetTicksNS() - t0) / 1e6 >= budget_ms) break;

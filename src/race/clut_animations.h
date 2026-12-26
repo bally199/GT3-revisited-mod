@@ -25,9 +25,9 @@ public:
     // Uploads the textures recoloured since the last call.
     void upload();
     // The same for the processors of the Xbox and the Switch: only the textures a draw has used in the last frames (the
-    // others keep their old colours until they are seen again), recoloured on every core that helps, for about
-    // `budget_ms`; the rest wait for the next frames, each in its turn. Special Stage Route 5's signs fade all the time:
-    // every one of them made anew with its mipmaps every frame, seen or not, took most of the frame. Returns how many.
+    // others keep their old colours until they are seen again), for about `budget_ms`; the rest wait for the next frames,
+    // each in its turn. Special Stage Route 5's signs fade all the time, 16 of them a frame; most are 16 x 16 or 32 x 32,
+    // so what costs is not their texels but sending each level of each on its own (gles::update_levels). Returns how many.
     int upload_drawn(double budget_ms);
     // Every animation's state (ours: photo mode puts it back after drawing other times; the next
     // upload() recolours what differs).

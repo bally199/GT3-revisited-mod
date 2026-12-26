@@ -599,7 +599,7 @@ void RaceScreen::log_perf(bool force) {
     LOG_INFO("Race perf [%s]: frame %.2f ms avg (%.0f fps), worst %.2f ms; scene draw (CPU) %.2f ms; "
              "%d meshes drawn, %d culled, %d draw calls, %zu triangles; %d voices; of the draw: reflections %.2f ms, wet road "
              "%.2f ms, glare and lamps %.2f ms, clipping %.2f ms; GPU %.2f ms; besides the draw: update %.2f ms, "
-             "course animations %.2f ms (%.1f textures; moving scenery %.2f ms, %.1f parts), present %.2f ms",
+             "course animations %.2f ms (%.1f textures; moving scenery %.2f ms, %.1f parts), present %.2f ms, waiting for the display %.2f ms",
              course_name_.c_str(), perf_.avg_frame, 1000.0 / std::max(perf_.avg_frame, 0.01), perf_.peak_frame,
              perf_.avg_draw, ds.meshes_drawn, ds.meshes_culled, ds.draw_calls, ds.triangles,
              app_ ? app_->audio().voices().active_voices() : 0, perf_parts_.env / std::max(perf_parts_.frames, 1),
@@ -607,7 +607,8 @@ void RaceScreen::log_perf(bool force) {
              perf_parts_.clip / std::max(perf_parts_.frames, 1), app_ && app_->gpu() ? app_->gpu()->gpu_frame_ms() : -1.0,
              perf_parts_.update / std::max(perf_parts_.frames, 1), perf_parts_.course / std::max(perf_parts_.frames, 1),
              double(perf_parts_.signs) / std::max(perf_parts_.frames, 1), perf_parts_.moving / std::max(perf_parts_.frames, 1),
-             double(perf_parts_.moved) / std::max(perf_parts_.frames, 1), perf_parts_.present / std::max(perf_parts_.frames, 1));
+             double(perf_parts_.moved) / std::max(perf_parts_.frames, 1), perf_parts_.present / std::max(perf_parts_.frames, 1),
+             perf_parts_.wait / std::max(perf_parts_.frames, 1));
     perf_parts_ = {};
 }
 
