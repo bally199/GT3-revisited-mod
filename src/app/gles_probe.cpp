@@ -72,7 +72,7 @@ std::optional<bool> run_gles_probe(int argc, char** argv) {
     for (int i = 1; i + 1 < argc; ++i)
         if (std::strcmp(argv[i], "--probe-3d") == 0) {
 #if GT3R_GLES
-#ifdef SDL_PLATFORM_WINDOWS
+#if defined(SDL_PLATFORM_WINDOWS) && !GT3R_UWP
             // Either probe can load ANGLE (SDL falls back to EGL). Let missing DLL imports
             // like WakeByAddressSingle on Windows 7 fail without a dialog in this child.
             SetErrorMode(GetErrorMode() | SEM_FAILCRITICALERRORS);
