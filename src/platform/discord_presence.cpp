@@ -15,7 +15,9 @@
 #include <TargetConditionals.h>
 #endif
 
-#if defined(_WIN32)
+#if GT3R_UWP
+#define GT3R_DISCORD 0 // Xbox: no Discord app, registry or pipes
+#elif defined(_WIN32)
 #define GT3R_DISCORD 1
 #elif defined(__APPLE__) && !TARGET_OS_IPHONE
 #define GT3R_DISCORD 1

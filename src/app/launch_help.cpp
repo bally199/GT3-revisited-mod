@@ -149,7 +149,7 @@ void print_screens(bool player) {
 
 // Windows: a GUI program has no console of its own: write to the one it was started from, if any.
 void to_console() {
-#ifdef _WIN32
+#if defined(_WIN32) && !GT3R_UWP
     if (AttachConsole(ATTACH_PARENT_PROCESS)) {
         FILE* f = nullptr;
         freopen_s(&f, "CONOUT$", "w", stdout);

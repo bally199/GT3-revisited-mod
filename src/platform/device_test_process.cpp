@@ -53,7 +53,7 @@ std::string own_executable_path() {
 }
 
 bool device_test_available() {
-#if defined(SDL_PLATFORM_IOS)
+#if defined(SDL_PLATFORM_IOS) || GT3R_UWP // (no second copy of the game can be started)
     return false;
 #else
     return true;

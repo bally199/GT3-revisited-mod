@@ -236,6 +236,10 @@ if(GT3R_SHADER_MODS AND NOT TARGET gt3r_shader_mods)
   set(GLSLANG_TESTS OFF CACHE BOOL "" FORCE)
   set(GLSLANG_ENABLE_INSTALL OFF CACHE BOOL "" FORCE)
   set(BUILD_EXTERNAL OFF CACHE BOOL "" FORCE)
+  if(CMAKE_SYSTEM_NAME STREQUAL "WindowsStore")
+    # Store builds compile with /sdl, which makes glslang's strncpy an error.
+    add_compile_definitions(_CRT_SECURE_NO_WARNINGS)
+  endif()
   FetchContent_Declare(glslang
     GIT_REPOSITORY https://github.com/KhronosGroup/glslang.git
     GIT_TAG 16.6.0
