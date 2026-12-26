@@ -137,8 +137,13 @@ bool raw_open(const std::string& path) {
     std::wstring w(size_t(wn), L'\0');
     MultiByteToWideChar(CP_UTF8, 0, path.c_str(), -1, w.data(), wn);
     // Others may read it while the game runs (a text editor, a second copy of the game).
+#if GT3R_UWP // (Store apps have CreateFile2 alone)
+    g_file = CreateFile2(w.c_str(), GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                         CREATE_ALWAYS, nullptr);
+#else
     g_file = CreateFileW(w.c_str(), GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
                          CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+#endif
     return file_open();
 }
 void raw_close() {

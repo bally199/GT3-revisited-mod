@@ -300,8 +300,10 @@ void install_crash_handlers() {
 #ifdef SDL_PLATFORM_WINDOWS
     // The main thread keeps 64 KB of stack for the exception filter after a stack overflow, as
     // the alternate signal stack does elsewhere.
+#if !GT3R_UWP // (not for Store apps)
     ULONG guarantee = 64 * 1024;
     SetThreadStackGuarantee(&guarantee);
+#endif
     g_old_filter = SetUnhandledExceptionFilter(on_exception);
     std::signal(SIGABRT, on_abort);
 #elif GT3R_SWITCH
