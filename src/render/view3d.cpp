@@ -2933,6 +2933,7 @@ void View3D::encode(SDL_GPUCommandBuffer* cmd, SDL_GPURenderPass* pass, const Ma
                              !one_sample_pass_ && ctx_.sample_count() != SDL_GPU_SAMPLECOUNT_1;
         if (!bind(key)) return;
         use_mesh(v, false);
+        v.mesh->drawn = ctx_.frame_serial() + 1;
         // Zero-sampler, zero-UBO fast path (no_color_frag / alpha_zero_frag): skips all uniform/sampler work.
         if (key.alpha_zero || key.prepass || (key.depth_only && key.no_discard)) {
             const u32 first = v.mesh->index_offset + p.first_index;

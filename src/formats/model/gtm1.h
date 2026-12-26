@@ -505,6 +505,11 @@ public:
 
     // The nodes as drawn now: one mesh per node ("node<N>"), in model space.
     std::vector<scene::Mesh> meshes() const;
+    // One of them (nodes()[i]) in two steps, for a caller that keeps the meshes and builds a node again only when its
+    // draws are not the ones it was built from: what it draws now, and the mesh of that (into `mesh`, whose storage
+    // is used again; no primitives where it draws nothing). Any thread, while nothing changes this.
+    std::vector<Draw> draws(size_t i) const;
+    void build(size_t i, const std::vector<Draw>& draws, scene::Mesh& mesh) const;
     // Adds `base` to the parts' texture indices (their model's textures appended to others).
     void rebase_textures(int base);
     // The same nodes as data, at the animators' start values (throws FormatError for a draw two

@@ -2337,23 +2337,30 @@ void AnimatedNodes::update(float seconds) {
     }
 }
 
-std::vector<scene::Mesh> AnimatedNodes::meshes() const {
+std::vector<Draw> AnimatedNodes::draws(size_t i) const {
     RunParams r = run_;
     r.operands = &operands_;
+    try {
+        return g_.run(nodes_[i], r);
+    } catch (const FormatError&) {
+        return {}; // (a value its data does not cover, e.g. a chunk number past the table)
+    }
+}
+
+void AnimatedNodes::build(size_t i, const std::vector<Draw>& draws, scene::Mesh& mesh) const {
+    mesh.name = "node" + std::to_string(nodes_[i]);
+    mesh.node = int(nodes_[i]);
+    mesh.lod = run_.lod;
+    mesh.vertices.clear(), mesh.indices.clear(), mesh.primitives.clear();
+    for (const Draw& d : draws)
+        if (auto it = parts_.find(key(d)); it != parts_.end()) append_part(mesh, it->second, d.morph, d.matrix, d.has_matrix);
+}
+
+std::vector<scene::Mesh> AnimatedNodes::meshes() const {
     std::vector<scene::Mesh> out;
-    for (u32 n : nodes_) {
+    for (size_t i = 0; i < nodes_.size(); ++i) {
         scene::Mesh mesh;
-        mesh.name = "node" + std::to_string(n);
-        mesh.node = int(n);
-        mesh.lod = run_.lod;
-        std::vector<Draw> draws;
-        try {
-            draws = g_.run(n, r);
-        } catch (const FormatError&) {
-            continue; // (a value its data does not cover, e.g. a chunk number past the table)
-        }
-        for (const Draw& d : draws)
-            if (auto it = parts_.find(key(d)); it != parts_.end()) append_part(mesh, it->second, d.morph, d.matrix, d.has_matrix);
+        build(i, draws(i), mesh);
         if (!mesh.primitives.empty()) out.push_back(std::move(mesh));
     }
     return out;

@@ -1602,6 +1602,7 @@ private:
 #if GT3R_UWP || GT3R_SWITCH
         if (!photo_ && !export_) { // (a photo's and a video's renders each show their own moment whole)
             perf_parts_.signs += course_scene_ ? course_scene_->upload_animations(1.5) : 0;
+            if (course_scene_) perf_parts_.moving += course_scene_->moving_ms(), perf_parts_.moved += course_scene_->moving_built();
             perf_parts_.signs += wet_.clut_animations().upload_drawn(0.5) + billboards_.clut_animations().upload_drawn(0.5);
             return;
         }
@@ -1689,7 +1690,8 @@ private:
     // reflection map, the wet road's buffer, the glare and lamp glows (their rays).
     struct PerfParts {
         double env = 0, road = 0, glows = 0, clip = 0, course = 0, update = 0, present = 0;
-        int signs = 0; // animated textures recoloured
+        double moving = 0;        // of `course`: the moving scenery
+        int signs = 0, moved = 0; // animated textures recoloured, moving nodes built
         int frames = 0;
     } perf_parts_;
     // The wet road's buffer redrawn every other frame (the Xbox and the Switch; 64 x 128 texels, blurred),

@@ -4,6 +4,7 @@
 #include "render/deferred_uploads.h"
 #include "render/rt_bvh.h"
 
+#include <span>
 #include <algorithm>
 #include <cmath>
 #include <cstring>
@@ -27,7 +28,7 @@ ModelStats model_stats(const scene::Model& model, int lod) {
 namespace {
 
 // Meshes -> one vertex and one index list, per-mesh draw info; `lines`: wireframe edge lists.
-void assemble(const std::vector<scene::Mesh>& meshes, size_t texture_count, bool lines,
+void assemble(std::span<const scene::Mesh> meshes, size_t texture_count, bool lines,
               std::vector<scene::Vertex>& vertices, std::vector<u32>& indices, std::vector<GpuModel::MeshInfo>& out) {
     size_t total_verts = 0, total_idx = 0;
     for (const scene::Mesh& m : meshes) total_verts += m.vertices.size(), total_idx += m.indices.size();
@@ -523,6 +524,67 @@ bool GpuModel::update_geometry(const std::vector<scene::Mesh>& meshes) {
     if (ok && !same_indices) uploaded_indices_ = scratch_indices_;
     if (!ok) meshes_.clear(), node_start_.clear(), node_meshes_.clear(), uploaded_indices_.clear(), geometry_ = {};
     return ok;
+}
+
+void GpuModel::make_piece(const scene::Mesh& mesh, size_t texture_count, MeshPiece& piece) {
+    piece.vertices.clear(), piece.indices.clear(), piece.info.clear();
+    assemble({&mesh, 1}, texture_count, false, piece.vertices, piece.indices, piece.info);
+    piece.changed = true;
+}
+
+bool GpuModel::lay_pieces(const std::vector<const MeshPiece*>& pieces, Geometry& g, std::vector<MeshInfo>& meshes) {
+    size_t nv = 0, ni = 0;
+    bool moved = meshes.size() != pieces.size(); // a piece starts elsewhere than it did
+    for (size_t k = 0; k < pieces.size(); ++k) {
+        moved = moved || meshes[k].vertex_offset != s32(nv) || meshes[k].index_offset != u32(ni);
+        nv += pieces[k]->vertices.size(), ni += pieces[k]->indices.size();
+    }
+    moved = moved || g.vertices.size() != nv || g.indices.size() != ni || g.positions.size() != 3 * nv;
+    if (moved) g.vertices.resize(nv), g.indices.resize(ni), g.positions.resize(3 * nv), meshes.resize(pieces.size());
+    bool indices_changed = moved;
+    size_t v = 0, i = 0;
+    for (size_t k = 0; k < pieces.size(); ++k) {
+        const MeshPiece& p = *pieces[k];
+        if (moved || p.changed) {
+            std::copy(p.vertices.begin(), p.vertices.end(), g.vertices.begin() + std::ptrdiff_t(v));
+            float *x = g.positions.data() + v, *y = x + nv, *z = y + nv;
+            for (size_t n = 0; n < p.vertices.size(); ++n)
+                x[n] = p.vertices[n].pos[0], y[n] = p.vertices[n].pos[1], z[n] = p.vertices[n].pos[2];
+            const auto at = g.indices.begin() + std::ptrdiff_t(i);
+            if (indices_changed || !std::equal(p.indices.begin(), p.indices.end(), at)) {
+                std::copy(p.indices.begin(), p.indices.end(), at);
+                indices_changed = true;
+            }
+            const u64 drawn = meshes[k].drawn;
+            meshes[k] = p.info.front();
+            meshes[k].vertex_offset = s32(v), meshes[k].index_offset = u32(i), meshes[k].drawn = drawn;
+        }
+        v += p.vertices.size(), i += p.indices.size();
+    }
+    return indices_changed;
+}
+
+bool GpuModel::update_pieces(const std::vector<const MeshPiece*>& pieces) {
+    index_baked_ = index16_ = false; // (as update_geometry)
+    if (lay_pieces(pieces, geometry_, meshes_)) pieces_indices_sent_ = false;
+    index_nodes();
+    vertex_count_ = geometry_.vertices.size();
+    const u32 vsize = u32(geometry_.vertices.size() * sizeof(scene::Vertex));
+    const u32 isize = u32(geometry_.indices.size() * sizeof(u32));
+    if (vsize == 0 || isize == 0) return true;
+    bool vok = true, iok = true;
+    ensure_buffer(device_, SDL_GPU_BUFFERUSAGE_VERTEX, vertices_, vertex_capacity_, vsize, vok);
+    if (ensure_buffer(device_, SDL_GPU_BUFFERUSAGE_INDEX, indices_, index_capacity_, isize, iok))
+        pieces_indices_sent_ = false;
+    const Upload uploads[2] = {{vertices_, geometry_.vertices.data(), vsize}, {indices_, geometry_.indices.data(), isize}};
+    const bool ok = vok && iok && stage(uploads, pieces_indices_sent_ ? 1 : 2);
+    pieces_indices_sent_ = ok;
+    if (!ok) meshes_.clear(), node_start_.clear(), node_meshes_.clear(), geometry_ = {}; // (all laid out again next time)
+    return ok;
+}
+
+bool GpuModel::mesh_drawn(size_t index, u32 frames) const {
+    return index < meshes_.size() && meshes_[index].drawn != 0 && meshes_[index].drawn + frames > ctx_->frame_serial();
 }
 
 bool GpuModel::update_geometry_raw(const std::vector<scene::Vertex>& verts, const std::vector<u32>& indices,

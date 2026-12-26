@@ -339,6 +339,18 @@ TEST(gtm1_animated_nodes_synthetic) {
 
     an.update(0.6f); // flip-book phase 1.6 rounds to 2: wrapped back to chunk 0
     CHECK(an.operands().at(0xB5) == 0);
+    // A node at a time into a mesh used again: as meshes() makes them; its draws tell whether it moved.
+    scene::Mesh kept;
+    for (size_t i = 0; i < 2; ++i) {
+        an.build(i, an.draws(i), kept);
+        const scene::Mesh want = an.meshes()[i];
+        CHECK(kept.node == want.node && kept.name == want.name && kept.indices == want.indices);
+        CHECK(kept.primitives.size() == want.primitives.size() && kept.vertices.size() == want.vertices.size());
+        CHECK(std::memcmp(kept.vertices.data(), want.vertices.data(), want.vertices.size() * sizeof(scene::Vertex)) == 0);
+    }
+    const std::vector<gtm1::Draw> turned = an.draws(0), book = an.draws(1);
+    an.update(0.1f); // the flip-book still on its picture
+    CHECK(an.draws(0) != turned && an.draws(1) == book);
     an.reset();
     CHECK(an.operands().at(0xB5) == 0 && (vertex(an.meshes(), 0, 1) == std::array<float, 3>{1, 0, 0}));
 }

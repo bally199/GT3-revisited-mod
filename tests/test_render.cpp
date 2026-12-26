@@ -1043,3 +1043,61 @@ TEST(render_region_uv_border_and_anisotropy) {
     CHECK(std::strstr(render::shaders::model_frag_plain_msl, "gradient2d(") != nullptr);
     CHECK(std::strstr(render::shaders::model_frag_msl, "gradient2d(") != nullptr);
 }
+
+// The course's moving nodes, kept a mesh at a time: after any changes the buffers hold the meshes as laid out afresh.
+TEST(gpu_model_pieces_laid_as_afresh) {
+    auto mesh = [](int node, size_t quads, float at) {
+        scene::Mesh m;
+        m.node = node;
+        for (size_t q = 0; q < quads; ++q) {
+            const u32 b = u32(m.vertices.size());
+            for (int k = 0; k < 4; ++k) {
+                scene::Vertex v;
+                v.pos[0] = at + float(k & 1), v.pos[1] = float(q), v.pos[2] = float(k >> 1);
+                m.vertices.push_back(v);
+            }
+            for (u32 i : {0, 1, 2, 2, 1, 3}) m.indices.push_back(b + i);
+        }
+        if (quads) {
+            scene::Primitive p;
+            p.first_index = 0, p.index_count = u32(m.indices.size());
+            m.primitives.push_back(p);
+        }
+        return m;
+    };
+    using Model = render::GpuModel;
+    std::vector<Model::MeshPiece> pieces(4);
+    std::vector<const Model::MeshPiece*> list;
+    for (const Model::MeshPiece& p : pieces) list.push_back(&p);
+    Model::Geometry g;
+    std::vector<Model::MeshInfo> infos;
+    auto lay = [&] {
+        const std::vector<u32> before = g.indices;
+        const bool said = Model::lay_pieces(list, g, infos);
+        CHECK(said || before == g.indices);
+        Model::Geometry want;
+        std::vector<Model::MeshInfo> want_infos;
+        Model::lay_pieces(list, want, want_infos);
+        want.positions.clear(), want.fill_positions();
+        CHECK(g.indices == want.indices && g.positions == want.positions && infos.size() == want_infos.size());
+        CHECK(g.vertices.size() == want.vertices.size() &&
+              std::memcmp(g.vertices.data(), want.vertices.data(), want.vertices.size() * sizeof(scene::Vertex)) == 0);
+        for (size_t k = 0; k < infos.size(); ++k)
+            CHECK(infos[k].vertex_offset == want_infos[k].vertex_offset && infos[k].index_offset == want_infos[k].index_offset &&
+                  infos[k].node == want_infos[k].node && infos[k].center.x == want_infos[k].center.x &&
+                  infos[k].primitives.size() == want_infos[k].primitives.size());
+        for (Model::MeshPiece& p : pieces) p.changed = false;
+        return said;
+    };
+    for (size_t k = 0; k < 4; ++k) Model::make_piece(mesh(int(k), k + 1, 0), 0, pieces[k]);
+    CHECK(lay());
+    infos[2].drawn = 7;
+    Model::make_piece(mesh(2, 3, 5), 0, pieces[2]); // moved: the same indices
+    CHECK(!lay());
+    CHECK(infos[2].drawn == 7 && infos[2].center.x == 5.5f);
+    Model::make_piece(mesh(1, 6, 1), 0, pieces[1]); // another picture, larger: the ones after it move along
+    CHECK(lay());
+    Model::make_piece(mesh(0, 0, 0), 0, pieces[0]); // nothing drawn
+    CHECK(lay());
+    CHECK(infos[0].primitives.empty() && infos[1].vertex_offset == 0);
+}

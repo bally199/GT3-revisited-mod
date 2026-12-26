@@ -1,4 +1,6 @@
 #include "race/race_scene.h"
+
+#include "base/threads.h"
 #include "formats/model/build_cache.h"
 
 #include "base/log.h"
@@ -9,6 +11,7 @@
 #include "race/replay_cameras.h"
 
 #include <algorithm>
+#include <chrono>
 #include <cstring>
 #include <cmath>
 #include <cstdio>
@@ -260,6 +263,14 @@ void CourseScene::set_moving(Moving& m, render::GpuContext& ctx, const render::G
     m.nodes = std::move(nodes);
     m.gpu = std::make_unique<render::GpuModel>(ctx, *textures);
     m.gpu->keep_geometry();
+    m.built.clear(), m.pieces.clear();
+    for (size_t set = 0; set < m.nodes.size(); ++set)
+        for (size_t k = 0; k < m.nodes[set].nodes().size(); ++k) {
+            Moving::Built b;
+            b.set = set, b.node = k;
+            m.built.push_back(std::move(b));
+        }
+    for (const Moving::Built& b : m.built) m.pieces.push_back(&b.piece);
     size_t n = 0, parts = 0;
     for (const gtm1::AnimatedNodes& a : m.nodes) n += a.nodes().size(), parts += a.part_count();
     LOG_INFO("Course: %zu moving nodes, %zu parts", n, parts);
@@ -269,7 +280,7 @@ void CourseScene::restart_animations(float countdown) {
     cluts_.restart(countdown);
     for (Moving* m : {&scenery_moving_, &backdrop_moving_})
         for (gtm1::AnimatedNodes& a : m->nodes) a.reset();
-    moving_changed_ = true;
+    moving_changed_ = moving_all_ = true;
 }
 
 void CourseScene::animate(float seconds) {
@@ -293,32 +304,53 @@ void CourseScene::set_animation_state(const AnimationState& s) {
     for (Moving* m : {&scenery_moving_, &backdrop_moving_})
         for (gtm1::AnimatedNodes& a : m->nodes)
             if (i < s.nodes.size()) a.set_state(s.nodes[i++]);
-    moving_changed_ = true; // (the moving nodes' geometry built again at the next upload)
+    moving_changed_ = moving_all_ = true; // (the moving nodes' geometry built again at the next upload)
 }
 
 void CourseScene::upload_animations() {
     cluts_.upload();
-    upload_moving();
+    upload_moving(true);
 }
 
 int CourseScene::upload_animations(double budget_ms) {
     const int n = cluts_.upload_drawn(budget_ms);
-    upload_moving();
+    upload_moving(false);
     return n;
 }
 
-void CourseScene::upload_moving() {
+void CourseScene::upload_moving(bool all) {
+    moving_ms_ = 0, moving_built_ = 0;
     if (!moving_changed_) return;
-    moving_changed_ = false;
+    const auto t0 = std::chrono::steady_clock::now();
+    all = all || moving_all_;
+    moving_changed_ = moving_all_ = false;
+    ++moving_turn_;
     for (Moving* m : {&scenery_moving_, &backdrop_moving_}) {
         if (!m->gpu) continue;
-        std::vector<scene::Mesh> meshes;
-        for (const gtm1::AnimatedNodes& a : m->nodes) {
-            std::vector<scene::Mesh> part = a.meshes();
-            for (scene::Mesh& mesh : part) meshes.push_back(std::move(mesh));
+        // A node out of sight keeps the pose it had, and is moved on every 8th frame so that one that travels is still
+        // found when it comes into view (4 frames: as the textures, ClutAnimations::upload_drawn).
+        std::vector<size_t> due;
+        for (size_t k = 0; k < m->built.size(); ++k) {
+            m->built[k].piece.changed = false;
+            if (all || !m->built[k].made || m->gpu->mesh_drawn(k, 4) || (moving_turn_ + k) % 8 == 0) due.push_back(k);
         }
-        m->gpu->update_geometry(meshes);
+        const size_t textures = m->gpu->textures().size();
+        frame_parallel(due.size(), [&](size_t d) {
+            Moving::Built& b = m->built[due[d]];
+            const gtm1::AnimatedNodes& a = m->nodes[b.set];
+            std::vector<gtm1::Draw> draws = a.draws(b.node);
+            if (b.made && draws == b.draws) return; // (a flip-book between two pictures)
+            b.draws = std::move(draws), b.made = true;
+            a.build(b.node, b.draws, b.mesh);
+            render::GpuModel::make_piece(b.mesh, textures, b.piece);
+        });
+        int changed = 0;
+        for (const Moving::Built& b : m->built) changed += b.piece.changed;
+        moving_built_ += changed;
+        if (changed || m->resend) m->resend = !m->gpu->update_pieces(m->pieces);
+        moving_changed_ = moving_changed_ || m->resend;
     }
+    moving_ms_ = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
 }
 
 bool CourseScene::add_env_items(std::vector<render::DrawItem>& items, const render::Vec3& eye,

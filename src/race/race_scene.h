@@ -87,7 +87,11 @@ public:
     // Uploads what changed since the last call (once per drawn frame).
     void upload_animations();
     // Within about `budget_ms` for the recoloured textures (ClutAnimations::upload_drawn); returns how many.
+    // The moving nodes no view drew lately are built again only every few frames.
     int upload_animations(double budget_ms);
+    // The last upload's moving nodes: the milliseconds they took and how many were built again.
+    double moving_ms() const { return moving_ms_; }
+    int moving_built() const { return moving_built_; }
     // Their state (ours: photo mode draws them at other times, then puts this back).
     struct AnimationState {
         std::vector<ClutPlayer> cluts;
@@ -97,18 +101,34 @@ public:
     void set_animation_state(const AnimationState& s);
 
 private:
-    // Moving nodes, rebuilt every frame into a model sharing `textures`' textures.
+    // Moving nodes, rebuilt as they move into a model sharing `textures`' textures.
     struct Moving {
         std::vector<gtm1::AnimatedNodes> nodes;
+        // Each node as last built (the model's meshes, in this order).
+        struct Built {
+            size_t set = 0, node = 0; // nodes[set], its node number `node`
+            bool made = false;
+            std::vector<gtm1::Draw> draws; // what it was built from
+            scene::Mesh mesh;
+            render::GpuModel::MeshPiece piece;
+        };
+        std::vector<Built> built;
+        std::vector<const render::GpuModel::MeshPiece*> pieces;
+        bool resend = false; // the last upload failed
         std::unique_ptr<render::GpuModel> gpu;
     };
     void set_moving(Moving& m, render::GpuContext& ctx, const render::GpuModel* textures,
                     std::vector<gtm1::AnimatedNodes>&& nodes);
 
     ClutAnimations cluts_;
-    void upload_moving(); // the moving nodes where they stand now
+    // The moving nodes where they stand now; without `all`, those out of every view only in turn.
+    void upload_moving(bool all);
     Moving scenery_moving_, backdrop_moving_;
     bool moving_changed_ = true;
+    bool moving_all_ = true; // the next upload builds every node: they were put somewhere else, not moved on
+    u32 moving_turn_ = 0;
+    double moving_ms_ = 0;
+    int moving_built_ = 0;
     bool frame_alpha_ = false; // the scenery draws with the PS2's frame alpha (sheen masks)
     Occluder occluder_;
     std::unique_ptr<render::GpuModel> scenery_, line_, backdrop_, sky_, sky_low_;

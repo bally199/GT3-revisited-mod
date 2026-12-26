@@ -96,6 +96,7 @@ public:
         std::vector<Sphere> primitive_spheres; // parallel to `primitives`
         std::vector<u8> primitive_min_alpha;   // parallel to `primitives`: minimum vertex alpha byte (0..255)
         std::vector<u8> primitive_tex_min_alpha; // parallel to `primitives`: minimum texel alpha in uv_region (empty: use TextureInfo::min_alpha)
+        mutable u64 drawn = 0; // as TextureInfo::drawn, of the mesh
     };
     struct TextureInfo {
         SDL_GPUTexture* texture = nullptr;
@@ -150,6 +151,22 @@ public:
         meshes_[mesh_index].radius += pad;
         for (auto& s : meshes_[mesh_index].primitive_spheres) s.radius += pad;
     }
+    // Geometry kept a mesh at a time, for a model of which only some meshes change in a frame (the course's moving
+    // nodes): make_piece on any thread, then update_pieces with all of them, in order. What is not `changed` since the
+    // last update_pieces is not gone through again.
+    struct MeshPiece {
+        std::vector<scene::Vertex> vertices;
+        std::vector<u32> indices;
+        std::vector<MeshInfo> info; // (the one mesh's)
+        bool changed = false;
+    };
+    static void make_piece(const scene::Mesh& mesh, size_t texture_count, MeshPiece& piece);
+    bool update_pieces(const std::vector<const MeshPiece*>& pieces);
+    // Its CPU part: `pieces` one after another into `g` and `meshes` (as an earlier call left them). True when the
+    // indices are not what they were.
+    static bool lay_pieces(const std::vector<const MeshPiece*>& pieces, Geometry& g, std::vector<MeshInfo>& meshes);
+    // Whether mesh `index` was drawn in any view within the last `frames` presented frames.
+    bool mesh_drawn(size_t index, u32 frames) const;
     // The meshes of GTM1 node `node` (MeshInfo::node) as indices into meshes(), in model order
     // (DrawItem::nodes); empty when it has none.
     struct MeshRange {
@@ -217,6 +234,7 @@ private:
     SDL_GPUTransferBuffer* staging_ = nullptr;
     u32 staging_capacity_ = 0;
     std::vector<u32> uploaded_indices_; // update_geometry: the index buffer's contents
+    bool pieces_indices_sent_ = false;  // update_pieces: the index buffer holds geometry_'s
     bool keep_ = false;
     Geometry geometry_;
     // The ray tracing tree's build (rt_blas), shared with the worker building it.
