@@ -459,6 +459,12 @@ bool GpuModel::update_vertices(const std::vector<scene::Vertex>& all) {
     return stage(&u, 1);
 }
 
+bool GpuModel::texture_drawn(size_t index, u32 frames) const {
+    if (index >= textures().size()) return false;
+    const u64 at = textures()[index].drawn;
+    return at != 0 && at + frames > ctx_->frame_serial();
+}
+
 bool GpuModel::update_textures(const std::vector<TextureUpdate>& updates) {
     bool ok = true;
     Uploader up(device_);
@@ -469,8 +475,13 @@ bool GpuModel::update_textures(const std::vector<TextureUpdate>& updates) {
             continue;
         }
         if (!t->compressed && ctx_->take_texture(t->texture)) {
-            up.update_rgba(t->texture, t->width, t->height, u.rgba->data(), true, true, t->coverage_ref);
-            t->min_alpha = texture_min_alpha(u.rgba->data(), u.rgba->size());
+            if (u.levels && !t->coverage_ref && u.levels->size() + 1 == mip_levels(t->width, t->height)) {
+                up.update_levels(t->texture, t->width, t->height, u.rgba->data(), *u.levels);
+                t->min_alpha = u.min_alpha;
+            } else {
+                up.update_rgba(t->texture, t->width, t->height, u.rgba->data(), true, true, t->coverage_ref);
+                t->min_alpha = texture_min_alpha(u.rgba->data(), u.rgba->size());
+            }
             t->dynamic = true;
         } else if (SDL_GPUTexture* own = up.texture_rgba(t->width, t->height, u.rgba->data(), true, false, nullptr, t->coverage_ref)) {
             ctx_->release_texture(t->texture); // other models keep drawing the shared texels

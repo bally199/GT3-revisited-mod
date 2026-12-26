@@ -77,6 +77,7 @@ public:
         u32 palette[256] = {};  // RGBA8 of the static entries
         s32 source[256];        // animated entries: (animation << 16 | word), else -1
         std::vector<u32> rgba;  // the texels' colours now
+        bool stale = false;     // mark_changed: its colours have moved on since rgba was made
     };
     // The set from its data (what a file other than a Tex1 carries: docs/formats/gltf.md "Color
     // animations"), at the animations' reset state.
@@ -95,6 +96,12 @@ public:
     u32 min_alpha(u32 r) const;
     // Recolours the records whose animations changed colour since the last call; returns them.
     std::vector<u32> refresh();
+    // refresh() in two steps, for a caller that recolours only some of them now: marks the records whose
+    // animations changed colour since the last call (Record::stale, until recoloured) ...
+    void mark_changed();
+    // ... and brings record_list()[k] up to the colours of the last mark_changed (different records may
+    // be recoloured on different threads at once).
+    void recolour_record(size_t k);
     // Stops recolouring texture record `index` (a texture pack replaced it).
     void erase(u32 index);
 

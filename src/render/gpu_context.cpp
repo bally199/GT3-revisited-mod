@@ -1640,6 +1640,17 @@ void Uploader::update_rgba(SDL_GPUTexture* tex, u32 w, u32 h, const u32* rgba, b
     }
 }
 
+void Uploader::update_levels(SDL_GPUTexture* tex, u32 w, u32 h, const u32* rgba, const std::vector<std::vector<u32>>& levels) {
+    const size_t base_bytes = size_t(w) * h * 4;
+    flush_if_full(base_bytes + base_bytes / 3);
+    pending_.push_back({nullptr, tex, stage(rgba, u32(base_bytes)), u32(base_bytes), w, h, 0, true, false});
+    for (u32 i = 1; i <= levels.size(); ++i) {
+        w = std::max(1u, w / 2), h = std::max(1u, h / 2);
+        const u32 bytes = u32(size_t(w) * h * 4);
+        pending_.push_back({nullptr, tex, stage(levels[i - 1].data(), bytes), bytes, w, h, i, false, false});
+    }
+}
+
 bool Uploader::submit() {
     if (pending_.empty()) {
         const bool ok = !flush_failed_;

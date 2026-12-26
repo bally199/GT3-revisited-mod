@@ -955,7 +955,10 @@ void RaceScreen::render_drive(App& app, Ui& ui) {
     if (replaying_ || attract_ || demo_) app.request_half_rate(); // [video] replay_30fps
     // Once per frame; photo mode's renders upload their own times' (photo_animate), and its
     // finished photo draws nothing.
+    const Uint64 h_a0 = SDL_GetTicksNS();
     if (!(photo_ && photo_->still())) upload_course_animations();
+    perf_parts_.course += double(SDL_GetTicksNS() - h_a0) / 1e6;
+    perf_parts_.update += hitch::update_ms, perf_parts_.present += hitch::present_ms; // (present: the last frame's)
     // The game area (App::aspect): 640 x 360 at 16:9, 480 x 360 at 4:3 (GT3's 4:3 picture),
     // the window's shape with fill.
     const float W = ui.width(), H = ui.height();

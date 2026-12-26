@@ -237,22 +237,33 @@ void ClutTextures::recolour(Record& r) const {
     for (size_t k = 0; k < r.texels.size(); ++k) r.rgba[k] = pal[r.texels[k]];
 }
 
-std::vector<u32> ClutTextures::refresh() {
+void ClutTextures::mark_changed() {
     const std::vector<Tex1::ClutAnimation>& anims = player_.animations();
     std::vector<bool> changed(anims.size(), false);
     std::vector<u32> now;
+    bool any = false;
     for (size_t ai = 0; ai < anims.size(); ++ai) {
         now.resize(anims[ai].words);
         player_.colours(ai, now.data());
-        if (now != colours_[ai]) colours_[ai] = now, changed[ai] = true;
+        if (now != colours_[ai]) colours_[ai] = now, changed[ai] = any = true;
     }
+    if (!any) return;
+    for (Record& r : records_)
+        for (u32 i = 0; i < 256 && !r.stale; ++i) r.stale = r.source[i] >= 0 && changed[size_t(r.source[i] >> 16)];
+}
+
+void ClutTextures::recolour_record(size_t k) {
+    recolour(records_[k]);
+    records_[k].stale = false;
+}
+
+std::vector<u32> ClutTextures::refresh() {
+    mark_changed();
     std::vector<u32> out;
-    for (Record& r : records_) {
-        bool dirty = false;
-        for (u32 i = 0; i < 256 && !dirty; ++i) dirty = r.source[i] >= 0 && changed[size_t(r.source[i] >> 16)];
-        if (!dirty) continue;
-        recolour(r);
-        out.push_back(r.index);
+    for (size_t k = 0; k < records_.size(); ++k) {
+        if (!records_[k].stale) continue;
+        recolour_record(k);
+        out.push_back(records_[k].index);
     }
     return out;
 }

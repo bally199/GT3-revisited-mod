@@ -2958,6 +2958,7 @@ void View3D::encode(SDL_GPUCommandBuffer* cmd, SDL_GPURenderPass* pass, const Ma
         } else if (p.texture >= 0) {
             const GpuModel::TextureInfo& t = model->textures()[size_t(p.texture)];
             if (t.texture) {
+                t.drawn = ctx_.frame_serial() + 1;
                 sb = {t.texture, ctx_.sampler(t.clamp_u || (p.flags & scene::kClampU), t.clamp_v || (p.flags & scene::kClampV),
                                               t.no_mips)};
                 tex_w = std::max(t.width, 1u), tex_h = std::max(t.height, 1u);

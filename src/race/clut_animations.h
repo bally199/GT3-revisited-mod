@@ -24,6 +24,11 @@ public:
     void animate(float seconds);
     // Uploads the textures recoloured since the last call.
     void upload();
+    // The same for the processors of the Xbox and the Switch: only the textures a draw has used in the last frames (the
+    // others keep their old colours until they are seen again), recoloured on every core that helps, for about
+    // `budget_ms`; the rest wait for the next frames, each in its turn. Special Stage Route 5's signs fade all the time:
+    // every one of them made anew with its mipmaps every frame, seen or not, took most of the frame. Returns how many.
+    int upload_drawn(double budget_ms);
     // Every animation's state (ours: photo mode puts it back after drawing other times; the next
     // upload() recolours what differs).
     std::vector<ClutPlayer> state() const;
@@ -35,6 +40,15 @@ private:
         std::vector<gtm1::ClutSet> sets;
     };
     std::vector<Model> models_;
+    size_t turn_ = 0; // upload_drawn: the record (counted over every set) to start from
+    struct Work {
+        gtm1::ClutSet* set = nullptr;
+        render::GpuModel* gpu = nullptr;
+        size_t record = 0, place = 0;
+        std::vector<std::vector<u32>> levels;
+        u8 min_alpha = 0;
+    };
+    std::vector<Work> work_; // (kept: its vectors)
 };
 
 } // namespace gt3r::race

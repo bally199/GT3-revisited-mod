@@ -298,6 +298,16 @@ void CourseScene::set_animation_state(const AnimationState& s) {
 
 void CourseScene::upload_animations() {
     cluts_.upload();
+    upload_moving();
+}
+
+int CourseScene::upload_animations(double budget_ms) {
+    const int n = cluts_.upload_drawn(budget_ms);
+    upload_moving();
+    return n;
+}
+
+void CourseScene::upload_moving() {
     if (!moving_changed_) return;
     moving_changed_ = false;
     for (Moving* m : {&scenery_moving_, &backdrop_moving_}) {

@@ -1766,6 +1766,7 @@ SDL_AppResult App::iterate() {
         else if (top) top->update(*this, dt);
     }
     Uint64 h_u1 = SDL_GetTicksNS();
+    hitch::update_ms = double(h_u1 - h_u0) / 1e6;
     apply_screen_changes();
     if (screens_.empty()) quit_ = true;
 
@@ -1882,6 +1883,7 @@ SDL_AppResult App::iterate() {
     if (++presented == 1 || presented == 300) LOG_INFO("Frame %d presented", presented);
 #endif
     const double present_ms = double(SDL_GetTicksNS() - present_start) / 1e6;
+    hitch::present_ms = present_ms;
     if (device_runner_) device_test_frame(double(present_start - now) / 1e6, double(gpu_done - present_start) / 1e6);
     device_test_scale(frame_s * 1000.0, present_ms);
     if (device_testing() && device_test_stop_) quit_ = true; // (shutdown tells the game it was stopped)

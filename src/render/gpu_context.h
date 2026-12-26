@@ -616,6 +616,7 @@ u32 mip_levels(u32 w, u32 h);
 // The next mip level of RGBA8 texels: max(1, w / 2) x max(1, h / 2), each texel the rounded
 // mean of its 2 x 2 block (what a linear blit of the level above gives).
 std::vector<u32> half_size(const u32* rgba, u32 w, u32 h);
+void half_size_into(const u32* rgba, u32 w, u32 h, std::vector<u32>& out); // (into a vector kept for it)
 
 // GPU work submitted since the last presented frame. With a window, SDL's Vulkan backend
 // recycles finished command buffers (their fences, transfer buffers and the resources released
@@ -673,6 +674,9 @@ public:
     // still drawing keep the old texels.
     void update_rgba(SDL_GPUTexture* texture, u32 width, u32 height, const u32* rgba, bool mipmaps, bool cycle,
                      u8 coverage_ref = 0);
+    // The same with the levels below the first already made (half_size, each from the one above).
+    void update_levels(SDL_GPUTexture* texture, u32 width, u32 height, const u32* rgba,
+                       const std::vector<std::vector<u32>>& levels);
     bool submit();
 
 private:

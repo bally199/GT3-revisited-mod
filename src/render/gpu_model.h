@@ -49,7 +49,13 @@ public:
     struct TextureUpdate {
         size_t index = 0;
         const std::vector<u32>* rgba = nullptr;
+        // The mip levels below it (half_size, each from the one above) and the smallest alpha, where the caller has made
+        // them already (on another thread); else null and made here.
+        const std::vector<std::vector<u32>>* levels = nullptr;
+        u8 min_alpha = 0; // (with `levels`)
     };
+    // Whether a draw sampled texture `index` within the last `frames` presented frames.
+    bool texture_drawn(size_t index, u32 frames) const;
     bool update_textures(const std::vector<TextureUpdate>& updates);
     // Replaces the geometry: the meshes and the vertex and index buffers (grown when needed);
     // no wireframe lines. E.g. the course's animated nodes, every frame.
@@ -100,6 +106,7 @@ public:
         bool dynamic = false;    // modified via update_textures() (CLUT animation)
         u32 width = 0, height = 0;
         u8 min_alpha = 0;        // minimum texel alpha byte (0..255; 255 when fully opaque)
+        mutable u64 drawn = 0;   // GpuContext::frame_serial() + 1 at the last draw with it (0: none)
     };
 
     // A model made ready for the GPU off its thread (prepare): its buffers' contents and its textures' levels, so that

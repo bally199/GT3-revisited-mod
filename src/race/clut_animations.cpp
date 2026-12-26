@@ -1,5 +1,12 @@
 #include "race/clut_animations.h"
 
+#include "base/threads.h"
+#include "render/gpu_context.h"
+
+#include <SDL3/SDL_timer.h>
+
+#include <algorithm>
+
 namespace gt3r::race {
 
 void ClutAnimations::add(render::GpuModel* model, std::vector<gtm1::ClutSet>&& sets) {
@@ -40,6 +47,56 @@ void ClutAnimations::upload() {
             for (u32 r : s.textures.refresh()) updates.push_back({size_t(s.first) + r, s.textures.rgba(r)});
         if (!updates.empty()) m.gpu->update_textures(updates);
     }
+}
+
+int ClutAnimations::upload_drawn(double budget_ms) {
+    const Uint64 t0 = SDL_GetTicksNS();
+    // The stale records that are in sight, in the order of their turns.
+    size_t n = 0, place = 0;
+    for (Model& m : models_)
+        for (gtm1::ClutSet& s : m.sets) {
+            s.textures.mark_changed();
+            const std::vector<ClutTextures::Record>& records = s.textures.record_list();
+            for (size_t k = 0; k < records.size(); ++k, ++place) {
+                // (4 frames: the reflection map's faces and the wet road's buffer are not redrawn every frame)
+                if (!records[k].stale || !m.gpu->texture_drawn(size_t(s.first) + records[k].index, 4)) continue;
+                if (n == work_.size()) work_.emplace_back();
+                Work& w = work_[n++];
+                w.set = &s, w.gpu = m.gpu, w.record = k, w.place = place;
+            }
+        }
+    if (n == 0) return 0;
+    const auto first = std::partition_point(work_.begin(), work_.begin() + std::ptrdiff_t(n), [&](const Work& w) { return w.place < turn_; });
+    std::rotate(work_.begin(), first, work_.begin() + std::ptrdiff_t(n));
+    constexpr size_t kBatch = 6;
+    size_t done = 0;
+    while (done < n) {
+        const size_t count = std::min(kBatch, n - done);
+        frame_parallel(count, [&](size_t i) {
+            Work& w = work_[done + i];
+            w.set->textures.recolour_record(w.record);
+            const ClutTextures::Record& r = w.set->textures.record_list()[w.record];
+            u32 lw = r.width, lh = r.height;
+            w.levels.resize(render::mip_levels(lw, lh) - 1);
+            const u32* above = r.rgba.data();
+            for (std::vector<u32>& level : w.levels) {
+                render::half_size_into(above, lw, lh, level);
+                lw = std::max(1u, lw / 2), lh = std::max(1u, lh / 2), above = level.data();
+            }
+            u32 lo = 0xFFFFFFFFu;
+            for (u32 c : r.rgba) lo = std::min(lo, c); // (alpha is the top byte)
+            w.min_alpha = u8(lo >> 24);
+        });
+        for (size_t i = done; i < done + count; ++i) {
+            const Work& w = work_[i];
+            const ClutTextures::Record& r = w.set->textures.record_list()[w.record];
+            w.gpu->update_textures({{size_t(w.set->first) + r.index, &r.rgba, &w.levels, w.min_alpha}});
+        }
+        done += count;
+        turn_ = work_[done - 1].place + 1;
+        if (double(SDL_GetTicksNS() - t0) / 1e6 >= budget_ms) break;
+    }
+    return int(done);
 }
 
 } // namespace gt3r::race

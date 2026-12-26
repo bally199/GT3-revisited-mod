@@ -172,6 +172,27 @@ TEST(clut_textures_synthetic) {
     CHECK((*ct.rgba(0))[0] == clut_rgba(0x80000000u, 0));
 }
 
+// refresh() in its two steps: a record left for later keeps its old texels, stays marked over more changes, and is then
+// brought to the newest colours at once.
+TEST(clut_textures_mark_then_recolour) {
+    Bytes d = synthetic_set();
+    ClutTextures a(d), b(d);
+    CHECK(a.record_list().size() == 1);
+    a.mark_changed();
+    CHECK(!a.record_list()[0].stale);
+    const std::vector<u32> before = *a.rgba(0);
+    for (float s : {0.3f, 0.4f}) {
+        a.player().update(s), b.player().update(s);
+        a.mark_changed(), b.refresh();
+        CHECK(a.record_list()[0].stale && *a.rgba(0) == before);
+    }
+    a.mark_changed(); // (nothing new: still marked)
+    CHECK(a.record_list()[0].stale);
+    a.recolour_record(0);
+    CHECK(!a.record_list()[0].stale && *a.rgba(0) == *b.rgba(0) && *a.rgba(0) != before);
+    CHECK(a.refresh().empty());
+}
+
 TEST(clut_animation_bad_table_ignored) {
     Bytes d = synthetic_set();
     put32(d, 0xAC, 0x1F8); // frame table runs past the set

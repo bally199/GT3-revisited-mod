@@ -86,6 +86,8 @@ public:
     void animate(float seconds);
     // Uploads what changed since the last call (once per drawn frame).
     void upload_animations();
+    // Within about `budget_ms` for the recoloured textures (ClutAnimations::upload_drawn); returns how many.
+    int upload_animations(double budget_ms);
     // Their state (ours: photo mode draws them at other times, then puts this back).
     struct AnimationState {
         std::vector<ClutPlayer> cluts;
@@ -104,6 +106,7 @@ private:
                     std::vector<gtm1::AnimatedNodes>&& nodes);
 
     ClutAnimations cluts_;
+    void upload_moving(); // the moving nodes where they stand now
     Moving scenery_moving_, backdrop_moving_;
     bool moving_changed_ = true;
     bool frame_alpha_ = false; // the scenery draws with the PS2's frame alpha (sheen masks)
