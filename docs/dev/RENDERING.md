@@ -6,6 +6,24 @@ get it through our own implementation of the SDL_GPU calls we use on OpenGL ES
 3.0 ([OpenGL ES](#opengl-es)). The 2D UI (`Ui`, `SDL_Renderer`) keeps working
 unchanged on top of it.
 
+## Checking the GPU without a disc
+
+`GT3R_TEST_GPU=1 build/gt3r_tests render_gpu_cinema_spray` draws a procedural model with
+Full lighting in a hidden window. It compares the dry picture with one showing spray at
+native resolution and at 200%. Use `GT3R_TEST_GPU=debug` with the bundled SDL for SDL's
+GPU checks. On a Linux machine with Mesa's software Vulkan driver and the Khronos
+validation layers installed, the same test runs under Xvfb.
+
+```bash
+GT3R_TEST_GPU=debug SDL_ASSERT=abort SDL_GPU_DRIVER=vulkan \
+  VK_INSTANCE_LAYERS=VK_LAYER_KHRONOS_validation \
+  VK_LAYER_ENABLES=VK_VALIDATION_FEATURE_ENABLE_SYNCHRONIZATION_VALIDATION_EXT \
+  xvfb-run -a build/gt3r_tests render_gpu_cinema_spray
+```
+
+Check the output for validation errors as well as the test result. The Vulkan layer can
+report an invalid binding or missing barrier even when the driver finishes the frame.
+
 ## Frame structure
 
 ```
@@ -55,7 +73,7 @@ renderer then composites the view as an ordinary texture
   matches one drawn to the window exactly. Screenshots are read before the pass, so they keep
   GT3's colours (`GT3R_SHOT_GAMMA=1`: after it, as shown). There is none in VR (the canvases go to the headset as they are) or without the 3D
   renderer.
-- The dynamic scale allocates nothing: the targets are sized for its ceiling
+- The main view's targets are sized for the dynamic scale's ceiling
   (`GpuContext::render_ceiling`) and each frame draws its picture into their
   top-left corner (viewport and scissor), which the 2D renderer upscales with a
   source rectangle half a texel short of the unused part. The post passes map
@@ -65,13 +83,22 @@ renderer then composites the view as an ordinary texture
   target for every frame in flight); with the fixed size, 15 steps in one race
   had a worst frame of 29 ms. `GT3R_DYN_CYCLE=<seconds>` sweeps the scale from
   its ceiling to 50% and back (also in `--shot` runs) for checking.
+- A view allocated above 100% reuses its color and depth targets across frames. Its optional
+  lighting and post-processing passes (`CinemaPass`) follow the same rule, including their
+  half-resolution targets. This keeps SDL from allocating another set for each frame in flight.
+  The rule follows the allocation even when dynamic resolution drops below 100%. Native, smaller
+  and fixed-size views still allow cycling when overwriting a target. A pass that loads the
+  previous contents always keeps the same texture.
 - Photo mode's motion blur (ours; RACE.md "Pause"): `DrawOptions::accumulate` = Add lays the
   finished picture over a running mean at 1 / k (the k-th since `View3D::reset_accumulation`;
   `encode_resample` into a target-sized texture of `GpuContext::accum_format`: RGBA16F where the
-  device renders to it, the colour format otherwise, and on OpenGL ES only with
+  device renders to it, the color format otherwise, and on OpenGL ES only with
   `EXT_color_buffer_half_float` or `EXT_color_buffer_float`), then copies the mean into the
   picture that is shown. Show copies the kept mean again without drawing the scene (a new size
   starts a new mean). The mean is never cycled; its passes are single-sample, without depth.
+  In an RGBA16F target the mean is kept in linear light: each picture is decoded from the sRGB
+  curve as it joins and the mean encoded again as it is shown (`View3D::accum_linear`); an 8-bit
+  target averages the encoded values.
 
 **SDL version:** this needs SDL ≥ 3.4 (`SDL_CreateGPURenderer`, wrapping GPU
 textures). The code compiles against 3.2 (guarded by
@@ -104,23 +131,29 @@ game with a message.
 | `config.ini [video]` | Command line | Default | Effect |
 |---|---|---|---|
 | `gpu` | `--no-gpu`, `--gles`, `--gles-driver` | auto | Settings → Display → 3D renderer. `auto`: SDL_GPU, then OpenGL ES where built in (Windows, Linux); `gles`: OpenGL ES first; `gles_driver`: OpenGL ES first, on Windows the driver's rather than ANGLE; `0`: 2D only. Takes effect after a restart |
-| `msaa` | `--msaa N` | 4 (desktop), 2 (Android: phones, tablets, Quest) | 1/2/4/8, the nearest the device offers: a missing 2x becomes 4x (Mali GPUs offer 1x, 4x and 8x only; on a Galaxy A15 4x cost about 5 points of dynamic resolution), other missing levels the next lower. Phones default to 2x: on a Moto G Power 2024 (Trial Mountain, 6 cars, fixed 60% scale) 4x cost about 19% of the frame and 2x about 3% vs off, and with 4x dynamic resolution sat at its 50% floor. See `platform::default_msaa` |
+| `msaa` | `--msaa N` | auto: the benchmark's, else 4 (desktop), 2 (Android: phones, tablets, Quest) | auto/1/2/4/8, the nearest the device offers: a missing 2x becomes 4x (Mali GPUs offer 1x, 4x and 8x only; on a Galaxy A15 4x cost about 5 points of dynamic resolution), other missing levels the next lower. Phones default to 2x: on a Moto G Power 2024 (Trial Mountain, 6 cars, fixed 60% scale) 4x cost about 19% of the frame and 2x about 3% vs off, and with 4x dynamic resolution sat at its 50% floor. See `platform::default_msaa` |
 | `vsync` | | 1 | Present with vsync |
 | `aspect` | | 16:9 | Settings → Display → Aspect ratio: the game area of the game's own screens (`Screen::follows_aspect`: its menus, races, movies), 360 UI units tall and 640 (`16:9`), 480 (`4:3`) or the window's shape (`fill`, 480 to 1440 wide) across, letterboxed into the window (`App::layout_ui`, `platform::game_width`). Our own screens keep the 640×360 space or the whole window. 3D views are Hor+ (the vertical FOV is fixed). The race HUD keeps GT3's 640×448 layout in the middle and pushes the elements GT3 pushes in its 16:9 option to the game area's sides: 106.667 frame units on 16:9, more with `fill`, none at 4:3 (GT3's 4:3 layout). Always 16:9 in VR, where Settings has no such row |
 | `gamma` | | 1 | Settings → Display → Gamma, 0.50..2.00 in steps of 0.05 (`render::parse_gamma` clamps the file's value): the whole picture through `out = in ^ (1 / gamma)`, higher brighter ("Frame structure"). 1 removes the key, and Settings shows a "Reset gamma to 1.00" row while it is not 1. The pass costs a window-sized target (SDL keeps one per frame in flight) and a full-window draw a frame |
-| `limit_60fps` | | off | `on` (Settings → Display → Limit to 60 fps): on 120 Hz and faster displays draw every Nth refresh (120 Hz → 60 fps, 144 → 72) through SDL's main loop rate (`App::apply_frame_limit`; not in VR, where the headset paces the frames); off: every refresh |
+| `limit_60fps` | | on (Android phones, tablets), off elsewhere | `on` (Settings → Display → Limit to 60 fps): on 120 Hz and faster displays draw every Nth refresh (120 Hz → 60 fps, 144 → 72) through SDL's main loop rate (`App::apply_frame_limit`; not in VR, where the headset paces the frames); off: every refresh. On Android it also asks for the display's 60 Hz mode (`on`; every Nth refresh if it has none) or its fastest (`off`): `platform::prefer_refresh_rate`, `App::follow_refresh_rate` |
+| `thermal` | | auto | `auto` or `off` on Android phones and tablets (Settings → Display → Thermal control). See [Thermal control](#thermal-control). |
 | `show_fps` | | off | `on` (Settings → Display → FPS counter): the frames drawn per second, averaged over about half a second, at the top left of the window over everything; on our own screens (`Screen::adaptive_ui`), whose header runs along the top, at the bottom right (`App::draw_fps`). In the safe area on phones, on the virtual screen in VR |
-| `full_car_detail` | | on (desktop), off (Android, iOS) | Settings → Display → Always show full car detail: every car at LOD 0 at any distance (`race::car_lod`, `App::full_car_detail`); off: GT3's LODs by distance. On a Galaxy A15 (Trial Mountain, 6 cars) on drew 32% more triangles and 25% more draw calls: +1.4 ms a frame at a fixed 70% scale with `gpusync=1` (+0.7 ms of it CPU), and in normal play about 1.5 points less dynamic resolution at the same 45 fps |
+| `car_detail` | | auto: the benchmark's, else full (desktop), high (Android, iOS) | Settings → Display → Car detail in races (`App::car_detail`, `render::car_detail_setting`; without it, an earlier `full_car_detail = on` reads as full, `off` as original): `original` the LODs by size on screen (`race::car_lod`); `high` LOD 0 for more cars than GT3's rule gives it while the frame rate holds ([Automatic car detail](#automatic-car-detail)); `full` every car at LOD 0 in every view, the mirrors and the wet road's reflection too. On a Galaxy A15 (Trial Mountain, 6 cars) every car at LOD 0 drew 32% more triangles and 25% more draw calls: +1.4 ms a frame at a fixed 70% scale with `gpusync=1` (+0.7 ms of it CPU) |
 | `showroom_wheels` | | on (desktop), off (Android, iOS) | Settings → Display → Showroom wheels in races: race cars' LOD 0 wheels are the menus' (`menu/cars` rim and 256x128 tyre texture, a fitted wheel's `menu/wheel/<label>`, 30-segment tyres; `CarModelOptions::showroom_car`, `App::showroom_wheels`); a spinning rim is blurred by turned copies of itself (`DrawItem::spin_turn`, [RACE](RACE.md)); off: GT3's race wheels. About 5,200 more triangles a car at LOD 0 (median rim 1,413 triangles against 112), more while the rims spin (a six-car grid at Trial Mountain, 2560x1440: 96K to 400K triangles, about 0.4 ms of GPU and 0.3 ms of CPU a frame on an M4 Pro), and each car reads its `menu/cars` file when the race loads |
+| `car_reflections` | | auto | Settings → Display → Car reflections (`App::car_reflections_on`). Automatic follows this GPU's benchmark and otherwise defaults to On. Off substitutes a sky and ground gradient for the race's live scenery map. The reflection method stays independent. The display log and replay benchmark report the effective setting. |
+| `car_reflection_method` | | auto | Settings → Display → Car reflection method (`App::car_reflections`, `render::car_reflections_setting`, render/car_reflections.h): how the cars' reflection passes are weighted by the frame alpha the passes under them wrote. `pixel`: per pixel (`CarModelOptions::frame_alpha_reflection`), the full 0x80 in a stencil bit (`PipelineKey::stencil`); the GPU context is created with a depth-stencil format (`GpuOptions::stencil`, D32S8 or D24S8; not on OpenGL ES, where it is drawn per triangle). `triangle`: the decoder's per-triangle estimate (`gtm1::Options::weighted_reflection` alone), no stencil. `auto`: pixel on computers, triangle on phones and tablets. Per pixel cost about 0.1 to 0.5 ms of GPU time a frame on an M1 Max. Cars take it as they load (a race's as it starts, the GT mode menus' cars as they are next shown); the stencil is chosen at the start, so pixel from a start without one shows "after a restart" |
+| `scenery_sort` | | auto | Settings → Display → Scenery draw order (`App::scenery_sort`, `render::scenery_sort_setting`, `GpuContext::scenery_sort`): `on` (Grouped) draws each run of solid scenery in the color pass grouped, its surfaces without cutouts first, then by model, pipeline and texture (`View3D::encode`); `off` (Game's order) draws it in the model's order, so distant surfaces at equal depth resolve as the game draws them. `auto`: on for phones and tablets, off on computers. On a Galaxy A15 (Mali-G57) it saved up to about 1.7 ms of a 36 ms frame on the heaviest courses and nothing measurable on the others; Adreno GPUs, whose early depth test (LRZ) depends on solid surfaces coming first, gain more. Taken from the next frame |
 | `sharp_menu_models` | | on | Settings → Display → Sharp cars and prizes in menus: the menus' 3D models at the screen's resolution over the 640 x 448 art (`menu::MenuCanvas`, `App::menu_model_size`); off: drawn into the page like the art. Phones and tablets keep models with depth of field (license cards, trophies) in the page: their passes at screen resolution take a whole frame |
 | `heat_haze` | | off | `on` (Settings → Display → Heat haze in replays): the replays' heat haze lenses (`race::HeatHaze`, `DrawOptions::haze`; [RACE](RACE.md#passes-after-the-3d-picture)). Off by default: in a sharp picture the lenses, sliding across panning shots and jumping where they wrap, read as jitter rather than GT3's soft shimmer |
 | `replay_vignette` | | on | `off` (Settings → Display → Vignette in replays): no replay vignette (`RaceScreen::add_screen_passes`, `DrawOptions::vignette`; [RACE](RACE.md#passes-after-the-3d-picture)) |
 | `replay_trail` | | on | `off` (Settings → Display → Motion trail in replays): no trail in replay view mode 1 (`DrawOptions::trail` stays 0; presentation §G16) |
 | `depth_of_field` | | off (phones, tablets), high (desktop) | `off`, `standard` or `high` (Settings → Display → Depth of field in replays, `App::depth_of_field`). `standard` builds GT3's own small pictures at any size (`DrawOptions::DepthOfField::pyramid`), `high` builds them at the picture's own resolution above 448 lines. A Moto G Power 2024 on a Super Speedway replay: off 40.4 fps, standard 28.2, high 16.3. At 900 lines the two look alike at normal size (0.5 to 1.5% of pixels more than 8 levels apart); at 1440 lines `standard` shows blocky |
+| `weather_effects` | | auto | Settings → Display → Weather effects: how much of a mod course's `[weather]` (MODDING.md "Weather"; `race/weather.h`, [RACE](RACE.md#weather)) the race shows, from the next race. `full`: up to 4,000 rain streaks a view at `rain = heavy`; `reduced`: up to 2,400; `off`: no rain, no flashes, no darkness, no weather sounds. `auto`: full on computers, reduced on phones and tablets (`render::weather_effects_level`). The streaks are one item a view, its quads written on the CPU each frame (36 bytes a vertex: 576 KB a view at full, 346 KB at reduced) and drawn after the scene with its depth, alpha-blended without depth writes; the darkness and the flash are two or three screen-sized quads in the overlay. A course without `[weather]` draws nothing more |
 | `gpu_debug` | | 0 | Backend validation layers (OpenGL ES: GL error checks kept) |
 | `anisotropy` | | 4 | 1 (off), 2, 4, 8 or 16: the mipmapped samplers' anisotropy (not the `no_mips` ones). A GPU without anisotropic filtering gets none (`GpuContext::anisotropy_supported`; OpenGL ES: without `GL_EXT_texture_filter_anisotropic`), and OpenGL ES caps it at the context's limit (`GpuContext::sampler_anisotropy`) |
-| `render_scale` | `--render-scale X` | auto | 0.5..4.0: 3D views render at this fraction of their on-screen pixel size and are scaled (linear) when composited; UI and HUD stay native. `auto` = 1.0 on desktop; on Android/iOS about 900 lines of the 16:9 game area (e.g. 0.63 on a 2560×1600 tablet, 0.70 on a 2856×1280 phone). Above 1 (supersampling) within `platform::supersample_limit`: 16384 pixels a side per view, the largest 2D texture SDL_GPU assumes (400% up to 4096 pixels across, 320% of 5120×2880); no memory cap, and like any 3D resolution it costs frame rate unless dynamic resolution is on. Supersampled targets are not cycled: SDL keeps a cycled target once per frame in flight, and 400% of 3840×2160 with 4x MSAA then took over 20 GB, which SDL's Vulkan backend put in system memory (it only warns, once per device) on a 10 GB RTX 3080: about a frame a second. Uncycled (about 5 GB), the 3080 draws it in 29.9 ms a frame, 10.3 ms with MSAA off; an M4 Pro draws 400% of 2560×1440 at 48–55 fps (42–46 cycled). A picture over twice the on-screen size is halved first by a linear `SDL_BlitGPUTexture` (each pixel a 2×2 mean), so the composite's linear filter misses no texel. A view whose supersampled targets cannot be created steps down to 75% of that size per failed frame, at most to native. See `src/platform/render_scale.*` |
-| `dynamic_resolution` | | on (phones, tablets), off (desktop) | Settings → Display → Dynamic resolution: `render_scale` becomes the ceiling (with `auto`, the screen's full resolution up to 1440 lines of the 16:9 game area, `platform::dynamic_ceiling`; it starts at the fixed `auto` size, or with `auto` where the last race's scale ended, `[video] dynamic_start`, saved when a race ends and when the app goes to the background and cleared when 3D resolution or dynamic resolution change; a manual 3D resolution always starts at its own value) and `render::DynamicScale` lowers the 3D scale in 5% steps (to 0.5) when frames miss the target while waiting on the GPU, and steps back up when they keep it. Target: 60 fps, or the first whole number of refreshes at or above 1/60 s with vsync (45 fps on 90 Hz). Judged each second; the 5 s after a load or pause are skipped. Calm on purpose (each change is a visible twitch, each missed refresh a judder): it steps down when frames keep missing a refresh (3 in a second) or are slow on average, skips the second after a step down, and steps up only after 5 s without a miss; a step up that misses is undone and not retried for 1, then 2, then 3 minutes. Off for `--shot`, `--render-scale` and VR. A Galaxy A15 on Tokyo R246 (6 cars): 50–75%, 42–49 fps |
+| `texture_compression` | | off | Settings → Display → Texture compression (`App::texture_compression`): `GpuModel` textures of 512 x 512 and up, with mipmaps, sides in fours and every texel opaque, are encoded on the CPU (`render/block_compress.*`) as the first of BC7, ASTC 4x4 and BC3 the device offers and draws right. Offered is not enough: the first time the setting is on, `GpuContext::check_block_format` uploads a picture of known texels as a model's texture is, draws every mip level (`texture_check.frag`), reads it back and compares; a format drawn wrong is passed over for the next, and with none left textures stay uncompressed. The log has each result (`Texture compression: BC7 checked, off by 9 at most`). `GT3R_TEXTURE_FORMAT=BC7`, `ASTC 4x4` or `BC3` allows only that one (testing). Pictures with alpha below 255 stay RGBA8: cut-outs and reflectivity are compared with exact values, which a block of clear and solid texels does not keep |
+| `render_scale` | `--render-scale X` | auto | 0.5..4.0: 3D views render at this fraction of their on-screen pixel size and are scaled (linear) when composited; UI and HUD stay native. After [calibration](#device-test), `auto` starts at the measured pixel count. Otherwise it starts at 1.0 on desktop and on Android/iOS at about 900 lines of the 16:9 game area (e.g. 0.63 on a 2560×1600 tablet, 0.70 on a 2856×1280 phone). Above 1 (supersampling) within `platform::supersample_limit`: 16384 pixels a side per view, the largest 2D texture SDL_GPU assumes (400% up to 4096 pixels across, 320% of 5120×2880); no memory cap, and like any 3D resolution it costs frame rate unless dynamic resolution is on. Supersampled targets are not cycled: SDL keeps a cycled target once per frame in flight, and 400% of 3840×2160 with 4x MSAA then took over 20 GB, which SDL's Vulkan backend put in system memory (it only warns, once per device) on a 10 GB RTX 3080: about a frame a second. Uncycled (about 5 GB), the 3080 draws it in 29.9 ms a frame, 10.3 ms with MSAA off; an M4 Pro draws 400% of 2560×1440 at 48–55 fps (42–46 cycled). A picture over twice the on-screen size is halved first by a linear `SDL_BlitGPUTexture` (each pixel a 2×2 mean), so the composite's linear filter misses no texel. A view whose supersampled targets cannot be created steps down to 75% of that size per failed frame, at most to native. See `src/platform/render_scale.*` |
+| `dynamic_resolution` | | on for phones, tablets and calibrated Auto, otherwise off | Settings → Display → Dynamic resolution: `render_scale` becomes the ceiling (with `auto`, the screen's full resolution up to 1440 lines of the 16:9 game area, `platform::dynamic_ceiling`; it starts at the calibrated or default `auto` size, or with `auto` where the last race's scale ended, `[video] dynamic_start`, saved when a race ends and when the app goes to the background and cleared when 3D resolution or dynamic resolution change; a manual 3D resolution always starts at its own value) and `render::DynamicScale` lowers the 3D scale in 5% steps (to 0.5, or the [device test](#device-test)'s floor down to 0.35) when frames miss the target while waiting on the GPU, and steps back up when they keep it. Target: 60 fps, or the first whole number of refreshes at or above 1/60 s with vsync (45 fps on 90 Hz). Judged each second; the 5 s after a load or pause are skipped. Calm on purpose (each change is a visible twitch, each missed refresh a judder): it steps down when frames keep missing a refresh (3 in a second) or are slow on average, skips the second after a step down, and steps up only after 5 s without a miss; a step up that misses is undone and not retried for 1, then 2, then 3 minutes. Slow frames that do not wait on the GPU in present get a one-second trial at the size that would keep the target were they the GPU's, once a minute: some drivers hold the CPU for the GPU before present (an Adreno 650 under High reflections: 3% of the second in present, 35 fps at 100% and 60 at 50%); faster there, they count as the GPU's for the next minute, else the size is put back. Off for `--shot`, `--render-scale` and VR. A Galaxy A15 on Tokyo R246 (6 cars): 50–75%, 42–49 fps |
 
 ## Shaders
 
@@ -151,6 +184,12 @@ has no binding qualifiers, so `gpu_gles.cpp` binds them by name). The GLSL ES
 vertex shader flips y and remaps depth to GL's clip space. `model_{vert,frag}_copy.h`
 are the same sources built with `SPIN_COPIES` (`DrawItem::spin_turn`, `PipelineKey::spin_copy`);
 their GLSL ES fragment shader also has `NO_SAMPLE_MASK` (GLSL ES 3.00 has no `gl_SampleMask`).
+
+SDL_GPU binds read-only storage textures as sampled images in Vulkan. The spray grid
+reads them with `texelFetch` on a samplerless `texture3D` in set 0. Its writable
+`image3D` is in set 1. On Metal the output texture follows the inputs in the same
+texture slot list. CMake patches the fetched SDL to include compute shaders in the
+Vulkan barriers for textures changing to or from sampler use (`sdl-vulkan-compute-sampling.patch`).
 
 `model.frag` builds in several sizes. `model_frag_plain.h` (`PLAIN`, `PipelineKey::plain`) draws
 most of a race's pixels: the texel, GT3's per-vertex lighting and fog, and the road sheen, with the
@@ -188,6 +227,45 @@ add D3D12 later:
    `t0/s0, space2` and `b0, space3`.
 2. Compile with `dxc -T vs_6_0/ps_6_0` and add `SDL_GPU_SHADERFORMAT_DXIL`
    to the device and `make_shader`.
+
+## Shader mods
+
+Players' own post-process passes (docs/MODDING.md "Shader mods") are the one place shaders are
+compiled while the game runs. `render/shader_compiler.*` does at runtime what `compile_shaders.py`
+does at build time: glslang (GLSL 450, Vulkan rules) to SPIR-V 1.0, then SPIRV-Cross to MSL 2.0
+(entry point `main0`, bindings renumbered to SDL_GPU's Metal slots) and GLSL ES 3.00 (high
+precision, its block and sampler names in slot order). No SPIRV-Tools optimizer: the passes are
+small. Both libraries are fetched by `cmake/Dependencies.cmake` (`GT3R_SHADER_MODS`, on except for
+the web build); without them the passes are listed but not drawn.
+
+- **Sources.** `Vfs::scan_mods` reads `[shader] passes` and `[shader.parameters]` from `mod.ini`
+  (`ModInfo::shaders`, `shader_params`; `render/mod_shader_source.h`), and `Vfs::shader_passes()`
+  lists the active mods' passes, lowest priority first. The app hands them to
+  `GpuContext::set_mod_shaders` when a disc opens and whenever the mods change.
+- **Prelude.** `mod_shader_prelude` declares the pass's inputs (`gt_uv`), output (`gt_out`), the
+  two pictures it samples (set 2: the previous pass's, the view's own), its uniform block (set 3:
+  `ModShaderUniforms`, 112 bytes) and a `#define` naming each parameter's slot. A `#line 1` before
+  the body keeps the compiler's messages on the file's own lines; a `#version` of the body's own
+  is blanked.
+- **Building.** `ModShaders` compiles the passes on a thread and, on SDL_GPU, creates their
+  shaders and pipelines there too; on OpenGL ES (`gles::active()`: objects on the main thread)
+  `ready()` creates them on the first frame after. `GpuContext::warm_progress()` counts the passes
+  with the warm-up's pipelines, so the "Building shaders" page waits for them. The vertex shader is
+  a triangle from the vertex index (as `gamma.vert`), drawn with a three-index buffer, which both
+  backends take.
+- **Drawing.** `View3D::present` draws the chain over the finished picture (`color_`, after the
+  post passes, `CinemaPass` and photo mode's mean) into `mod_a_` and `mod_b_` in turn (target-sized,
+  made on first use; `mod_b_` only for two passes or more), at the picture's used size, and
+  composites the last one. The fused grade is off on those frames, so `color_` is graded before
+  the passes. `read_picture` and the `GT3R_CAPTURE3D` capture read the picture shown, so photos
+  and exported videos include the passes.
+- **Menu cars.** By default only opaque views drawn once get the passes, with the final alpha
+  ignored. `DrawOptions::ShaderMods::MenuCar` also runs them on each showroom sample and during
+  fades. The prelude wraps the mod's `main` so the last pass can restore the view's coverage or
+  transmission from `gt_scene_tex`. A transmission picture adds its colour directly to the page,
+  so the shader's change to the colour is weighted by coverage. The floor mirror stays separate.
+- **Cost.** Off: nothing. On: one full-picture draw a pass and up to two picture-sized RGBA8
+  targets a view, plus the pass's own work.
 
 ## OpenGL ES
 
@@ -291,7 +369,7 @@ There is one shader pair. Per-primitive state comes from
 | `DrawOptions::quantize_rgb5` | every fragment stored at 5 bits per channel (c8 >> 3 << 3): set while the race renders GT3's reflection map (a PSMCT16 frame buffer) into the cube, so the reflection lookup filters between quantised texels as the GS does |
 | `kMultiplyDest` | GS ALPHA 0x89 (Cd·As): destination × fragment alpha (prize cup rims) |
 | `kClampU` / `kClampV` | every UV of the primitive lies inside its texture on that axis (within a float step; `gtm1::mark_inside_uvs`, on every GTM1 model): sampled clamped there, so filtering never takes in the texture's far side (Midfield's pines, the Astra Touring Car's mirrored grille halves) |
-| `Primitive::uv_region` | the primitive stops on a texel edge inside its texture beside different texels (a picture packed beside another: Trial Mountain's GRAN TURISMO billboards end at texel 192 of 256): `region_uv` in `model.frag` keeps the sample inside the UVs' box by the filter's reach along each axis: half a texel of the mip level it reads (with anisotropy, picked from max(minor axis, major axis / taps) as the Vulkan spec does; `no_mips` textures: the base level) plus, with anisotropic taps, half the footprint's major axis along that axis only (`GpuContext::sampler_anisotropy` tells it the taps). Only such primitives carry one, as a fragment uniform: a face ending inside a continuous picture gets none, so draws keep merging |
+| `Primitive::uv_region` | the primitive stops on a texel edge inside its texture beside different texels (a picture packed beside another: Trial Mountain's GRAN TURISMO billboards end at texel 192 of 256): `region_uv` in `model.frag` keeps the sample inside the UVs' box on interior edges (edges on the texture border 0 or 1 get no inset, since the sampler clamps there) by the filter's reach along each axis: half a texel of the mip level it reads (with anisotropy, picked from max(minor axis, major axis / taps) as the Vulkan spec does; `no_mips` textures: the base level) plus, with anisotropic taps, half the tap spread `(1 - 1 / ceil(taps))` along the major axis only (`GpuContext::sampler_anisotropy` tells it the taps). Sampling uses `textureGrad` with the unclamped screen-space derivatives so clamping near an edge does not zero the gradient and drop to the base mip level. Only such primitives carry one, as a fragment uniform: a face ending inside a continuous picture gets none, so draws keep merging |
 | textured `kEnvironmentMap` with `DrawItem::sphere_map` | prize scenes: the model's own sphere map, UVs from the reflected view vector in view space (GT3's reflection kernel), vertex colour × the reflection rows |
 | `DrawItem::frame_alpha` (race course scenery) | the PS2's frame-buffer alpha: every pass writes its fragment alpha unblended (`AlphaWrite::Write`; `kKeepAlpha` = FBMSK 0xFF000000 keeps it), `kAlphaOnly` passes (FBMSK 0x00FFFFFF shadow masks) write only the alpha, and the road sheen is added as Cs·Ad (`BlendMode::DestAlphaAdd`, GS ALPHA 0x58). `kAlphaOnly` primitives of other items are not drawn |
 | `kDestAlphaTest` (car reflection passes) | GS TEST.DATE with DATM 0: drawn only where the frame alpha < 0x80. The fragment is discarded where its weight (texel × vertex alpha) reaches 0x80 (`output_mode.w`); the 0x80 an earlier reflection pass leaves is the decoder's part (it drops the triangles the pass repeats). See docs/formats/car_model.md |
@@ -303,6 +381,17 @@ in SDL_GPU's top-row-first order. OpenGL's usual face table (up -Y for the side
 faces) assumes bottom-up rows; used here it turned every face half a turn, so
 surfaces facing down reflected the sky and those facing up the black below the
 horizon.
+
+The faces are drawn with one sample whatever the MSAA setting, straight into the cube's
+layers (no resolve or copy), and the meshes are placed and distance-culled once for all
+six. `View3D::draw_to` with `one_sample` draws a picture the same way. In a multisampled
+view those passes take their own one-sample pipelines (`PipelineKey::offscreen` 5); the
+frame alpha's stencil works there as in the view's own passes, only `DrawItem::half_samples`
+(sample masks) is left out.
+
+Opaque plain passes that cannot discard (no alpha test, fade or far-plane or guard-band
+clipping: `PipelineKey::no_discard`) use `model.frag`'s `NO_DISCARD` variant, which has no
+`discard` at all, so tile GPUs keep their early depth test for them.
 
 Alpha is otherwise never written to the colour target (write mask RGB): the
 3D view stays opaque when composited and in screenshots. When a
@@ -434,12 +523,27 @@ cache, and a pipeline takes ~65 ms to create on a Galaxy A15 (Mali), a stutter t
 combination appears mid-race (~200 ms on a Moto G Power 2024, Imagination BXM). Desktop drivers
 are as slow without their own shader cache (the first runs after an update or a driver install:
 50-190 ms per pipeline on an RTX 3080, a 190 ms stall at a race's GO). So everywhere
-`GpuContext::warm_pipelines` creates the ~175 combinations races and menus use on a
-background thread at start-up (about 16 s on the A15 and a Nokia G50, ~37 s on the Moto, 0.4 s on an M4 Pro,
-while the opening movie and title play): the frame's own combinations, then the same for
-transparent pictures (coverage: car models on the race's gap pop-ups and results bar, the
-online pickers' cars), whose first mid-race pop-up otherwise stalled the Moto for 0.5 s. Others
-are still created on first use, and the log names each one ("3D pipeline built on first use").
+`GpuContext::warm_pipelines` creates the combinations races and menus use on a background thread
+at start-up: the races' passes first, with the shaders of rare passes and the smaller targets
+(off-screen particles, the reflection cube), then the transparent pictures (car models on the race's
+gap pop-ups and results bar, the pickers' cars).
+The list is `render/warm_keys.*`. It names each pass once (blend, cull, depth and alpha writes,
+stencil, target), and `add_draw_variants` adds every way View3D can draw that pass, which changes
+with the camera and the settings: clipped at the guard band, as a coplanar overlay, with or without
+the alpha test, on the plain or a fast path, its cut-outs smoothed with MSAA. A new way to draw goes
+there, and a new pass in the list. It is about 1,200 pipelines without MSAA and 1,600 with it.
+`canonical_key` folds the keys whose pipelines are equal on the device. A combination the list lacks
+is created on first use, and the log names it with its packed key ("3D pipeline built on first use").
+
+The "Building shaders" page (`app/shader_wait.*`) holds the game as it opens while the list
+is built: a bar, the count, and Skip (Cross, Circle, Triangle, Start or a tap), which opens the game
+with the rest built behind it. The first 0.4 s measure the pace, with the screen black: when under
+5 s of work is left, as on a start whose pipelines the driver kept, the game opens without the page
+and the rest is built while the opening movie and title play. It comes once a run, with a disc open,
+so the first-run screen is never held; not on OpenGL ES, which builds nothing ahead, nor in the
+device test, benchmarks and scripted runs. `GT3R_SHADER_WAIT=<ms>` (testing) makes each pipeline
+take at least that long and shows the page in scripted runs too.
+
 On Android the compiling thread is named after the key while the driver works ("pipe" + blend,
 cull, depth write, lines, coverage, alpha, "x" MSAA, e.g. `pipe100000x4`), so a crash report
 names the pipeline, and the start-up log line "3D renderer: GPU …, driver …" gives the device
@@ -482,7 +586,7 @@ uses a slightly depth-biased projection, so it works without
 | `dof` | GT3's replay depth of field, before those passes: the scene pass keeps its depth; five small single-sample pictures (`PipelineKey::single`, model.frag's `RESAMPLE` variant) downsampled from the picture, then a pass over the (multisampled) target draws the layers of `dof_layers` as quads at their depth, tested GEQUAL against the scene's depth. The OpenGL ES backend keeps the depth between the passes (a stored depth is not invalidated) |
 | `haze`; `overlay`; `vignette` | `render::ScreenBatch` triangles in their own rectangle's units, in GT3's order after the scene and `dof` ([RACE](RACE.md#passes-after-the-3d-picture)): `haze` samples a copy of the picture (the scene pass, or the depth of field's last pass, then stores its picture and depth, and a second pass draws the haze, the `DrawItem::late` items and the overlay; depth-of-field frames get that pass too), `overlay` is added before the grade (sun glare, lamp glows), `vignette` is blended over the graded picture before the dissolve and the trail. Uploaded once per draw (one vertex and index buffer); the model shader's unlit and post modes, no shader of their own |
 | `DrawItem::late` | drawn after every other item of the pass, with the scene's depth (the tyre smoke) |
-| `DrawItem::spin_turn` | a modelled rim's spin blur (showroom wheels): the item is drawn as n instances turned about its own x axis by k / n of the turn (the `SPIN_COPIES` shaders). Each copy writes only its share of each pixel's samples (`gl_SampleMask`), so the resolve averages the copies a pixel holds and each copy's own depth keeps the brake parts behind its spokes sharp; past the sample count the copies take cells of a 4 x 4 ordered pixel pattern (`spin_copy_at`), and after the scene `spin_resolve` filters each rim's place on screen with a kernel weighing every cell alike (two or four bilinear taps a pixel apart each way: a 3 x 3 tent or 1 2 2 2 1), at the weight of how far apart a pixel's copies lie, for the mean of all of them. The filter reads and changes only the rim's own pixels: a mask pass draws a shape across each spinning rim on every sample over the scene's depth (`DrawItem::spin_mask_shape`, `Items::SpinMask`, `PipelineKey::spin_mask`, kept depth), so the body, a car in front or the tyre around the rim stay sharp (public issue 350: a hidden wheel's rectangle blurred the bodywork over it). The shape (`race::spin_mask_shape`, built per wheel and face when the race loads: `CarVisual::spin_masks_`, 144 triangles) is a flat disc with the rim's radius (`race::rim_disc`, measured from the menus' rim) 5 mm beyond the rim's face towards the eye, and a sidewall from the disc's edge to the tyre's inner ring on that side (`race::tyre_inner_ring`: the lit sidewall's inner edge, not the black disc closing the tyre's inner side), so a rim seen from the side, its lip beyond the disc's outline at the nearer edge, is covered to the tyre. It is drawn in the wheel's steered and cambered frame (not spun), so its outline on screen is the rim's, and the mask costs a few triangles a wheel, not every copy again; the brake parts seen through the spokes are filtered with them. n doubles from the sample count while the copies would lie more than 1.5 pixels apart at the rim's edge, up to 64 and 16 cells and no more than fit 1.5 pixels apart over a radian of the edge (`spin_copy_count`). OpenGL ES 3.0: a copy a pixel. Views without the filter (VR, offscreen, the reflection cube): a copy a sample |
+| `DrawItem::spin_turn` | a modelled rim's spin blur (showroom wheels): the item is drawn as n instances turned about its own x axis by k / n of the turn (the `SPIN_COPIES` shaders). Each copy writes only its share of each pixel's samples (`gl_SampleMask`), so the resolve averages the copies a pixel holds and each copy's own depth keeps the brake parts behind its spokes sharp; past the sample count the copies take cells of a 4 x 4 ordered pixel pattern (`spin_copy_at`), and after the scene `spin_resolve` filters each rim's place on screen with a kernel weighing every cell alike (two or four bilinear taps a pixel apart each way: a 3 x 3 tent or 1 2 2 2 1), at the weight of how far apart a pixel's copies lie, for the mean of all of them. The filter reads and changes only the rim's own pixels: a mask pass draws a shape across each spinning rim on every sample over the scene's depth (`DrawItem::spin_mask_shape`, `Items::SpinMask`, `PipelineKey::spin_mask`, kept depth), so the body, a car in front or the tyre around the rim stay sharp (public issue 350: a hidden wheel's rectangle blurred the bodywork over it). The shape (`race::spin_mask_shape`, built per wheel and face when the race loads: `CarVisual::spin_masks_`, 144 triangles) is a flat disc with the rim's radius (`race::rim_disc`, measured from the menus' rim) 5 mm beyond the rim's face towards the eye, and a sidewall from the disc's edge to the tyre's inner ring on that side (`race::tyre_inner_ring`: the lit sidewall's inner edge, not the black disc closing the tyre's inner side), so a rim seen from the side, its lip beyond the disc's outline at the nearer edge, is covered to the tyre. It is drawn in the wheel's steered and cambered frame (not spun), so its outline on screen is the rim's, and the mask costs a few triangles a wheel, not every copy again; the brake parts seen through the spokes are filtered with them. n doubles from the sample count while the copies would lie more than 1.5 pixels apart at the rim's edge, up to 64 and 16 cells and no more than fit 1.5 pixels apart over a radian of the edge (`spin_copy_count`). `DrawOptions::spin_copy_gap` widens those 1.5 pixels: at 3 (races on phones and tablets), half the copies at every size, down to the sample count; `DrawItem::spin_copy_gap` sets an item's own, `spin_copy_least` and `spin_copy_most` the fewest and the most it is drawn as. OpenGL ES 3.0: a copy a pixel. Views without the filter (VR, offscreen, the reflection cube): a copy a sample |
 
 `DrawItem::background` draws an item first, without depth writes, culling or
 fog (sky domes; pass `translate(eye)` as the transform). `DrawItem::in_order`
@@ -493,8 +597,29 @@ wet-road frame passes and car shadows, so passes without depth writes stay
 under the cars drawn after them). `DrawItem::in_order_join` makes an in-order item part
 of the in-order item before it (its opaque meshes after that item's opaque ones, its blended
 ones after that item's blended ones): the course's moving nodes, a model of their own, keep
-their opaque passes under the scenery's translucent ones (fences, light shafts). `View3D::stats()`
+their opaque passes under the scenery's translucent ones (fences, light shafts).
+`DrawItem::model_order` draws every pass of an item in model order, opaque and blended
+interleaved, at its place in the list and outside the blended phase, as the PS2 runs a car's
+program: an opaque part drawn after a decal that wrote no depth covers it, and the glass leaves
+its depth before the parts behind it (the cabin) are drawn. The items behind such an item come
+before it in the list (cars far to near): its glass hides what is drawn after it. Fading items
+(`alpha` < 1) are drawn as without it. Drawn far to near, such items shade what the nearer ones
+then cover: with `DrawItem::depth_prepass` their opaque passes first write their depth alone,
+the nearest item first, through `no_color.frag` (`PipelineKey::prepass`, pushed a little away
+from the eye so that the item's own passes at that depth pass over it), before the first
+`model_order` item, or with `DrawOptions::prepass_first` at the start of the opaque items
+(after the last `depth_reset` one), so what they hide of the course is not shaded either. Not
+their blended, alpha-tested, depth-only, coplanar or glass passes, nor an item that fades,
+spins or blurs, nor one that GT3's guard band or far plane would cut (model.frag drops those
+fragments, `no_color.frag` would write their depth). Six cars together under a long lens on an
+Adreno 650: 49-50 fps without it, 56-57 with it. `View3D::stats()`
 returns meshes drawn/culled, draw calls and triangles of the last draw.
+
+On Metal, rounding vertex positions differently in the depth and color passes can leave
+black gaps on cars. Depth bias cannot fix a pixel only the pre-pass covers. The Metal
+variants of `model.vert` mark `gl_Position` as invariant (MSL 2.1). The bundled SDL also
+sets [`preserveInvariance`](https://developer.apple.com/documentation/metal/mtlcompileoptions/preserveinvariance)
+so the Metal compiler guarantees matching positions across passes.
 
 `View3D::encode` sets the pipeline, buffers, textures and uniforms only when they differ from
 what the pass has, and a primitive whose indices continue the previous one's in the same mesh,
@@ -504,6 +629,168 @@ pixels, less than its own run-to-run differences). GT3's packets hold 20-30 tria
 a 6-car Trial Mountain race this cut the draws by about a third (1,668 to 1,106 a frame in the
 main view) and the scene's CPU time by about a quarter.
 `math3d.h` has `rotate_x`, `rotate_z` and `rotate_quat`.
+
+## Automatic car detail
+
+`[video] car_detail = high` (ours; `render::CarDetail`, shared by both games). `render::DetailBudget` finds by trying how many triangles the race view's picture may have at
+the dynamic resolution's target (60 frames a second, or the whole number of display refreshes next to it); `render::DetailPlan`
+shares what that leaves over the game's own detail among the cars: first LOD 0 models, the largest on screen first, then more
+copies for turning showroom rims (`DrawItem::spin_turn`).
+
+- The cars start at the game's LODs, their turning rims at the fewest copies (4 on a car the game draws at LOD 0, one a sample
+  beyond), and never get more than 32 (16 on another car than the view's own). Each second without a missed
+  frame adds some triangles while a car could use them; missed frames take them away, and that many are not tried again for 15 s
+  (30 s, then up to 2 minutes after more; 15 s again in the next race and after a minute without a miss).
+- The view's own car (the player's, or a replay's followed car) counts as twice its size when the room is shared out, as GT3's
+  rule keeps its LODs twice as far (docs/specs/presentation.md §U), on every device. Another car's rims get at most half the copies the own car's
+  would at that size (3 pixels between them at the edge, not 1.5), and are a step behind them while there is room for fewer.
+- The pixels a turning rim's copies paint count too, 32 as a triangle, so a wheel close to the camera gets fewer copies in the
+  same picture. Frames that miss one after the other (two within a quarter of a second) halve the added detail at once; it comes
+  back by steps after a second.
+- With dynamic resolution the added detail goes first when frames are slow, and the resolution rises once the cars need no more
+  or can have no more (`DetailBudget::for_resolution`). A second judged second still too slow after a cut takes all the added
+  detail away (not tried again for the same 15 s, doubling), so the resolution judges the frames: the cuts alone would keep a
+  little detail that costs next to nothing and hold the resolution behind it.
+  A race too slow at the game's own detail ends the quick growth of its first seconds at once (each of its seconds held the
+  resolution back, with no room to grow into).
+- The one-player race view only (`RaceScreen::plan_detail`). The mirror, a split screen, a headset, Super Sampled PS2, scripted
+  runs and the race behind a menu keep the game's LODs. Photo mode and the video export draw every car at LOD 0 on any device
+  and setting.
+
+## Thermal control
+
+GT3 and GT4 use the engine's `render::ThermalGovernor` on Android phones and tablets.
+The governor takes Android's thermal status and forecast from `platform::ThermalMonitor` and frame times from races and
+replays. The app chooses when to run it and applies the result. A phone without thermal readings can still use frame times.
+
+GT3 (`app/app_thermal.cpp`) builds its steps from the refresh the display actually reaches and the frame rate
+the player chose. With Limit to 60 fps on, the 60 Hz request stays in place. With it off, a slower step can ask
+for a lower mode or leave the choice to Android. GT3 asks for the fastest mode again when the governor reaches
+the top step or the player turns thermal control off. With VSync off the game keeps a numeric frame limit even
+when the requested mode is active.
+
+GT3 judges the wall time of each race or replay frame at the start of the next iteration. Pauses, menu backdrops,
+previews and photo mode do not count. Film replays fill a deliberate 30 fps slot with several renders and video
+export draws without pacing. Both suspend the governor until ordinary playback resumes. Screenshots, windowless
+runs, `--benchmark` and the Settings benchmark run without it. Use `--visible` with `GT3R_RACE` to test it.
+
+Android can delay or decline a request to change refresh rate. Use `render::thermal_paced_rate` with the actual refresh
+both to limit the game and to judge its pace. For example, 45 fps takes two refreshes at 90 Hz. If the screen stays at
+120 Hz, the game can instead draw 40 fps at three refreshes per frame. Give `DynamicScale` and `DetailBudget` the same
+refresh and frame limit through `set_refresh` so they keep their settings across the switch and count only genuine misses.
+
+## Device test
+
+Settings → Display → **Performance benchmark** offers two runs of the same section of Route 5.
+
+- **Find recommended settings** ignores previous selections for the settings it tunes in the test process. It starts with
+  Automatic 3D resolution and dynamic resolution on, even if the player chose a fixed size or disabled dynamic resolution.
+  The result sets Automatic anti-aliasing (`msaa`), `car_detail`, `car_reflections`, `lighting_shading` and `ray_tracing`
+  where supported, plus the starting resolution and lower limit for Auto. Manual settings still win in the game.
+- **Test current settings** (`--device-test-current` in the copy) takes the effective settings, including any Automatic
+  choices, the current resolution policy and the previous race's starting point if applicable. It skips the search and
+  measures only that mix, even below 60 fps. It waits for requested ray tracing to draw before measuring. It cannot
+  change a recommendation, edit the player's settings or mark a setting unsafe.
+- **Apply recommended settings** clears the manual keys named by the recommendation, including the older
+  `full_car_detail` alias, sets 3D resolution to Auto and enables dynamic resolution. Unrelated options such as the car
+  reflection method stay as they were. The row is disabled during a run, without a calibrated recommendation for this
+  GPU and driver, and when the player has no overrides to replace.
+
+The engine (`render/device_test.h`, `render/device_test_run.h`, `platform/device_test_process.h`) owns the search,
+timing, result file and process. The scene and settings live in `app/device_test.cpp` and `app/device_test_plan.h`.
+
+- **Its own process.** The game starts a copy of itself with `--device-test <file>` (desktop: this program again,
+  `--visible --pace off --device-test-size <the game's window in pixels> --device-test-at <its place>`, or `--headless`
+  when the game has no window; Android: `DeviceTestActivity`, declared with `android:process=":devicetest"`, through
+  `GT3Activity.startDeviceTest`). The copy opens the disc, loads the scene, measures, writes
+  a pending file and exits. Only a completed run of the requested kind replaces the previous result by rename.
+  Recommendations use `<user data>/device_test.ini` and measurements use `device_test_current.ini`. The copy keeps
+  its own log (`gt3r-device-test.log`) and never saves `config.ini`.
+  Its window (a phone's screen; on a computer a window over the game's, without vsync) shows the scene as it is
+  measured. Its frames overlap as the game's do, the CPU working on the next while the GPU draws the ones before, so a
+  GPU that raises its clocks under a steady load does so here too (`GpuContext::time_frames`): an empty command buffer
+  with a fence follows each presented frame, a thread notes when each fence signals, and a frame's GPU time runs from
+  when the GPU could start it (the frame before's fence, or the frame's first submission, `GpuContext::note_submit`, when
+  the GPU was idle by then) to its own fence. Its CPU time is its work, less presenting. The GPU's times arrive a frame or
+  two after the CPU's; the runner pairs them by frame (`GpuContext::frame_serial`) and drops a step's frames still in
+  flight from the step before. Without SDL_GPU's fences (OpenGL ES), and with `GT3R_DEVICE_TEST_WAIT=1` for
+  comparisons, each frame waits for the GPU (reading a pixel back) before it is shown instead. Without vsync, no display
+  cap hides costs under 16.7 ms. On an M1 Max both ways give the same frame (GT3's scene with ray tracing Full: 8.9 and
+  9.8 ms average over 120 frames). The player's input never reaches its race; Esc, Back, closing
+  its window or, on a phone, switching to another app stops it, which the file records as `stopped` with no values blamed
+  (Settings then shows Stopped). A recommendation run that ends without a result (a driver crash,
+  a lost GPU) or names no new step for 20 s (a hang: the game ends it) has the values of the step it was on written to the
+  file's `[unsafe]` section; they are never used on that GPU again, and the test starts again without them (twice at most).
+  iOS has no second process: there the button is not offered yet.
+- **The scene** is one section of a race, moving: the race runs on from `warp=` (`GT3R_RACE ... section=1`), 2 s of lead-in
+  (`Runner::kLeadSteps`) and then the 5 s measured (`kSectionSteps`), at the race's own speed. The computer drives every car and
+  the race is the same every time, so the section is too. At the lead-in's end the race screen keeps the race and the picture as
+  they are (`RaceScreen::note_section_step`: `exact_live_snapshot`, the screen's own state as a replay's keyframes keep it, the
+  smoke, the course's animations, the camera); at the section's end they are put back (`back_to_section_start`) and it plays
+  again, as often as the test needs: the one cut the player sees. Nothing is loaded or built at it. GT3's section: Route 5 at
+  night with six cars and spray, 11 to 16 s into the race in the chase view (`event=ANST0001`), on the heaviest course
+  measured on an M1 Max and the heaviest part of its race's first 50 s; at fixed settings (3840x2160) its half seconds stay within
+  5% of their average. The touch controls are not shown (`TouchLayout::None`).
+- **Ray tracing** (where the optional passes run: Vulkan, Metal; `GT3R_DEVICE_TEST_RT=0` leaves it out). The best mix has
+  the default lighting and no ray tracing. When it holds the target, Full lighting
+  with each ray tracing tier is tried there (`Plan::trials`), Full first, then Standard and Shadows only; the first whose
+  frame holds the same target is kept and its `lighting_shading` and `ray_tracing` join the result. None holding, or the
+  best mix missing the target, the result has the default lighting and ray tracing off. The copy's race loads its models with the triangles to
+  trace (`App::device_test_ray_tracing`, `GpuContext::set_ray_tracing`), their trees built on a worker as it loads, and
+  builds the passes' pipelines from the start. A trial's frames count from the first that traced
+  (`GpuContext::ray_traced_frames`: its pipelines and trees ready), up to 8 s later; a trial never drawn is not measured
+  (`Search::not_drawn`). The log names each trial's traced frames, and each final pass's ("drawn in 443 of 443 frames").
+- **Live changes.** In the lead-in the ordinary settings are drawn for 3 frames each, building their pipelines (with
+  `GpuContext::keep_msaa_pipelines`, each MSAA level keeps its pipelines aside while another is in use); then at least 0.3 s of
+  frames bring the GPU's clocks up. From there the settings change live (`Screen::video_settings_changed`) between short blocks of
+  frames. A change costs its first frame (a new MSAA level's targets: 34 ms of CPU on a Galaxy A15), which is dropped. A block that is
+  compared with its neighbors keeps 5 frames (at least 80 ms); one judged against the target drops 4 and keeps 20 (at least 0.4 s).
+  A block is the mean of its frames' middle three fifths, the CPU's with one race step a frame, as at 60 frames a second. While
+  a lever is judged the next block starts as soon as the last one's frames are sent, without waiting for the GPU to finish them
+  (`Search::ahead`). An MSAA level the GPU does not offer is not tried (`device_test::keep_offered`: Mali has no 2x, which
+  `GpuContext::set_msaa` draws as 4x).
+- **The search** (`device_test::Search`) starts at the platform default (`platform::auto_render_scale`, 100% on a
+  computer or up to 900 lines on a phone). A frame costs max(CPU, GPU) plus 0.5 ms for presentation. The search aims
+  for 13 ms to leave a margin for a warm device. If the best mix holds that target it tries ray tracing where supported.
+  Otherwise it tries 2x MSAA, High car detail and MSAA off, giving CPU-saving settings priority if the CPU alone misses
+  the target. Each comparison holds resolution fixed and alternates blocks with a setting and without it. The two
+  neighboring blocks give the baseline for the one between them as the scene changes. A saving of 3% on the GPU
+  (or the CPU for a CPU-saving setting) counts. The decision margin starts at 6% and narrows with the square root of
+  the number of comparisons, up to 12. A block cut short by the end of the section is repeated.
+- **The final passes** (`device_test::Passes`) play the section at the chosen settings. Recommendations run dynamic
+  resolution. A measurement follows the player's dynamic resolution setting. At a fixed scale the passes start
+  immediately. With dynamic resolution they begin once the scale has stayed put for 2.2 s (10 s at most), even at
+  the floor, since a one-second probe can reach it temporarily. The section is then played until two passes in a row
+  agree, within 4% (or 0.2 ms) on the average frame
+  and 10% (or 1 ms) on the 99th percentile: two passes on a steady device. After six that never agree the last two are
+  reported and the results page says the frame rate kept varying (`varied`). The result is the two passes together, or the
+  last alone when it is the slower by over 1% (a device getting warm). The settings hold when the average frame is within 1/60 s
+  and at most a tenth of the frames are over it by more than a tenth. When they do not, the next lower ray tracing tier or the next
+  ordinary setting is tried and the passes begin again. The copy shows its frames without vsync, so its dynamic
+  resolution is given each frame's time plus a tenth (`Runner::kNoVsyncShare`) to account for missed refreshes.
+- **Protecting car reflections.** Once the ordinary settings are exhausted, dynamic resolution may go down to 35%
+  (`low_floor`, `platform::kMinRenderScale`) instead of 50%. Only if the full passes still miss the target does the search
+  compare car reflections on and off at the same settled scale. This last resort must save 3% of the whole frame,
+  measured over at least five comparisons so the fastest and slowest can be discarded. Saving work on the faster
+  processor alone cannot qualify. If the mix
+  does not change, the original passes stand. If it changes, full passes must also reach 60 fps or confirm the saving.
+  Otherwise the previous picture and its measured frame times are kept. The result records `misses_60` if necessary.
+- **The starting scale.** A recommendation records the average 3D scale of the reported passes, the window's pixel
+  dimensions, the mode, and whether dynamic resolution was on. Auto starts at that pixel count, clamped to its floor and
+  ceiling if the screen size changes. Later races resume at `dynamic_start`, which a new recommendation clears. With a
+  calibrated result, the first race frame restores that starting size so time spent in menus cannot raise it. A fixed
+  resolution always wins. Older files still supply automatic graphics choices and any lower floor, but a scale measured
+  without calibration cannot set the starting size. The page labels these runs and prompts the player to retest.
+- **Checks.** `GT3R_DEVICE_TEST=1` starts the test with the game. In the copy's environment: `GT3R_DEVICE_TEST_TARGET=<ms>` aims for another frame
+  time (a fast computer then goes through the whole search), `GT3R_DEVICE_TEST_DYNAMIC=0` keeps the final passes at the search's
+  resolution, and `GT3R_RACE` with `section=1` measures another race. Each pass's log line has its average frame by half
+  seconds: with a target of 1000 and no ray tracing, how heavy and how even a section is. On an M1 Max (1920x1080) the copy takes 14 s with two
+  final passes of 5 s, 19 s with three.
+- **What the player sees.** The race runs silently, with a cut each time the section starts over. The benchmark page
+  compares the recommendation and last test side by side, including frame rate, screen size, measured scale, dynamic
+  resolution and graphics settings. Details below include the target, stability, number of passes, mean and 99th
+  percentile frame times, CPU and GPU times, and any quality and ray tracing trials (`device_test::measured_rows`).
+  The game's `Performance benchmark` log entry names the mode and distinguishes manual choices from recommendations.
 
 ## API summary
 

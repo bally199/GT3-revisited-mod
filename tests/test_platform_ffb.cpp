@@ -105,12 +105,13 @@ TEST(ffb_dualsense_packet_keeps_rumble) {
 
 TEST(ffb_xbox_impulse_throbs_only_with_abs) {
     ForceFeedbackState s;
-    CHECK(ffb::impulse_brake(s, 0.01) == 0.0f && ffb::impulse_throttle(s) == 0.0f);
+    const ForceFeedbackConfig c;
+    CHECK(ffb::impulse_brake(s, c, 0.01) == 0.0f && ffb::impulse_throttle(s, c) == 0.0f);
     s.abs_level = 1;
     int high = 0;
     float peak = 0, low = 1;
     for (int i = 0; i < 100; ++i) {
-        const float v = ffb::impulse_brake(s, i / 100.0);
+        const float v = ffb::impulse_brake(s, c, i / 100.0);
         high += v > 0.5f ? 1 : 0;
         peak = std::max(peak, v), low = std::min(low, v);
     }
@@ -118,13 +119,28 @@ TEST(ffb_xbox_impulse_throbs_only_with_abs) {
     CHECK(std::fabs(low - 0.4f) < 1e-6f);                            // the motor never stops
     s.abs_level = 0.05f;
     peak = 0;
-    for (int i = 0; i < 100; ++i) peak = std::max(peak, ffb::impulse_brake(s, i / 100.0));
+    for (int i = 0; i < 100; ++i) peak = std::max(peak, ffb::impulse_brake(s, c, i / 100.0));
     CHECK(peak > 0.3f && peak < 0.4f); // a faint ABS still turns the motor
     s.traction = 0.05f;
-    const float faint = ffb::impulse_throttle(s);
+    const float faint = ffb::impulse_throttle(s, c);
     CHECK(faint > 0.3f && faint < 0.4f);
     s.traction = 1;
-    CHECK(std::fabs(ffb::impulse_throttle(s) - 1.0f) < 1e-6f);
+    CHECK(std::fabs(ffb::impulse_throttle(s, c) - 1.0f) < 1e-6f);
+}
+
+TEST(ffb_xbox_impulse_follows_trigger_settings) {
+    ForceFeedbackConfig c;
+    ForceFeedbackState s;
+    s.abs_level = s.traction = 1;
+    c.trigger_force = 0.3f, c.throttle_buzz = 0.25f; // half the defaults
+    CHECK(std::fabs(ffb::impulse_brake(s, c, 0) - 0.5f) < 1e-6f);
+    CHECK(std::fabs(ffb::impulse_throttle(s, c) - 0.5f) < 1e-6f);
+    c.trigger_force = c.throttle_buzz = 1; // never past full
+    CHECK(ffb::impulse_brake(s, c, 0) == 1.0f && ffb::impulse_throttle(s, c) == 1.0f);
+    s.abs_level = s.traction = 0.05f; // a faint level grows above the default
+    CHECK(ffb::impulse_brake(s, c, 0) > 0.5f && ffb::impulse_throttle(s, c) > 0.6f);
+    c.trigger_force = c.throttle_buzz = 0;
+    CHECK(ffb::impulse_brake(s, c, 0) == 0.0f && ffb::impulse_throttle(s, c) == 0.0f);
 }
 
 TEST(ffb_wheel_spring_and_force) {
@@ -210,10 +226,10 @@ TEST(ffb_options_switch_wheel_and_triggers_apart) {
     s.triggers_on = false;
     CHECK(ffb::wheel_constant_level(s, c) != 0 && ffb::wheel_spring_coefficient(s, c) != 0);
     CHECK(ffb::brake_trigger_effect(s, c) == ffb::trigger_off() && ffb::throttle_trigger_effect(s, c) == ffb::trigger_off());
-    CHECK(ffb::impulse_brake(s, 0) == 0 && ffb::impulse_throttle(s) == 0);
+    CHECK(ffb::impulse_brake(s, c, 0) == 0 && ffb::impulse_throttle(s, c) == 0);
     s.triggers_on = true, s.wheel_on = false;
     CHECK(ffb::wheel_constant_level(s, c) == 0 && ffb::wheel_spring_coefficient(s, c) == 0);
-    CHECK(ffb::brake_trigger_effect(s, c) != ffb::trigger_off() && ffb::impulse_throttle(s) > 0);
+    CHECK(ffb::brake_trigger_effect(s, c) != ffb::trigger_off() && ffb::impulse_throttle(s, c) > 0);
 }
 
 TEST(ffb_indicators_eased) {
@@ -251,6 +267,18 @@ TEST(ffb_config_roundtrip) {
     CHECK(std::fabs(d.throttle_buzz - 0.2f) < 1e-3f);
     CHECK(ForceFeedbackConfig::load(IniDocument::parse("[ffb]\nwheel_mode = sideways\n")).wheel_mode == "auto");
     CHECK(ForceFeedbackConfig::load(IniDocument::parse("[ffb]\nwheel_mode = modern\n")).wheel_mode == "modern");
+}
+
+TEST(ffb_nonfinite_trigger_settings_use_defaults) {
+    const ForceFeedbackConfig defaults;
+    for (const char* value : {"nan", "inf", "-inf"}) {
+        IniDocument ini;
+        ini.set("ffb", "trigger_force", value);
+        ini.set("ffb", "throttle_buzz", value);
+        const auto c = ForceFeedbackConfig::load(ini);
+        CHECK(c.trigger_force == defaults.trigger_force);
+        CHECK(c.throttle_buzz == defaults.throttle_buzz);
+    }
 }
 
 TEST(ffb_input_manager_without_devices) {
@@ -316,6 +344,49 @@ TEST(race_rumble_mode) {
     IniDocument out;
     input.save(out);
     CHECK(out.get("player1", "rumble") == "gt3" && out.get("player2", "rumble") == "auto");
+}
+
+TEST(race_rumble_strength) {
+    // Pure scaling: clamped to 0..2 and 0..255 per motor, rounded to nearest byte.
+    const PadRumble same = scale_rumble(PadRumble{100, 200}, 1.0f);
+    CHECK(same.small == 100 && same.large == 200);
+    const PadRumble off = scale_rumble(PadRumble{100, 200}, 0.0f);
+    CHECK(off.small == 0 && off.large == 0);
+    const PadRumble half = scale_rumble(PadRumble{101, 200}, 0.5f);
+    CHECK(half.small == 51 && half.large == 100);
+    const PadRumble boosted = scale_rumble(PadRumble{100, 200}, 1.5f);
+    CHECK(boosted.small == 150 && boosted.large == 255);
+    const PadRumble neg = scale_rumble(PadRumble{100, 200}, -0.5f);
+    CHECK(neg.small == 0 && neg.large == 0);
+    const PadRumble hi = scale_rumble(PadRumble{100, 100}, 5.0f);
+    CHECK(hi.small == 200 && hi.large == 200);
+    const PadRumble nan = scale_rumble(PadRumble{100, 200}, std::nanf(""));
+    CHECK(nan.small == 100 && nan.large == 200);
+    // Scaling happens before phone vibration and before DualSense's 1.75x right-grip boost so lower strengths keep the ratio.
+    CHECK(std::fabs(phone_vibration_strength(scale_rumble(PadRumble{160, 200}, 0.5f)) - 100 / 255.0f) < 1e-6f);
+    CHECK(phone_vibration_strength(off) == 0.0f);
+    const PadRumble ds = dualsense_rumble(scale_rumble(PadRumble{200, 100}, 0.5f));
+    CHECK(ds.small == 175 && ds.large == 50);
+
+    // Per player: default 1.00, clamped/rounded on load and set, round-trips cleanly.
+    InputManager input;
+    CHECK(input.rumble_strength(0) == 1.0f && input.rumble_strength(1) == 1.0f);
+    input.load(IniDocument::parse("[player1]\nrumble_strength = 0.35\n[player2]\nrumble_strength = 5\n"));
+    CHECK(std::fabs(input.rumble_strength(0) - 0.35f) < 1e-6f && input.rumble_strength(1) == 2.0f);
+    input.load(IniDocument::parse("[player1]\nrumble_strength = -1\n[player2]\nrumble_strength = loud\n"));
+    CHECK(input.rumble_strength(0) == 0.0f && input.rumble_strength(1) == 1.0f);
+    // Loaded like the slider sets it: rounded to hundredths; not a number (nan, inf) falls back to 1.00.
+    input.load(IniDocument::parse("[player1]\nrumble_strength = 0.354\n[player2]\nrumble_strength = nan\n"));
+    CHECK(input.rumble_strength(0) == std::round(0.354f * 100.0f) / 100.0f && input.rumble_strength(1) == 1.0f);
+    input.load(IniDocument::parse("[player1]\nrumble_strength = inf\n[player2]\nrumble_strength = -inf\n"));
+    CHECK(input.rumble_strength(0) == 1.0f && input.rumble_strength(1) == 1.0f);
+    input.set_rumble_strength(0, std::nanf(""));
+    CHECK(input.rumble_strength(0) == 1.0f);
+    input.set_rumble_strength(0, 0.354f);
+    input.set_rumble_strength(1, 3.0f);
+    IniDocument out;
+    input.save(out);
+    CHECK(out.get("player1", "rumble_strength") == "0.35" && out.get("player2", "rumble_strength") == "2.00");
 }
 
 namespace {
@@ -387,6 +458,19 @@ TEST(rumble_resent_on_focus_gained) {
         pad_log = {};
         in.window_focus_gained();
         CHECK(pad_log.rumble.size() == 2 && pad_log.rumble.back() == std::make_pair(Uint16(50 * 257), Uint16(100 * 257)));
+        // Scaled strength applies to both motors and is not applied twice when focus returns.
+        in.set_rumble_strength(0, 0.5f);
+        pad_log = {};
+        in.set_rumble(0, PadRumble{100, 50});
+        CHECK(!pad_log.rumble.empty() && pad_log.rumble.back() == std::make_pair(Uint16(25 * 257), Uint16(50 * 257)));
+        pad_log = {};
+        in.window_focus_gained();
+        CHECK(pad_log.rumble.size() == 2 && pad_log.rumble.back() == std::make_pair(Uint16(25 * 257), Uint16(50 * 257)));
+        in.set_rumble_strength(0, 0.0f);
+        pad_log = {};
+        in.set_rumble(0, PadRumble{100, 50});
+        CHECK(!pad_log.rumble.empty() && pad_log.rumble.back() == std::make_pair(Uint16(0), Uint16(0)));
+        in.set_rumble_strength(0, 1.0f);
         in.set_rumble(0, PadRumble{});
         CHECK(wheel_log.rumble.empty() && wheel_log.triggers.empty());
         in.set_background(false);

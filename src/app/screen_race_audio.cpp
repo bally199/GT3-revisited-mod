@@ -71,6 +71,16 @@ void RaceScreen::music_cues(App& app) {
         save = true;
     }
     if (std::optional<std::string> song = music_.take_song_change(); song && !demo_ && !attract_) {
+        if (benchmark_) {
+            std::string title, artist;
+            bool custom = song->rfind("yours:", 0) == 0;
+            if (std::optional<RaceMusic::SongInfo> info = music_.now_playing(app.audio())) {
+                title = info->title;
+                artist = info->artist;
+                custom = info->custom;
+            }
+            benchmark_->note_music_observed(*song, std::move(title), std::move(artist), custom);
+        }
         app.config().set("music", "race_song", *song);
         save = true;
     }
@@ -123,6 +133,18 @@ void RaceScreen::update_course_ambience(App& app) {
         for (int i = 0; i < f->opponents(); ++i) dist.push_back(track_->distance_of(f->opponent_state(i).position));
     crss_.update(ls, dist);
     crss_player_.update(app.audio().voices(), crss_);
+}
+
+// A mod course's weather sounds (race/weather.h): the rain's hiss, at its share of the rain, while the race is not
+// paused; a peal of thunder for each strike whose thunder time the run's clock passed since the last frame.
+void RaceScreen::update_weather_sound(App& app) {
+    if (!weather_sound_.loaded()) return;
+    std::vector<float> thunder;
+    if (weather_t_ < weather_heard_t_ || weather_t_ - weather_heard_t_ > 1.0) weather_heard_t_ = weather_t_; // (a jump)
+    for (size_t k : lightning_.thunder_between(weather_heard_t_, weather_t_))
+        thunder.push_back(0.45f + 0.55f * lightning_.strike(k).strength);
+    weather_heard_t_ = weather_t_;
+    weather_sound_.update(app.audio().voices(), weather_on() && !paused_, 0.5f * weather_.rain, thunder);
 }
 
 RaceScreen::SoundListener RaceScreen::sound_listener() const {
@@ -355,6 +377,7 @@ void RaceScreen::silence(App& app) {
     extra2_.stop(app.audio().voices());
     for (OpponentSound& o : opp_sound_) o.extra.stop(app.audio().voices());
     crss_player_.stop(app.audio().voices());
+    weather_sound_.stop(app.audio().voices());
     sfx_.stop_all(app.audio().voices());
     app.input().set_rumble(1, {});
     app.input().stop_force_feedback(1);

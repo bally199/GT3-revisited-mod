@@ -22,6 +22,9 @@
 #include <utility>
 #include <vector>
 
+namespace gt3r {
+struct GameRandom;
+} // namespace gt3r
 namespace gt3r::data {
 struct Event;
 } // namespace gt3r::data
@@ -63,6 +66,8 @@ struct ExactHuman {
     bool asm_on = true, tcs_on = true; // the Options' ASM / TCS (entry + 0x20F0 / + 0x20F4)
     sim::EngineCondition condition;    // the run's start
     float dirt = 0;                    // the car's dirt (condition word 3)
+    // Quick race: the tyre stage chosen for the car (game::kTireTypes' stages, fit_chosen_tires), -1 its own tyres.
+    int tires = -1;
 };
 
 // A race on the exact core (exact_field.h): GT3's own race step, cars and race flow.
@@ -82,12 +87,18 @@ struct ExactFieldOptions {
     bool records_off = false;   // race info + 0x6C, which the drivers set for the quick menu's race: no run is judged
     bool locked = false;        // race info + 0x7C, which GT Mode's Preview sets: no laps, no time limit, no records
     int laps = 0;               // the race's laps (0: the event's time limit)
+    // Ours: a mod event race's point-to-point section (sim::exact::RaceSetup::section; fractions of the lap).
+    bool section = false;
+    float section_start = 0, section_finish = 0;
     int wear_x = 0;             // the tire wear multiplier (ours: Expert mode > Tire wear);
                                 // 0: the event's own (By event)
     ExactHuman player, second;
     // A replay: the race as recorded (sim/exact/race_record.h), built from its setup and stepped from its frames and changes
     // (the cars, grid, laps and words above are not used; the players' pads and inputs are ignored).
     std::shared_ptr<const sim::exact::RaceRecord> playback;
+    // A fresh live shell for a validated suspended race: built from the canonical record's setup, then replaced through
+    // exact_install_suspended_race. Not a playback and not a general save-state input.
+    std::shared_ptr<const sim::exact::RaceRecord> suspended_shell;
     // A whole-run ghost (time trial, licence test, machine test): car 0 of that run's record, as GT3 races it: a car of this
     // race after the players (its entry the run's car 0's; the solo conductors' virtual 24 flags it a ghost), its device
     // playing the run's recording (RaceRecord::run_recording: every frame but the last, then empty ones). The screen draws it
@@ -144,10 +155,18 @@ struct FieldConfig {
     // (arcade: the random draw).
     bool grid_by_power = false;
     bool grid_hp = false;
+    // Ours (Expert mode > Shuffle grid): the starting order drawn at random (race::shuffle_grid_places), the player at
+    // the 80% place (race::shuffle_player_place). The free practice's grid (grid_slots) still overrides it. One draw per
+    // race attempt: `shuffle_seed` carries the attempt's drawn seed, shared by the attempt's builds (the pre-race entry
+    // list shows the draw the race start uses); unset: a fresh draw here on every build.
+    bool shuffle_grid = false;
+    std::optional<u32> shuffle_seed;
     // Quick race's custom race: each opponent's skill, an event label whose driver overrides it takes in place of the race's
     // ("" or past the list: the race's), and the race without its event's rubber band.
     std::vector<std::string> opponent_skills;
     bool no_rubber_band = false;
+    // Quick race: each opponent's chosen tyre stage (fit_chosen_tires), -1 or past the list: its own tyres.
+    std::vector<int> opponent_tires;
     // Each opponent's car as raced (an online race's CPU car: as every machine builds it, exact_online_source); an empty label
     // or past the list: its label in `opponents`.
     std::vector<ExactCarSource> opponent_sources;
@@ -202,6 +221,17 @@ struct EventStart {
 EventStart event_start(const data::Event& ev);
 // Rolling start: the computer drives the player's car for this long after the start (300 frames).
 constexpr double kRollingAutoDrive = 5.0;
+
+// Ours (Expert mode > Shuffle grid): the player's place when the grid draws at random — the 80% place of the field's
+// cars (16 of 20) — and the opponents' places over the slots left (a permutation of 0..opponents - 1, every place once).
+int shuffle_player_place(int cars);
+std::vector<int> shuffle_grid_places(int opponents, GameRandom& rng);
+// The same draw again from a seed: one draw per race attempt (FieldConfig::shuffle_seed), shared by the attempt's field
+// builds (the pre-race entry list's draw and the race start's).
+std::vector<int> shuffle_grid_places(int opponents, u32 seed);
+// A new attempt's seed: from the system's random source, not GT3's race generator (race_info_random), which starts from
+// the same state at every launch (the same menu path drew the same grid) and drives the opponent and paint draws.
+u32 shuffle_grid_seed();
 
 // GT Mode's starting grid (gt_mode §22.1; GT3's GT race grid 0x12E670 and championship grid 0x18E190). A car's figure is its
 // whole kg (the showroom spec's mass, sim::exact::Showroom::mass) over the whole power the menus show for it (HP, BHP or CV

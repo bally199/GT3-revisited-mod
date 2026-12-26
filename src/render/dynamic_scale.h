@@ -17,7 +17,11 @@
 // Pixel 10 took 25 s). A late frame counts as a miss only if the next one does not make up for
 // it: with the frame rate capped below the display's (Pixels hold games to 60 fps on their
 // 120 Hz screens), frame times wobble around the target, 22 ms then 11 ms, while the average
-// stays on it; a frame really shown a refresh late is not followed by a short one.
+// stays on it; a frame really shown a refresh late is not followed by a short one. Slow frames that
+// do not wait in present are tried for a second at the size that would keep the target were they
+// the GPU's, once a minute: some drivers hold the CPU for the GPU before present (frames that look
+// the CPU's). If the smaller picture is faster they count as the GPU's for the next minute, else the
+// size is put back.
 
 namespace gt3r::render {
 
@@ -25,9 +29,14 @@ class DynamicScale {
 public:
     static constexpr float kMin = 0.5f, kStep = 0.05f;
 
-    // Starts over at `start_scale` (default: `max_scale`), between 50% and `max_scale`, the most it
-    // goes up to (above 1 with supersampling); `refresh_hz` = the display's (0: unknown).
-    void reset(float max_scale, float refresh_hz, float start_scale = 0);
+    // Starts over at `start_scale` (default: `max_scale`), between `min_scale` and `max_scale`, the most it
+    // goes up to (above 1 with supersampling); `refresh_hz` = the display's (0: unknown). `min_scale`: the least it goes
+    // down to, 50% unless a device test found a lower one for this device (render/device_test.h; at least
+    // platform::kMinRenderScale).
+    void reset(float max_scale, float refresh_hz, float start_scale = 0, float min_scale = kMin);
+    // Keep the scale across a change of mode. An intentional frame cap below the usual target is not a missed frame.
+    void set_refresh(float refresh_hz, float cap_fps = 0);
+    float min_scale() const { return min_; }
     // One frame: its wall time and the part spent presenting (waiting for the GPU or the
     // display). Returns the scale to render at.
     float frame(double frame_ms, double present_ms);
@@ -38,7 +47,7 @@ public:
 private:
     double target_ms_ = 1000.0 / 60.0, refresh_ms_ = 1000.0 / 60.0;
     double late_ms_ = 0;                     // the last frame, when late: judged with the next
-    float max_ = 1, scale_ = 1, before_probe_ = 1;
+    float max_ = 1, scale_ = 1, before_probe_ = 1, min_ = kMin;
     double window_ms_ = 0, present_ms_ = 0;
     int frames_ = 0, missed_ = 0;            // this window's frames; those over a refresh late
     int good_windows_ = 0, probe_after_ = 5; // windows without a miss before a step up
@@ -47,6 +56,13 @@ private:
     int ceiling_windows_ = 0;                // ...this many windows have passed
     bool probed_ = false;                    // the last change was a step up
     bool quick_ = true;                      // since the start or a load: no failed step up or step down
+    // Slow frames that do not wait in present: a trial step down tells whether the GPU's (it helps).
+    static constexpr int kTrialWindows = 60;
+    bool trial_ = false;                     // the last change was a trial step down
+    double trial_avg_ = 0;                   // the second before it
+    float before_trial_ = 1;
+    int cpu_windows_ = 0;                    // a trial did not help: none for this many windows
+    int gpu_windows_ = 0;                    // a trial helped: slow frames are the GPU's for this many
     int settle_ = 0;                         // windows not judged after a load or pause
 };
 

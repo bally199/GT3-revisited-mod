@@ -1053,9 +1053,11 @@ int mark_inside_uvs(scene::Mesh& mesh, const std::vector<scene::Vertex>* key1, c
             region |= (lo[k] > kSlack && edge_differs(*t, k, lo[k], false, lo[1 - k], hi[1 - k])) ||
                       (hi[k] < 1.0f - kSlack && edge_differs(*t, k, hi[k], true, lo[1 - k], hi[1 - k]));
         }
+        // An edge within the slack of the texture's border is stored on it, exactly 0 or 1: the
+        // renderer's region_uv insets only edges inside the texture (the sampler clamps at its border).
         for (int k = 0; k < 2 && region; ++k)
             if ((p.flags & (k == 0 ? scene::kClampU : scene::kClampV)) && hi[k] > lo[k] && (lo[k] > kSlack || hi[k] < 1.0f - kSlack))
-                p.uv_region[k] = std::max(lo[k], 0.0f), p.uv_region[k + 2] = std::min(hi[k], 1.0f);
+                p.uv_region[k] = lo[k] > kSlack ? lo[k] : 0.0f, p.uv_region[k + 2] = hi[k] < 1.0f - kSlack ? hi[k] : 1.0f;
         marked += p.flags != before;
     }
     return marked;
@@ -1116,6 +1118,14 @@ float ray_triangle(const float* o, const float* d, const std::array<std::array<f
     if (v < 0 || u + v > 1) return -2;
     bary[0] = 1 - u - v, bary[1] = u, bary[2] = v;
     return (b[0] * q[0] + b[1] * q[1] + b[2] * q[2]) / det;
+}
+
+// Whether a matrix mirrors what it places (a negative determinant: a draw scaled by -1 on an axis, as some cars draw
+// their right side's parts from the left's). Its triangles are then written in the other order, so that they face as
+// modelled: else they would be culled from the side they are seen from.
+bool mirrors(const Matrix& m) {
+    const float det = m[0] * (m[5] * m[10] - m[6] * m[9]) - m[1] * (m[4] * m[10] - m[6] * m[8]) + m[2] * (m[4] * m[9] - m[5] * m[8]);
+    return det < 0;
 }
 
 // v' = v M (row vectors) for the position, M's rotation part for the (renormalised) normal.
@@ -1193,6 +1203,7 @@ scene::Model build_model(const Gtm1& g, const Options& opt, const std::string& n
         }
         return texture_for(texset, 0);
     };
+    std::map<int, u32> max_alpha; // (frame_alpha_reflection: each texture's highest texel alpha)
     auto lowest_alpha = [&](int tex) {
         auto mt = min_alpha.find(tex);
         if (mt == min_alpha.end()) {
@@ -1205,8 +1216,9 @@ scene::Model build_model(const Gtm1& g, const Options& opt, const std::string& n
     auto& cutouts = built.cutouts;
     auto& nearest_cuts = built.nearest_cuts;
     auto& repeats = built.repeats;
-    auto cutout_for = [&](int tex, u8 method, u8 ref) -> int {
-        std::array<int, 3> key{tex, method, ref};
+    // keep (the frame alpha, Options::frame_alpha_reflection): the passing texels keep their alpha ("_cutk").
+    auto cutout_for = [&](int tex, u8 method, u8 ref, bool keep = false) -> int {
+        std::array<int, 3> key{tex, method | (keep ? 0x100 : 0), ref};
         auto it = cutouts.find(key);
         if (it != cutouts.end()) return it->second;
         scene::Texture t = model.textures[size_t(tex)];
@@ -1214,11 +1226,11 @@ scene::Model build_model(const Gtm1& g, const Options& opt, const std::string& n
         for (u32& c : t.rgba) {
             bool pass = gs_alpha_pass(c >> 24, method, ref);
             all_pass &= pass;
-            c = (c & 0x00FFFFFFu) | (pass ? 0xFF000000u : 0u);
+            c = (c & 0x00FFFFFFu) | (!pass ? 0u : keep ? std::max<u32>(c >> 24, 1u) << 24 : 0xFF000000u);
         }
         int idx = tex; // nothing cut away: keep the original
         if (!all_pass) {
-            t.name += "_cut";
+            t.name += keep ? "_cutk" : "_cut";
             model.textures.push_back(std::move(t));
             idx = int(model.textures.size() - 1);
             if (model.textures.back().nearest) nearest_cuts.push_back(idx);
@@ -1415,7 +1427,7 @@ scene::Model build_model(const Gtm1& g, const Options& opt, const std::string& n
         // only ever replaced in place), rebuilt when the pass looking changes: what the pass itself
         // adds meanwhile is never behind it.
         struct Behind {
-            float lo[3], hi[3];
+            float lo[3], hi[3], n[3]; // n: its unit normal
             const Corners* k;
             const TriWritten* tw;
         };
@@ -1430,17 +1442,24 @@ scene::Model build_model(const Gtm1& g, const Options& opt, const std::string& n
         // the destination alpha adds part of itself over the whole triangle where it adds all or
         // nothing (the Impreza's grille, the radiator behind its middle and the bumper's lip
         // behind its lower edge: public issue 362). `shell`: only an earlier reflection's
-        // triangles within 1 cm on either side (a layer over the same pixels: the Celica's glass,
-        // 5 mm inside the first reflection's triangles), their mean. < 0: nothing there.
+        // triangles within 1 cm on either side and parallel to c within 18 degrees (a layer over
+        // the same pixels: the Celica's glass, 5 mm inside the first reflection's triangles), their
+        // mean; a surface meeting c at an angle is not a layer over it (the RX-8 LM's windshield,
+        // 27 degrees off the dashboard it meets, takes none of the dashboard's alpha). < 0: nothing there.
         auto alpha_behind = [&](const Corners& c, int pass, bool shell = false) -> float {
             const float near = shell ? -0.01f : -0.002f, reach = shell ? 0.01f : 0.6f;
             if (behind_pass != pass) {
                 behind_pass = pass;
                 behind_list.clear();
                 for (const auto& [k, tw] : written_tris) {
-                    Behind b{{k[0][0], k[0][1], k[0][2]}, {k[0][0], k[0][1], k[0][2]}, &k, &tw};
+                    Behind b{{k[0][0], k[0][1], k[0][2]}, {k[0][0], k[0][1], k[0][2]}, {0, 0, 0}, &k, &tw};
                     for (const auto& p : k)
                         for (int j = 0; j < 3; ++j) b.lo[j] = std::min(b.lo[j], p[size_t(j)]), b.hi[j] = std::max(b.hi[j], p[size_t(j)]);
+                    float u[3], v[3];
+                    for (size_t j = 0; j < 3; ++j) u[j] = k[1][j] - k[0][j], v[j] = k[2][j] - k[0][j];
+                    b.n[0] = u[1] * v[2] - u[2] * v[1], b.n[1] = u[2] * v[0] - u[0] * v[2], b.n[2] = u[0] * v[1] - u[1] * v[0];
+                    if (const float l = std::sqrt(b.n[0] * b.n[0] + b.n[1] * b.n[1] + b.n[2] * b.n[2]); l > 0)
+                        for (float& x : b.n) x /= l;
                     behind_list.push_back(b);
                 }
             }
@@ -1471,6 +1490,7 @@ scene::Model build_model(const Gtm1& g, const Options& opt, const std::string& n
                     continue;
                 const TriWritten& tw = *b.tw;
                 if (tw[0].masked || tw[0].pass == pass || (shell && !tw[0].reflection)) continue;
+                if (shell && std::fabs(n[0] * b.n[0] + n[1] * b.n[1] + n[2] * b.n[2]) < 0.95f) continue; // (cos 18 degrees)
                 for (int s = 0; s < 4; ++s) {
                     float bary[3];
                     float t = ray_triangle(q[s], n, *b.k, bary);
@@ -1608,7 +1628,7 @@ scene::Model build_model(const Gtm1& g, const Options& opt, const std::string& n
             // Cars: an alpha-only pass sets the reflectivity (the frame alpha, texel x vertex alpha)
             // that the reflection passes after it over the same vertices are weighted with. It is
             // drawn over the glass, which keeps whatever alpha lay behind it.
-            if (alpha_only && opt.weighted_reflection) {
+            if (alpha_only && opt.weighted_reflection && !opt.frame_alpha_reflection) {
                 for (const Packet& pk : g.chunks[d.chunk].packets) {
                     u32 tex = pk.mat & 0x1FF;
                     const DecodedPacket& dp = decode(pk);
@@ -1640,8 +1660,9 @@ scene::Model build_model(const Gtm1& g, const Options& opt, const std::string& n
                 }
                 continue;
             }
-            if (alpha_only && !opt.static_env_maps && !opt.frame_alpha) continue;
-            if (alpha_only && !opt.frame_alpha) {
+            const bool frame_alpha = opt.frame_alpha || opt.frame_alpha_reflection;
+            if (alpha_only && !opt.static_env_maps && !frame_alpha) continue;
+            if (alpha_only && !frame_alpha) {
                 for (const Packet& pk : g.chunks[d.chunk].packets) {
                     u32 tex = pk.mat & 0x1FF;
                     const DecodedPacket& dp = decode(pk);
@@ -1683,6 +1704,7 @@ scene::Model build_model(const Gtm1& g, const Options& opt, const std::string& n
                 // headlamp lenses, the Escudo's grilles, the 787B's decks). Not reflection passes.
                 const bool car_glint =
                     opt.weighted_reflection && !dp.env_normals && d.alpha_mode == 0x58 && dp.prim.abe;
+                const bool per_pixel = opt.weighted_reflection && opt.frame_alpha_reflection;
                 // Cars: ALPHA 0x48 (Cs*As + Cd) adds to what is behind. Lamp glows drawn so: the RX-8's lit
                 // brake-lamp rings (a red ring on black, issue 379), the dusk and night cars' lamp lenses.
                 const bool car_add =
@@ -1693,7 +1715,7 @@ scene::Model build_model(const Gtm1& g, const Options& opt, const std::string& n
                 bool weighted = opt.weighted_reflection && env && d.alpha_mode == 0x58;
                 u32 base = u32(mesh.vertices.size());
                 auto prepare = [&](scene::Vertex v, const scene::Vertex& k0) {
-                    if (car_glint) {
+                    if (car_glint && !per_pixel) {
                         auto it = written_alpha.find({k0.pos[0], k0.pos[1], k0.pos[2]});
                         u32 a = it != written_alpha.end() ? std::min<u32>(255, it->second.weight) : 0u;
                         v.color = (v.color & 0x00FFFFFFu) | (a << 24);
@@ -1716,10 +1738,11 @@ scene::Model build_model(const Gtm1& g, const Options& opt, const std::string& n
                     opt.recipes->push_back({d, u32(&pk - g.chunks[d.chunk].packets.data())});
                 }
                 u32 strip_start = base;
+                const bool mirrored = d.has_matrix && mirrors(d.matrix);
                 for (u32 len : dp.strips) {
                     for (u32 i = 0; i + 2 < len; ++i) {
                         u32 a = strip_start + i, b = strip_start + i + 1, c = strip_start + i + 2;
-                        if (i & 1) std::swap(a, b);
+                        if (((i & 1) != 0) != mirrored) std::swap(a, b);
                         auto degenerate = [&](const std::vector<scene::Vertex>& vs) {
                             const float* pa = vs[a].pos;
                             const float* pb = vs[b].pos;
@@ -1826,7 +1849,7 @@ scene::Model build_model(const Gtm1& g, const Options& opt, const std::string& n
                 // for later reflection passes over the same vertices. Passes with the alpha channel
                 // write-masked (car glass) leave whatever lies behind them, which a per-vertex model
                 // cannot know; their own alpha is used as the estimate unless a real write exists.
-                if (opt.weighted_reflection && !env && !depth_only) {
+                if (opt.weighted_reflection && !per_pixel && !env && !depth_only) {
                     bool masked = (d.fb_mask & 0xFF000000u) != 0;
                     std::vector<Written> ws;
                     // An opaque pass the GS alpha-tests (as cut out below).
@@ -1856,7 +1879,7 @@ scene::Model build_model(const Gtm1& g, const Options& opt, const std::string& n
                     }
                 }
                 if (opt.program_alpha_test && d.alpha_test && prim.texture >= 0 && !dp.prim.abe) {
-                    int cut = cutout_for(prim.texture, d.alpha_test_method, d.alpha_test_ref);
+                    int cut = cutout_for(prim.texture, d.alpha_test_method, d.alpha_test_ref, per_pixel);
                     if (cut != prim.texture) prim.texture = cut, prim.flags |= scene::kAlphaTest;
                 }
                 // A blended cut-out whose failing texels write no depth: what is drawn after it shows through them.
@@ -1877,9 +1900,12 @@ scene::Model build_model(const Gtm1& g, const Options& opt, const std::string& n
                     if (!d.depth_write) prim.flags |= scene::kNoDepthWrite;
                     if (!d.cull) prim.flags |= scene::kDoubleSided;
                     // GS alpha test of the fragment alpha (texel x vertex alpha, 0x80 = 1.0):
-                    // GREATER AREF / GEQUAL AREF as a "discard alpha <= ref" threshold.
+                    // GREATER AREF / GEQUAL AREF as a "discard alpha <= ref" threshold. An opaque pre-lit
+                    // packet without a texture is tested by its vertex alpha alone (one with alpha 0
+                    // shows nothing: GT4's George V Paris has such pieces under its corners' pavement).
                     u8 m = d.alpha_test_method;
-                    if (d.alpha_test && prim.texture >= 0 && (m == 5 || m == 6)) {
+                    const bool plain = !dp.prim.tme && dp.has_colors && !dp.prim.abe;
+                    if (d.alpha_test && (prim.texture >= 0 || plain) && (m == 5 || m == 6)) {
                         float ref = (float(d.alpha_test_ref) + (m == 6 ? 0.5f : -0.5f)) / 128.0f;
                         if (ref < 0) {
                             gs_tested = true; // GEQUAL 0: every fragment passes
@@ -1890,7 +1916,7 @@ scene::Model build_model(const Gtm1& g, const Options& opt, const std::string& n
                         } else if (d.alpha_fail == 0) {
                             // Only where something can fail (keeps early depth for solid packets).
                             u32 cut = u32(ref * 255.0f);
-                            bool fails = lowest_alpha(prim.texture) <= cut;
+                            bool fails = prim.texture >= 0 && lowest_alpha(prim.texture) <= cut;
                             for (u32 vi = base; vi < mesh.vertices.size() && !fails; ++vi)
                                 fails = (mesh.vertices[vi].color >> 24) <= cut;
                             if (fails) prim.flags |= scene::kAlphaTest, prim.alpha_ref = ref;
@@ -1922,9 +1948,10 @@ scene::Model build_model(const Gtm1& g, const Options& opt, const std::string& n
                 if (dest_add) prim.flags = (prim.flags & ~u32(scene::kAlphaBlend)) | scene::kAdditive | scene::kDestAlphaAdd |
                                            scene::kNoDepthWrite;
                 if (sheen) prim.flags &= ~u32(scene::kUnlit);
-                if (car_glint) prim.flags = (prim.flags & ~u32(scene::kAlphaBlend)) | scene::kAdditive | scene::kNoDepthWrite;
+                if (car_glint) prim.flags = (prim.flags & ~u32(scene::kAlphaBlend)) | scene::kAdditive | scene::kNoDepthWrite |
+                                            (per_pixel ? u32(scene::kDestAlphaAdd) : 0u);
                 if (car_add) prim.flags = (prim.flags & ~u32(scene::kAlphaBlend)) | scene::kAdditive;
-                if (opt.frame_alpha) {
+                if (frame_alpha) {
                     if (alpha_only) { // writes only the frame alpha (texel x vertex alpha)
                         // (an alpha test only when the node program enables one: not the generic
                         // cut-out guess, which would drop the masks' low-alpha texels)
@@ -1936,7 +1963,50 @@ scene::Model build_model(const Gtm1& g, const Options& opt, const std::string& n
                 }
                 if (depth_only) prim.flags = (prim.flags & (scene::kAlphaTest | scene::kDoubleSided)) | scene::kDepthOnly | scene::kUnlit;
                 if (dp.rgb_2x) prim.flags |= scene::kVertexColor2x;
-                if (weighted) {
+                if (weighted && per_pixel) {
+                    // Cs * Ad + Cd on the frame alpha the earlier passes left, per pixel; the pass leaves
+                    // 0x80 (its vertex alpha: the reflection map's texels read TA1 = 0x80).
+                    prim.flags = scene::kAdditive | scene::kEnvironmentMap | scene::kUnlit | scene::kNoDepthWrite |
+                                 scene::kDestAlphaAdd | (prim.flags & scene::kVertexColor2x);
+                    if (d.dest_alpha_test) prim.flags |= scene::kDestAlphaTest;
+                    prim.texture = -1;
+                }
+                if (per_pixel && !(prim.flags & scene::kDepthOnly)) {
+                    // What the pass leaves in the frame alpha: kFullAlphaSome / All where its texel x vertex
+                    // alpha reaches 0x80 (255 here) on some / every fragment.
+                    prim.flags |= scene::kFrameAlpha;
+                    u32 vlo = 255, vhi = 0;
+                    for (u32 vi = base; vi < mesh.vertices.size(); ++vi) {
+                        const u32 a = mesh.vertices[vi].color >> 24;
+                        vlo = std::min(vlo, a), vhi = std::max(vhi, a);
+                    }
+                    u32 tlo = 255, thi = 255;
+                    if (prim.texture >= 0) {
+                        // (a cut-out, cutout_for with keep: its failing texels 0 and discarded, so the passing ones'
+                        // lowest alpha is the lowest drawn; the test halfway to it)
+                        const scene::Texture& tt = model.textures[size_t(prim.texture)];
+                        const bool cut = (prim.flags & scene::kAlphaTest) && tt.name.size() > 5 &&
+                                         tt.name.compare(tt.name.size() - 5, 5, "_cutk") == 0;
+                        if (cut) {
+                            tlo = 255;
+                            for (u32 c : tt.rgba.vec())
+                                if (c >> 24) tlo = std::min(tlo, c >> 24);
+                            prim.alpha_ref = float(tlo) * 0.5f / 255.0f;
+                        } else {
+                            tlo = lowest_alpha(prim.texture);
+                        }
+                        auto mt = max_alpha.find(prim.texture);
+                        if (mt == max_alpha.end()) {
+                            u32 hi = 0;
+                            for (u32 c : model.textures[size_t(prim.texture)].rgba.vec()) hi = std::max(hi, c >> 24);
+                            mt = max_alpha.emplace(prim.texture, hi).first;
+                        }
+                        thi = mt->second;
+                    }
+                    if (vhi >= 255 && thi >= 255) prim.flags |= scene::kFullAlphaSome;
+                    if (vlo >= 255 && tlo >= 255) prim.flags |= scene::kFullAlphaAll;
+                }
+                if (weighted && !per_pixel) {
                     // TEST.DATE (op 0x1D): GT3 draws these passes with DATM 0, where the frame alpha < 0x80.
                     if (d.dest_alpha_test) prim.flags |= scene::kDestAlphaTest;
                     emit_weighted_reflection(mesh, prim, written_alpha, written_tris, reflected, pass,
@@ -2193,7 +2263,8 @@ void append_part(scene::Mesh& mesh, const P& p, float w, const Matrix& m, bool h
         if (has_matrix) place_vertex(m, v);
         mesh.vertices.push_back(v);
     }
-    for (u32 i : p.indices) mesh.indices.push_back(base + i);
+    const bool flip = has_matrix && mirrors(m);
+    for (size_t k = 0; k < p.indices.size(); ++k) mesh.indices.push_back(base + p.indices[flip && k % 3 != 0 ? k + (k % 3 == 1 ? 1 : -1) : k]);
     for (scene::Primitive q : p.primitives) {
         q.first_index += first;
         mesh.primitives.push_back(q);

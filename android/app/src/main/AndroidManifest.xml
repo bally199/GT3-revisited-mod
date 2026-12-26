@@ -34,7 +34,7 @@
             android:name=".GT3Activity"
             android:label="@string/app_name"
             android:alwaysRetainTaskState="true"
-            android:launchMode="singleInstance"
+            android:launchMode="singleTask"
             android:screenOrientation="sensorLandscape"
             android:configChanges="layoutDirection|locale|grammaticalGender|fontScale|fontWeightAdjustment|orientation|uiMode|screenLayout|screenSize|smallestScreenSize|keyboard|keyboardHidden|navigation"
             android:preferMinimalPostProcessing="true"
@@ -46,7 +46,26 @@
             <intent-filter>
                 <action android:name="android.hardware.usb.action.USB_DEVICE_ATTACHED" />
             </intent-filter>
+            <!-- Join links (src/net/join_link.h): gt3r://join/<code> from gtmods.site's join page -->
+            <intent-filter>
+                <action android:name="android.intent.action.VIEW" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <category android:name="android.intent.category.BROWSABLE" />
+                <data android:scheme="gt3r" android:host="join" />
+            </intent-filter>
         </activity>
+        <!-- The device test (src/render/device_test.h): the game again, in a process of its own, so a driver
+             crash or hang there takes only the test down. -->
+        <activity
+            android:name=".DeviceTestActivity"
+            android:process=":devicetest"
+            android:taskAffinity="${applicationId}.devicetest"
+            android:excludeFromRecents="true"
+            android:noHistory="true"
+            android:screenOrientation="sensorLandscape"
+            android:configChanges="layoutDirection|locale|grammaticalGender|fontScale|fontWeightAdjustment|orientation|uiMode|screenLayout|screenSize|smallestScreenSize|keyboard|keyboardHidden|navigation"
+            android:preferMinimalPostProcessing="true"
+            android:exported="false" />
         <!-- The user data folder (mods, screenshots, settings) in the Files app and file pickers:
              app storage is private otherwise (GT3DocumentsProvider) -->
         <provider

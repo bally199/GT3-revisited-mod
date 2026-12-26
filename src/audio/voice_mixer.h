@@ -11,7 +11,8 @@
 //   ADSR1/ADSR2 envelope words
 //   reverb  effect send (VMIXEL/VMIXER), from INST region flags bit 0
 // and are mixed to 48 kHz stereo s16 with the SPU2's 4-point Gaussian
-// interpolation, hardware envelope timing and the reverb unit.
+// interpolation (or, as the player chooses, cubic or 16-tap windowed-sinc),
+// hardware envelope timing and the reverb unit.
 //
 // Thread safety: every public method may be called from any thread. The
 // game thread issues key-on/off and parameter changes; the audio thread
@@ -30,6 +31,7 @@
 
 #include <array>
 #include <atomic>
+#include <cstddef>
 #include <functional>
 #include <memory>
 #include <mutex>
@@ -66,11 +68,14 @@ class VoiceMixer {
 public:
     // The SPU2 has 2 cores x 24 voices; the game's allocator hands out only
     // the first 46 (what the last two are kept for is not known). key_on takes
-    // one of those 46; the last two (kSpareVoices) are keyed only by
+    // one of the first voice_limit() voices: kVoices (46) as on the SPU2, or up
+    // to kMaxVoices when the player raises the limit (set_voice_limit). The two
+    // spares (kSpareVoices) sit after all of them and are keyed only by
     // key_on_spare, for an app that keeps two voices of its own (a stream).
     static constexpr int kVoices = 46;
+    static constexpr int kMaxVoices = 256;
     static constexpr int kSpareVoices = 2;
-    static constexpr int kAllVoices = kVoices + kSpareVoices;
+    static constexpr int kAllVoices = kMaxVoices + kSpareVoices;
     static constexpr u32 kRate = 48000;
     // Output trim of the mix (headroom: full-level voices sum past 0 dBFS as on the SPU2).
     // The game streams its music through SPU2 voices as well, so the music and the
@@ -78,7 +83,12 @@ public:
     // factor to keep that balance (sound §2.4).
     static constexpr float kOutputTrim = 0.5f;
 
-    enum class Interpolation : u8 { Gaussian, Cubic };
+    // Gaussian: the SPU2's own 4-point filter (soft highs, as on the console).
+    // Cubic: 4-point Catmull-Rom, about as cheap. Sinc: 16-tap Kaiser-windowed
+    // sinc whose cutoff follows the voice's pitch (four bands), so samples
+    // played above their recorded rate (high revs, Doppler) do not alias; about
+    // four times Gaussian's work per sounding voice, and 0.1 ms more latency.
+    enum class Interpolation : u8 { Gaussian, Cubic, Sinc };
 
     VoiceMixer();
 
@@ -103,6 +113,8 @@ public:
     bool playing(VoiceId v) const;
     bool releasing(VoiceId v) const;
     int active_voices() const;
+    // Sounding voices key_on hands out (the spares not counted): what voice_limit() limits.
+    int keyed_voices() const;
     // Envelope level 0..1 (0 when not playing), for meters.
     float envelope(VoiceId v) const;
 
@@ -122,6 +134,14 @@ public:
 
     void set_interpolation(Interpolation i);
     Interpolation interpolation() const { return interp_; }
+
+    // How many voices key_on lets sound at once (the spares not counted),
+    // kVoices..kMaxVoices (clamped). Any free voice may take a key-on while
+    // fewer than the limit sound; at the limit key_on steals. Lowering it lets
+    // what sounds finish; key-ons steal until fewer than the limit sound.
+    // Only sounding voices cost mixing time, whatever the limit.
+    void set_voice_limit(int n);
+    int voice_limit() const { return voice_limit_.load(); }
 
     // Reverb: libsd effect mode (SpuReverb::Mode) and return volume EVOL
     // (0x7FFF = 1.0). Off by default; AudioEngine selects the game's
@@ -155,7 +175,10 @@ private:
         PsAdpcmDecoder dec;
         s16 block[28] = {};
         int block_pos = 28;
-        s32 hist[4] = {}; // oldest first, for interpolation
+        // The last 16 decoded samples, each written twice (at pos and pos + 16)
+        // so the window hist[pos + 1 .. pos + 16] is contiguous, oldest first.
+        s32 hist[32] = {};
+        u8 hist_pos = 0;
         u32 counter = 0;  // 12-bit fractional position
         u16 hw_pitch = 0x1000;
         s32 vol_l = 0, vol_r = 0;       // current (ramped)
@@ -178,7 +201,7 @@ private:
     // What a block renders with besides the voices, as it was when the block began.
     struct BlockParams {
         s32 master = 0;
-        bool gauss = true;
+        Interpolation interp = Interpolation::Gaussian;
         std::array<s32, 2> bus_gain{};
         bool ramp = true;
     };
@@ -190,20 +213,45 @@ private:
     void apply(const Change& c);
     void render_block(s16* out, size_t frames);
     void render(s16* out, size_t frames, const BlockParams& p);
-    static s32 next_sample(Voice& v);
+    static bool next_frame(Voice& v);
     static void step_envelope(Voice& v);
     static bool env_tick(Voice& v, int rate, int rate_mask, bool exponential, bool decrease);
+    static size_t run_envelope(Voice& v, s32* env, size_t frames);
+    static size_t pull_samples(Voice& v, s16* dst, size_t want);
+    // Renders up to kChunk frames of one voice into the bus sums; false once the voice stops.
+    bool render_voice(Voice& v, size_t frames, const BlockParams& p, s32* const sum[4]);
+    static constexpr size_t kChunk = 1024; // frames a voice renders at a time (render_voice)
+    // render_voice's work area, each part its own type. The parts follow one another with no
+    // padding (each a multiple of 4 bytes) and are spaced apart by more than a multiple of
+    // 4 KB, so loads from one are not held up by stores to another.
+    struct alignas(16) RenderScratch {
+        s32 env[kChunk + 40];          // the envelope's level after each frame
+        s32 smp[kChunk + 40];          // each frame's interpolated sample
+        s16 src[4 * kChunk + 208];     // the window (16), the pulled samples and the end's 0
+        s16 gauss_taps[kChunk + 20][4]; // Gaussian: each frame's four weights
+        s16 gauss_win[kChunk + 16][4];  // and its window's newest four samples
+    };
+    static_assert(offsetof(RenderScratch, smp) == sizeof(s32) * (kChunk + 40));
+    static_assert(offsetof(RenderScratch, src) == sizeof(s32) * (2 * kChunk + 80));
+    static_assert(offsetof(RenderScratch, gauss_taps) == sizeof(s32) * (4 * kChunk + 184));
+    static_assert(offsetof(RenderScratch, gauss_win) == sizeof(s32) * (6 * kChunk + 224));
+    static_assert(sizeof(RenderScratch) == sizeof(s32) * (8 * kChunk + 256));
 
     mutable std::mutex mutex_;
     std::array<Voice, kAllVoices> voices_;
     std::array<Voice, kAllVoices> block_;   // the block being rendered (mixing thread, without mutex_)
+    std::array<u16, kAllVoices> sounding_{}; // indices of the voices the block renders
+    int sounding_count_ = 0;
     bool rendering_ = false;             // a block renders: block_ and reverb_ are the mixing thread's
     std::vector<Change> changes_;        // made while it renders, replayed after it
+    std::vector<s32> sums_;              // the block's bus sums (VoiceMixer::render; the mixing thread's)
+    std::unique_ptr<RenderScratch> scratch_; // render_voice's work area, made at the first block (the mixing thread's)
     std::mutex mix_mutex_;               // one mix() at a time
     u64 clock_ = 0;
     float master_ = kOutputTrim;
     std::array<s32, 2> bus_gain_{1 << 16, 1 << 16}; // per VoiceBus, 16.16 fixed point
     Interpolation interp_ = Interpolation::Gaussian;
+    std::atomic<int> voice_limit_{kVoices};
     std::atomic<bool> surround_cue_{false};
     std::atomic<bool> volume_ramp_{true};
     SpuReverb reverb_;

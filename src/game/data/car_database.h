@@ -17,6 +17,7 @@
 // here take as they are.
 
 #include "disc/region.h"
+#include "formats/course/course_weather.h"
 #include "formats/db/gt_db.h"
 #include "game/data/mod_event_def.h"
 
@@ -33,9 +34,13 @@
 namespace gt3r {
 class Vfs;
 class Volume;
+struct GlbMaterialSettings;
 }
 namespace gt3r::race {
 struct ModLamps;
+}
+namespace gt3r::scene {
+struct Texture;
 }
 
 namespace gt3r::data {
@@ -252,8 +257,9 @@ struct Car {
     // descriptors): the same as above in every language but Japanese, where they are the
     // record's +0xE4 / +0xE6 names in Latin letters.
     std::string latin_name, latin_name_alt;
-    std::string maker; // e.g. "NISSAN"
-    u16 maker_id = 0;
+    std::string maker; // +0x104, e.g. "NISSAN"; a tuner's cars have the tuner's name ("NISMO", "Spoon")
+    u16 maker_id = 0;  // +0xE0: the program's makers' list (the dealer map's maker: NISMO's cars are NISSAN's)
+    u16 brand_id = 0;  // +0xE2: the program's brands' list, a number of its own (NISMO 27, NISSAN 28 on NTSC-U)
     u16 year = 0;
     u32 price = 0; // +0xEC, in the disc's money units (the game shows x100 in Japanese: game::GtMode::car_price)
     u8 flags = 0;  // +0xF0: bit 0 not for sale at the dealer, 1 cannot be sold / traded, 2 wheels cannot be changed
@@ -275,7 +281,7 @@ struct CarVariant { // tables 31 and 35
 struct Course {
     std::string label; // e.g. "rome", "r_rome" (reverse), "L_rome1" (license section)
     std::string name;  // e.g. "Rome Circuit"
-    u8 surface = 0;    // 0 tarmac, 2 dirt (1 = ? on 6 courses)
+    u8 surface = 0;    // the course category: 0 tarmac, 1 a wet road (wet tyres; the wet Route 5 family), 2 dirt
 };
 
 // A mod's own course (courses/<label>.ini): its name and pictures (PNG paths, "" = none) in the menus.
@@ -285,6 +291,7 @@ struct ModCourse {
     std::string logo;    // the course picker's logo
     std::string map;     // the course picker's map
     std::string picture; // the still behind the course picker (4:3)
+    course::CourseWeather weather; // [weather]: drawn and played over the course (race/weather.h), not in its file
 };
 
 struct Regulation {
@@ -327,10 +334,16 @@ struct ModCar {
     // (name, RGB 0..1) in menu order.
     std::array<std::string, kCarScenes> model_files;
     const std::string& model_file(CarScene s) const { return model_files[size_t(s)]; }
-    std::string wheel; // rim (wheel/<label> on the disc); empty = the donor's
+    std::string wheel; // rim (wheel/<label> on the disc): the front's ([model] wheel_front, else wheel); empty = the donor's
+    std::string wheel_rear; // the rear's ([model] wheel_rear, else wheel); empty = the donor's
+    std::string tire;  // host path of the tires' picture ([model] tire, a PNG); empty = the donor's
+    // Host paths of one axle's own picture ([model] tire_front, tire_rear), in place of `tire` there; empty: `tire`
+    std::string tire_front, tire_rear;
     std::optional<DriverSide> driver_side; // the side its file gives (CarDatabase::driver_side)
     float model_lower = 0; // metres to move a glTF body down from its own ground line
     std::shared_ptr<const race::ModLamps> lamps; // [lamps]: a body of its own's lamp glows (race/car_lamp_list.h)
+    // [material.<name>]: a body of its own's lighting and reflections per material (formats/model/gltf.h)
+    std::shared_ptr<const std::vector<GlbMaterialSettings>> materials;
     std::vector<std::pair<std::string, std::array<float, 3>>> paints;
     // GT Mode dealer: sold at its maker's dealer (a disc dealer, or a mod maker's) for its
     // price. Pictures are host paths of PNGs the mod bundles (empty = none): the full-screen
@@ -462,18 +475,28 @@ public:
     u16 add_unistring(std::string_view s) { return u16(unistr_.add(s)); }
     u16 add_string(std::string_view s) { return u16(paramstr_.add(s)); }
     void add_label(std::string_view l) { names_.add(l); }
-    void add_mod_car(ModCar m);
+    // tire_names: the [model] tire, tire_front and tire_rear values as written, for the Mods screen (ModCar::tire,
+    // tire_front and tire_rear are their host paths).
+    void add_mod_car(ModCar m, const std::array<std::string, 3>& tire_names = {});
     void rebuild() { decode(); }
     const std::vector<ModCar>& mod_cars() const { return mod_cars_; }
     const std::vector<ModMaker>& mod_makers() const { return mod_makers_; }
     void add_mod_maker(ModMaker m);
     const ModCar* mod_car(const std::string& label) const;
+    // Loaded on the first draw or when the Mods screen asks for warnings. Cars sharing a PNG share its pixels.
+    // `axle`: -1 the picture of [model] tire (ModCar::tire), 0 and 1 the front and rear axles' own (tire_front,
+    // tire_rear: null when not given).
+    std::shared_ptr<const scene::Texture> mod_car_tire(const ModCar& car, int axle = -1) const;
     // A course of a mod's own, from <mod>/courses/<label>.ini ([course] name, surface = tarmac | dirt, pictures): a record
     // in the course table, and its menu art in mod_courses(). Its course file is <label> in the disc's course folder
-    // (the mod's files/courses/US/<label>). A label the disc has is refused. Call rebuild() afterwards.
+    // (the mod's files/courses/US/<label>), or the one its recipe builds (formats/course/course_recipe.h; [conditions]
+    // road = wet makes the course's category the wet road's). A label the disc has is refused. Call rebuild()
+    // afterwards.
     bool load_mod_course_file(const std::string& file, const Reader& read);
     const std::vector<ModCourse>& mod_courses() const { return mod_courses_; }
     bool mod_course(const std::string& label) const;
+    // A mod course's [weather] (none for the disc's courses).
+    course::CourseWeather course_weather(const std::string& label) const;
     // --- mod events (game/data/mod_events.h) ---
     void add_mod_event(ModEvent e);
     const std::vector<ModEvent>& mod_events() const { return mod_events_; }
@@ -482,9 +505,10 @@ public:
     // Problems found while loading mod cars (one line each, naming the file).
     const std::vector<std::string>& mod_car_errors() const { return mod_car_errors_; }
     void add_mod_car_error(std::string e) { mod_car_errors_.push_back(std::move(e)); }
-    // Things a loaded mod car shows differently than its author may expect (one line each, naming the file): textures
-    // of its body the game draws white (gltf.h glb_image_warnings).
-    const std::vector<std::string>& mod_car_warnings() const { return mod_car_warnings_; }
+    // Things a mod car or event shows differently than its author may expect (one line each, naming the file): textures
+    // of a car's body the game draws white (gltf.h glb_image_warnings); what an event leaves out or changes
+    // (mod_events.h load_mod_event_files). Asking for warnings also checks the mod cars' tire pictures.
+    const std::vector<std::string>& mod_car_warnings() const;
     void add_mod_car_warning(std::string w) { mod_car_warnings_.push_back(std::move(w)); }
 
 private:
@@ -515,7 +539,9 @@ private:
     std::vector<ModCourse> mod_courses_;
     std::vector<ModEvent> mod_events_;
     std::vector<std::string> mod_car_errors_;
-    std::vector<std::string> mod_car_warnings_;
+    struct TirePictures;
+    std::shared_ptr<TirePictures> mod_tires_;
+    mutable std::vector<std::string> mod_car_warnings_;
     std::string error_;
     bool unsupported_ = false;
 };

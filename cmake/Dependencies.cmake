@@ -4,6 +4,39 @@
 
 include(FetchContent)
 
+# --- zstd: suspend-checkpoint compression (and libchdr CD images) ----------
+# Build the full upstream static library before libchdr. libchdr vendors only
+# zstd's decoder as a target also named `zstd`; exposing libzstd_static under
+# that name first makes both users share one complete implementation.
+set(ZSTD_BUILD_STATIC ON CACHE BOOL "" FORCE)
+set(ZSTD_BUILD_SHARED OFF CACHE BOOL "" FORCE)
+set(ZSTD_BUILD_PROGRAMS OFF CACHE BOOL "" FORCE)
+set(ZSTD_BUILD_TESTS OFF CACHE BOOL "" FORCE)
+set(ZSTD_BUILD_CONTRIB OFF CACHE BOOL "" FORCE)
+set(ZSTD_BUILD_DICTBUILDER OFF CACHE BOOL "" FORCE)
+set(ZSTD_BUILD_DEPRECATED OFF CACHE BOOL "" FORCE)
+set(ZSTD_LEGACY_SUPPORT OFF CACHE BOOL "" FORCE)
+set(ZSTD_MULTITHREAD_SUPPORT OFF CACHE BOOL "" FORCE)
+FetchContent_Declare(zstd_upstream
+  GIT_REPOSITORY https://github.com/facebook/zstd.git
+  GIT_TAG v1.5.7
+  GIT_SHALLOW TRUE
+  SOURCE_SUBDIR build/cmake
+  EXCLUDE_FROM_ALL)
+if(CMAKE_VERSION VERSION_LESS 3.28)
+  # FetchContent's EXCLUDE_FROM_ALL option was added in 3.28.
+  FetchContent_GetProperties(zstd_upstream)
+  if(NOT zstd_upstream_POPULATED)
+    FetchContent_Populate(zstd_upstream)
+    add_subdirectory(${zstd_upstream_SOURCE_DIR}/build/cmake ${zstd_upstream_BINARY_DIR} EXCLUDE_FROM_ALL)
+  endif()
+else()
+  FetchContent_MakeAvailable(zstd_upstream)
+endif()
+if(TARGET libzstd_static AND NOT TARGET zstd)
+  add_library(zstd ALIAS libzstd_static)
+endif()
+
 # --- libchdr: read compressed DVD/CD disc images --------------------------
 FetchContent_Declare(libchdr
   GIT_REPOSITORY https://github.com/rtissera/libchdr.git
@@ -29,7 +62,7 @@ option(GT3R_SDL_SHARED "Build the fetched SDL3 as a shared library" OFF)
 # VR headsets (docs/dev/VR.md): SDL_GPU's OpenXR support arrives with SDL 3.6, so these
 # builds take SDL from its development branch at a pinned commit (the Quest APK's
 # android/fetch-sdl.sh --xr fetches the same one); every other build stays on 3.4.
-option(GT3R_XR "OpenXR mode for VR headsets (Meta Quest, PC VR); needs SDL 3.6 with SDL_GPU OpenXR" OFF)
+option(GT3R_XR "OpenXR mode for VR headsets (Meta Quest, PC VR, Linux headsets); needs SDL 3.6 with SDL_GPU OpenXR" OFF)
 set(GT3R_SDL_TAG release-3.4.22)
 set(GT3R_SDL_SHALLOW TRUE)
 if(GT3R_XR)
@@ -47,7 +80,7 @@ endif()
 # Windows.Gaming.Input pads), as a DLL packaged with the app, plus our patch that lets it open
 # files the app was granted outside its own folders (a disc image on a USB drive).
 set(GT3R_SDL_REPOSITORY https://github.com/libsdl-org/SDL.git)
-set(GT3R_SDL_PATCH_NAMES sdl-vulkan-amd-fullscreen.patch sdl-haptic-infinite.patch)
+set(GT3R_SDL_PATCH_NAMES sdl-vulkan-amd-fullscreen.patch sdl-haptic-infinite.patch sdl-hidapi-reopen.patch)
 if(CMAKE_SYSTEM_NAME STREQUAL "WindowsStore")
   set(GT3R_SDL_REPOSITORY https://github.com/XboxEmulationHub/SDL3-uwp.git)
   set(GT3R_SDL_TAG release-uwp-3.4.14)
@@ -84,9 +117,15 @@ if(NOT SDL3_FOUND)
   find_package(Git REQUIRED)
   set(_sdl_patches ${GT3R_SDL_PATCH_NAMES})
   if(GT3R_XR)
-    set(_sdl_patches sdl-main-vulkan-amd-fullscreen.patch sdl-haptic-infinite.patch)
+    set(_sdl_patches sdl-main-vulkan-amd-fullscreen.patch sdl-haptic-infinite.patch sdl-hidapi-reopen.patch)
+  endif()
+  if(NOT GT3R_UWP AND NOT GT3R_SWITCH) # (no Vulkan there)
+    list(APPEND _sdl_patches sdl-vulkan-compute-sampling.patch)
   endif()
   set(GT3R_SDL_PATCH PATCH_COMMAND)
+  if(APPLE)
+    list(APPEND _sdl_patches sdl-metal-invariance.patch)
+  endif()
   foreach(_sdl_patch IN LISTS _sdl_patches) # (a command each: PATCHES' own semicolons wouldn't survive here)
     list(APPEND GT3R_SDL_PATCH COMMAND "${CMAKE_COMMAND}" "-DGIT=${GIT_EXECUTABLE}"
         "-DPATCHES=${CMAKE_CURRENT_LIST_DIR}/patches/${_sdl_patch}"
@@ -131,6 +170,31 @@ if(GT3R_XR)
     file(ARCHIVE_EXTRACT INPUT ${_openxr}/loader.zip DESTINATION ${_openxr}
          PATTERNS native/x64/release/bin/openxr_loader.dll)
     set(GT3R_OPENXR_LOADER ${_openxr}/native/x64/release/bin/openxr_loader.dll)
+  elseif(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    # Linux (the Steam Frame, PC VR on Linux): the same loader built from Khronos's source, as
+    # libopenxr_loader.so.1 (the name SDL opens) in the package's lib/, which the game's run path
+    # names ($ORIGIN/../lib, CMakeLists.txt). Distributions' own loaders are often older than the
+    # headers SDL builds with.
+    include(ExternalProject)
+    set(_openxr_build ${CMAKE_BINARY_DIR}/_deps/openxr_loader-build)
+    set(_openxr_timestamp)
+    if(CMAKE_VERSION VERSION_GREATER_EQUAL 3.24)
+      set(_openxr_timestamp DOWNLOAD_EXTRACT_TIMESTAMP TRUE)
+    endif()
+    ExternalProject_Add(openxr_loader_build
+      URL https://github.com/KhronosGroup/OpenXR-SDK/archive/refs/tags/release-1.1.65.tar.gz
+      URL_HASH SHA256=27aa797baf680c5f836b6138e78e59e2f72d6becfef6d4587ed9a57756d6d3b3
+      ${_openxr_timestamp}
+      SOURCE_DIR ${CMAKE_BINARY_DIR}/_deps/openxr_loader-src
+      BINARY_DIR ${_openxr_build}
+      CMAKE_ARGS -DCMAKE_BUILD_TYPE=Release -DCMAKE_C_COMPILER=${CMAKE_C_COMPILER} -DCMAKE_CXX_COMPILER=${CMAKE_CXX_COMPILER}
+                 -DBUILD_TESTS=OFF -DBUILD_API_LAYERS=OFF -DBUILD_CONFORMANCE_TESTS=OFF -DDYNAMIC_LOADER=ON
+                 -DBUILD_WITH_WAYLAND_HEADERS=OFF -DBUILD_WITH_XCB_HEADERS=OFF
+      BUILD_COMMAND ${CMAKE_COMMAND} --build ${_openxr_build} --config Release --target openxr_loader
+      INSTALL_COMMAND ""
+      BUILD_BYPRODUCTS ${_openxr_build}/src/loader/libopenxr_loader.so.1.1.65)
+    set(GT3R_OPENXR_LOADER ${_openxr_build}/src/loader/libopenxr_loader.so.1.1.65)
+    set(GT3R_OPENXR_LOADER_DIR ${_openxr_build}/src/loader)
   endif()
 endif()
 
@@ -151,4 +215,62 @@ if(NOT ZLIB_FOUND)
   FetchContent_MakeAvailable(zlib)
   add_library(ZLIB::ZLIB ALIAS zlibstatic)
   target_include_directories(zlibstatic INTERFACE ${zlib_SOURCE_DIR} ${zlib_BINARY_DIR})
+endif()
+
+# --- glslang + SPIRV-Cross: shader mods (src/render/shader_compiler.*) -----
+# A mod's GLSL post-process passes are compiled when the game loads them: glslang to SPIR-V
+# (Vulkan), SPIRV-Cross from that to MSL (Metal) and GLSL ES (OpenGL ES). Off: shader mods are
+# listed but not drawn. gt3r_shader_mods links them and defines GT3R_SHADER_MODS for the engine.
+if(EMSCRIPTEN)
+  set(_gt3r_shader_mods_default OFF)
+else()
+  set(_gt3r_shader_mods_default ON)
+endif()
+option(GT3R_SHADER_MODS "Compile shader mods' GLSL at runtime (glslang, SPIRV-Cross)" ${_gt3r_shader_mods_default})
+if(GT3R_SHADER_MODS AND NOT TARGET gt3r_shader_mods)
+  set(ENABLE_OPT OFF CACHE BOOL "" FORCE)                 # no SPIRV-Tools optimizer
+  set(ENABLE_HLSL OFF CACHE BOOL "" FORCE)
+  set(ENABLE_GLSLANG_BINARIES OFF CACHE BOOL "" FORCE)
+  set(ENABLE_SPVREMAPPER OFF CACHE BOOL "" FORCE)
+  set(ENABLE_CTEST OFF CACHE BOOL "" FORCE)
+  set(GLSLANG_TESTS OFF CACHE BOOL "" FORCE)
+  set(GLSLANG_ENABLE_INSTALL OFF CACHE BOOL "" FORCE)
+  set(BUILD_EXTERNAL OFF CACHE BOOL "" FORCE)
+  FetchContent_Declare(glslang
+    GIT_REPOSITORY https://github.com/KhronosGroup/glslang.git
+    GIT_TAG 16.6.0
+    GIT_SHALLOW TRUE
+    EXCLUDE_FROM_ALL)
+  set(SPIRV_CROSS_CLI OFF CACHE BOOL "" FORCE)
+  set(SPIRV_CROSS_ENABLE_TESTS OFF CACHE BOOL "" FORCE)
+  set(SPIRV_CROSS_ENABLE_HLSL OFF CACHE BOOL "" FORCE)
+  set(SPIRV_CROSS_ENABLE_CPP OFF CACHE BOOL "" FORCE)
+  set(SPIRV_CROSS_ENABLE_REFLECT OFF CACHE BOOL "" FORCE)
+  set(SPIRV_CROSS_ENABLE_C_API OFF CACHE BOOL "" FORCE)
+  set(SPIRV_CROSS_ENABLE_UTIL OFF CACHE BOOL "" FORCE)
+  set(SPIRV_CROSS_SHARED OFF CACHE BOOL "" FORCE)
+  set(SPIRV_CROSS_STATIC ON CACHE BOOL "" FORCE)
+  set(SPIRV_CROSS_SKIP_INSTALL ON CACHE BOOL "" FORCE)
+  set(SPIRV_CROSS_EXCEPTIONS_TO_ASSERTIONS OFF CACHE BOOL "" FORCE)
+  FetchContent_Declare(spirv_cross
+    GIT_REPOSITORY https://github.com/KhronosGroup/SPIRV-Cross.git
+    GIT_TAG vulkan-sdk-1.4.363.0
+    GIT_SHALLOW TRUE
+    EXCLUDE_FROM_ALL)
+  if(CMAKE_VERSION VERSION_LESS 3.28)
+    foreach(_dep glslang spirv_cross)
+      FetchContent_GetProperties(${_dep})
+      if(NOT ${_dep}_POPULATED)
+        FetchContent_Populate(${_dep})
+        add_subdirectory(${${_dep}_SOURCE_DIR} ${${_dep}_BINARY_DIR} EXCLUDE_FROM_ALL)
+      endif()
+    endforeach()
+  else()
+    FetchContent_MakeAvailable(glslang spirv_cross)
+  endif()
+  add_library(gt3r_shader_mods INTERFACE)
+  target_link_libraries(gt3r_shader_mods INTERFACE glslang glslang-default-resource-limits
+    spirv-cross-msl spirv-cross-glsl spirv-cross-core)
+  target_include_directories(gt3r_shader_mods SYSTEM INTERFACE ${glslang_SOURCE_DIR} ${spirv_cross_SOURCE_DIR})
+  target_compile_definitions(gt3r_shader_mods INTERFACE GT3R_SHADER_MODS=1)
 endif()

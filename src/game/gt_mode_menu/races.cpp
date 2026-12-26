@@ -119,6 +119,7 @@ void prepare_request(GameRequest& r) {
         const ExpertRules x = active_expert_rules(gt.state());
         r.expert_laps_x = x.laps_x, r.expert_wear_x = x.wear_x, r.expert_opponents = x.opponents;
         r.expert_catch_up = x.catch_up;
+        r.expert_shuffle_grid = x.shuffle_grid;
     }
     ms.last_request = r;
 }
@@ -309,3 +310,13 @@ std::optional<GameRequest> attract_demo() {
 }
 
 } // namespace gt3r::game::gt_menu
+
+namespace gt3r::game {
+
+void restore_suspended_race_request(const menu::flow::GameRequest& r) {
+    gt_menu::MenuState& ms = gt_menu::menu_state();
+    ms.last_request = r;
+    if (r.mode == "go_free_run") ms.free_run_course = r.course;
+}
+
+} // namespace gt3r::game

@@ -9,6 +9,11 @@
 set(GT3R_PACKAGING_DIR ${CMAKE_SOURCE_DIR}/packaging)
 
 if(TARGET gt3r AND IOS)
+  set_target_properties(gt3r PROPERTIES
+    MACOSX_BUNDLE_INFO_PLIST ${GT3R_PACKAGING_DIR}/Info-iOS.plist.in
+    MACOSX_BUNDLE_BUNDLE_VERSION ${PROJECT_VERSION})
+endif()
+if(TARGET gt3r AND IOS AND CMAKE_GENERATOR STREQUAL "Xcode")
   # An asset catalog with the single 1024 px icon (Xcode makes every size from it). It is a
   # directory source, so it is written at configure time; Xcode's actool compiles it.
   set(_xcassets ${CMAKE_BINARY_DIR}/gt3r-ios.xcassets)
@@ -20,10 +25,9 @@ if(TARGET gt3r AND IOS)
     " \"info\": {\"author\": \"xcode\", \"version\": 1}}\n")
   target_sources(gt3r PRIVATE ${_xcassets})
   set_source_files_properties(${_xcassets} PROPERTIES MACOSX_PACKAGE_LOCATION Resources)
-  set_target_properties(gt3r PROPERTIES
-    MACOSX_BUNDLE_INFO_PLIST ${GT3R_PACKAGING_DIR}/Info-iOS.plist.in
-    MACOSX_BUNDLE_BUNDLE_VERSION ${PROJECT_VERSION}
-    XCODE_ATTRIBUTE_ASSETCATALOG_COMPILER_APPICON_NAME AppIcon)
+  set_target_properties(gt3r PROPERTIES XCODE_ATTRIBUTE_ASSETCATALOG_COMPILER_APPICON_NAME AppIcon)
+elseif(TARGET gt3r AND IOS)
+  # (another generator: the CI compile check, no icon)
 elseif(TARGET gt3r AND APPLE)
   # .icns generated from packaging/icon.png with the macOS tools.
   set(_iconset ${CMAKE_BINARY_DIR}/gt3r.iconset)
@@ -73,6 +77,15 @@ if(TARGET gt3tool)
   set(_tools gt3tool)
 endif()
 
+# The shader mods' compilers (cmake/Dependencies.cmake, GT3R_SHADER_MODS): their own license files, from the fetched
+# sources, beside the notices.
+function(gt3r_install_shader_compiler_licenses dest)
+  if(TARGET gt3r_shader_mods)
+    install(FILES ${glslang_SOURCE_DIR}/LICENSE.txt DESTINATION ${dest} RENAME LICENSE-glslang.txt)
+    install(FILES ${spirv_cross_SOURCE_DIR}/LICENSE DESTINATION ${dest} RENAME LICENSE-SPIRV-Cross.txt)
+  endif()
+endfunction()
+
 if(APPLE)
   install(TARGETS gt3r BUNDLE DESTINATION .)
   if(_tools)
@@ -82,6 +95,7 @@ if(APPLE)
           ${CMAKE_SOURCE_DIR}/THIRD-PARTY-NOTICES.md DESTINATION .)
   install(FILES ${CMAKE_SOURCE_DIR}/third_party/fonts/barlow/OFL.txt DESTINATION . RENAME Barlow-OFL.txt)
   install(FILES ${CMAKE_SOURCE_DIR}/third_party/fonts/promptfont/OFL.txt DESTINATION . RENAME PromptFont-OFL.txt)
+  gt3r_install_shader_compiler_licenses(.)
   # Seal the finished bundle with an ad-hoc signature (no Apple account needed). The
   # linker signs only the executable; without sealing the bundle's resources the
   # signature is invalid and macOS calls a downloaded copy "damaged" instead of
@@ -105,9 +119,14 @@ elseif(WIN32)
           ${CMAKE_SOURCE_DIR}/THIRD-PARTY-NOTICES.md DESTINATION .)
   install(FILES ${CMAKE_SOURCE_DIR}/third_party/fonts/barlow/OFL.txt DESTINATION . RENAME Barlow-OFL.txt)
   install(FILES ${CMAKE_SOURCE_DIR}/third_party/fonts/promptfont/OFL.txt DESTINATION . RENAME PromptFont-OFL.txt)
+  gt3r_install_shader_compiler_licenses(.)
 else()
   include(GNUInstallDirs)
   install(TARGETS gt3r ${_tools} RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
+  if(GT3R_OPENXR_LOADER) # VR builds (cmake/Dependencies.cmake): bin/gt3r's run path is ../lib
+    install(FILES ${GT3R_OPENXR_LOADER} DESTINATION lib RENAME libopenxr_loader.so.1)
+    install(FILES ${CMAKE_SOURCE_DIR}/third_party/openxr/LICENSE DESTINATION lib RENAME LICENSE-OpenXR.txt)
+  endif()
   install(FILES ${GT3R_PACKAGING_DIR}/gt3r.desktop DESTINATION ${CMAKE_INSTALL_DATADIR}/applications)
   install(FILES ${GT3R_PACKAGING_DIR}/icon.png DESTINATION ${CMAKE_INSTALL_DATADIR}/icons/hicolor/1024x1024/apps
           RENAME gt3r.png)
@@ -117,4 +136,5 @@ else()
           RENAME Barlow-OFL.txt)
   install(FILES ${CMAKE_SOURCE_DIR}/third_party/fonts/promptfont/OFL.txt DESTINATION ${CMAKE_INSTALL_DATADIR}/doc/gt3r
           RENAME PromptFont-OFL.txt)
+  gt3r_install_shader_compiler_licenses(${CMAKE_INSTALL_DATADIR}/doc/gt3r)
 endif()

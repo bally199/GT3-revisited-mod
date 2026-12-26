@@ -36,3 +36,7 @@ dist/
 *.cer
 /angle-uwp/
 /build-uwp/
+
+# Local agent settings and reference PDFs
+.claude/
+*.pdf

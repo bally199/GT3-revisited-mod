@@ -348,6 +348,7 @@ private:
             o.repeated = canvas_ != nullptr;
             o.clear[0] = o.clear[1] = o.clear[2] = 0;
             o.clear[3] = 1;
+            o.mod_shaders = render::DrawOptions::ShaderMods::Off;
             // The game mirrors with (1, -1, 1); we use (-1, -1, 1), a rotation, so the faces
             // keep their winding and lighting (the body is left / right symmetric).
             render::DrawItem it{m.model.get(), render::scale({-1, -1, 1}), 0};
@@ -664,6 +665,7 @@ private:
         o.clear[0] = o.clear[1] = o.clear[2] = 0;
         o.clear[3] = 1;
         o.transmission = true;
+        o.mod_shaders = render::DrawOptions::ShaderMods::MenuCar;
     }
     // The render target before a picture goes in: black, alpha 1 (a transmission picture's alpha
     // lands as 1 x what it lets through, inverted: DrawOptions::transmission).
@@ -711,7 +713,8 @@ private:
     // `cap`: the cache size (0 = the platform's; the prize car page needs room for all its
     // candidates in one frame and clears beforehand, draw_car_get).
     const Loaded* car(App& app, const std::string& car, int paint, const std::string& wheel, size_t cap = 0) {
-        std::string key = car + "#" + std::to_string(paint) + "#" + wheel;
+        const bool per_pixel = app.per_pixel_reflections(); // (a changed setting builds the car again)
+        std::string key = car + "#" + std::to_string(paint) + "#" + wheel + (per_pixel ? "#p" : "");
         if (auto it = cars_.find(key); it != cars_.end()) return it->second.model ? &it->second : nullptr;
         // Phones keep fewer of the detailed menu cars (Mali drivers spend ~185 KB per texture).
         if (cars_.size() >= std::max<size_t>(cap, platform::is_mobile() ? 3u : 13u)) cars_.clear();
@@ -731,6 +734,7 @@ private:
             opt.menu_tyres = true;
             opt.floor_shadow = true;
             opt.paint = paint;
+            opt.frame_alpha_reflection = per_pixel;
             race::CarSetup setup = race::car_setup_from_database(s->gt().db(), car);
             opt.wheel_spec = setup.wheels;
             opt.body_mod = body_mod_for_car(s->gt().db(), car, paint, data::CarScene::Menu);
@@ -742,6 +746,11 @@ private:
             if (!wheel.empty() && !wheel_file) wheel_file = app.vfs()->read("wheel/" + wheel);
             else if (!opt.body_mod.wheel.empty()) wheel_file = app.vfs()->read("wheel/" + opt.body_mod.wheel);
             if (wheel_file) opt.wheel_override = *wheel_file;
+            // A fitted wheel goes on all four; else a mod car's own rear rim, when it has one.
+            if (!wheel.empty()) opt.body_mod.fit_wheel(wheel);
+            else if (opt.body_mod.own_rear_wheel() && !opt.body_mod.wheel_rear.empty())
+                if (auto rear = app.vfs()->read("wheel/" + opt.body_mod.wheel_rear))
+                    opt.body_mod.rear_rim = std::make_shared<const Bytes>(std::move(*rear));
             // A menu rim with nothing to draw: the race's (a fitted wheel's wheel/<code>, else the car's).
             if (menu_wheel || (menu_model && !wheel_file))
                 opt.stand_in_rim = [&app, model, rim = menu_wheel ? wheel : std::string()] {

@@ -1,6 +1,7 @@
 #include "app/launch_help.h"
 
 #include "app/screen_registry.h"
+#include "base/build_info.h"
 #include "gt3r_version.h"
 
 #include <algorithm>
@@ -25,9 +26,18 @@ const char kOptions[] = R"(Usage: gt3r [disc.iso|disc.chd] [options]
   --host                 start in Online battle hosting a session; its code is printed
                          (Host (IP) when no relay server is set)
   --join <code>          start in Online battle joining the session with this code
+  gt3r://join/<code>     the same, as a link (?server=<relay> joins through that relay server)
   --browse <vol path>    open the asset browser on a file in GT3.VOL
   --shot <out.png>       save frame 30 (GT3R_SHOT_FRAME) as a PNG and quit
   --dump-all             dump every texture, menu image and font for HD packs, then quit
+  --benchmark <replay>   deterministic replay benchmark; needs --benchmark-out <file>
+  --benchmark-out <file> benchmark result JSON path (input is locked during the run)
+  --benchmark-warmup <n> playback frames excluded first (default 120)
+  --benchmark-timeout <s> seconds before an unfinished benchmark ends as invalid (default 1800; 0: none)
+  --benchmark-settings <canonical|inherit>
+                         benchmark workload settings (default canonical)
+  --benchmark-music <fixed|off|inherit>
+                         benchmark replay music (default fixed disc song)
   --visible              show the window in a scripted run (--shot, the GT3R_* scripts)
   --headless             no window, sound or input from the player, in any run
   --pace <n>|display|off windowless runs: n frames a second (default 60), the display's rate, or unpaced
@@ -38,6 +48,7 @@ const char kOptions[] = R"(Usage: gt3r [disc.iso|disc.chd] [options]
   --gles-driver          Windows: --gles with the driver's, not ANGLE ([video] gpu = gles_driver)
   --no-vr                VR builds: the window, not the headset ([vr] enabled = off)
   --env NAME=value       set one of the variables below
+  --version              the version and what it was built from
   -h, --help             this text
 
 Android and iOS: one argument per line in args.txt in the user data folder.
@@ -53,7 +64,8 @@ Testing variables (in the environment, or --env NAME=value):
   GT3R_POINTER_SCRIPT=<steps>  mouse and touch in 640x360 UI units, steps split by ';':
                                wait:<frames> move:<x> <y> click:<x> <y> rclick:<x> <y>
                                drag:<x0> <y0> <x1> <y1> wheel:<n> <x> <y> tap:<x> <y>
-                               pinch:<x> <y> <from> <to>
+                               pinch:<x> <y> <from> <to> keydown:<key> keyup:<key>
+                               blur focus background foreground
   GT3R_FILE_DIALOG=<path>      answer file dialogs with this path ("-": cancel)
   GT3R_UPDATE_CHECK=1          scripted runs check for updates too (otherwise the cached answer)
   GT3R_VISIBLE=1               scripted runs show the window (--visible)
@@ -80,6 +92,8 @@ Testing variables (in the environment, or --env NAME=value):
   GT3R_EXACT_DEBUG=1           log every car of the exact race core every 2 s
   GT3R_ORIGINAL_RES=1          the 3D scene at 640x448 in a 4:3 frame
   GT3R_NO_ENV=1                no car reflections
+  GT3R_DEVICE_TEST=1           the device test starts with the game (Settings -> Display -> Performance benchmark)
+  GT3R_DEVICE_TEST_TARGET=<ms> the device test aims for this frame time, to try its whole search
   GT3R_NO_COURSE_FOG=1         the old placeholder fog
   GT3R_DEMO_SIGN=<s>           steering sign of the disc's demo inputs (default -1)
 
@@ -99,7 +113,7 @@ Testing variables (in the environment, or --env NAME=value):
   GT3R_GTSETTING_SCRIPT=<keys> its keys: up down left right cross triangle l1 r1 wait:<frames>
   GT3R_PRIZE=<event>:<place>   --screen gtprize
   GT3R_RECORDS_KEY=<key>       --screen gtrecords (default mt:M400)
-  GT3R_QUICKRACE=<key=value,...>  --screen quickrace: event car paint mt level course page laps grid catchup race save start
+  GT3R_QUICKRACE=<key=value,...>  --screen quickrace: event car paint mt level course page laps grid tires catchup race save start
   GT3R_MENU=<file>[:<page>[:<focus>]]  --screen menu opens this .pmb or .imgs file
   GT3R_MOVIE=<vol path>        --screen movies plays it (from GT3R_MOVIE_START=<s> seconds)
   GT3R_MOVIE_STILLS=1          --screen movies opens the stills gallery
@@ -117,6 +131,7 @@ Testing variables (in the environment, or --env NAME=value):
 
  Rendering and timing (docs/dev/RENDERING.md, docs/dev/VR.md)
   GT3R_HITCH=<ms>              log every frame longer than this, with its parts
+  GT3R_PROFILE=1               log the hierarchical frame profiler's report on exit
   GT3R_CRASH_TEST=<kind>       close at startup as a bug would (throw, segv, abort): the log's last line
   GT3R_DYN_CYCLE=<s>           sweep the dynamic resolution every s seconds
   GT3R_DIRECT=1                macOS: let fullscreen go direct-to-display
@@ -132,6 +147,16 @@ void print_screens(bool player) {
     for (const ScreenEntry* e : list) std::printf("  %-12s %s%s\n", e->id, e->help, e->needs_disc ? "" : " *");
 }
 
+// Windows: a GUI program has no console of its own: write to the one it was started from, if any.
+void to_console() {
+#ifdef _WIN32
+    if (AttachConsole(ATTACH_PARENT_PROCESS)) {
+        FILE* f = nullptr;
+        freopen_s(&f, "CONOUT$", "w", stdout);
+    }
+#endif
+}
+
 } // namespace
 
 bool wants_launch_help(int argc, char** argv) {
@@ -140,14 +165,20 @@ bool wants_launch_help(int argc, char** argv) {
     return false;
 }
 
+bool wants_version(int argc, char** argv) {
+    for (int i = 1; i < argc; ++i)
+        if (std::strcmp(argv[i], "--version") == 0) return true;
+    return false;
+}
+
+void print_version() {
+    to_console();
+    std::fputs(build_info_text().c_str(), stdout);
+    std::fflush(stdout);
+}
+
 void print_launch_help() {
-#if defined(_WIN32) && !GT3R_UWP
-    // A GUI program has no console of its own: write to the one it was started from, if any.
-    if (AttachConsole(ATTACH_PARENT_PROCESS)) {
-        FILE* f = nullptr;
-        freopen_s(&f, "CONOUT$", "w", stdout);
-    }
-#endif
+    to_console();
     std::printf("GT3 Revisited %s\n\n", GT3R_VERSION);
     std::fputs(kOptions, stdout);
     std::printf("\nScreens (--screen <id>; * needs no disc):\n On the home menu\n");

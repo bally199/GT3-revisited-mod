@@ -2,6 +2,7 @@
 
 #include "audio/music_file.h"
 #include "base/config.h"
+#include "base/flight_recorder.h"
 #include "base/log.h"
 #include "vfs/vfs.h"
 
@@ -60,7 +61,18 @@ bool open_pair(SDL_AudioDeviceID phys, SDL_AudioDeviceID& music, SDL_AudioDevice
     UWP_AUDIO_STEP("opening the effects device");
     voices = music ? SDL_OpenAudioDevice(phys, &kVoiceSpec) : 0;
     UWP_AUDIO_STEP("devices %s", voices ? "open" : "failed");
-    if (voices) return true;
+    if (voices) {
+        // Both streams play through the same physical device, so one line describes it.
+        SDL_AudioSpec spec{};
+        int frames = 0;
+        const char* driver = SDL_GetCurrentAudioDriver();
+        if (SDL_GetAudioDeviceFormat(music, &spec, &frames))
+            LOG_INFO("Audio device: %s driver, %s, %d Hz, %d-frame buffer", driver ? driver : "?",
+                     SDL_GetAudioFormatName(spec.format), spec.freq, frames);
+        else
+            LOG_DEBUG("Audio device format unavailable: %s", SDL_GetError());
+        return true;
+    }
     if (music) SDL_CloseAudioDevice(music);
     return false;
 }
@@ -170,6 +182,7 @@ bool AudioEngine::use_device(SDL_AudioDeviceID phys) {
     const char* name = SDL_GetAudioDeviceName(phys);
     LOG_INFO("Audio output: %s%s", phys == SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK ? "system default, " : "",
              name ? name : "?");
+    flight_recorder::record("audio", "output %s", name ? name : "default");
     return true;
 }
 

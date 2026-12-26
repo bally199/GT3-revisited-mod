@@ -1,9 +1,19 @@
 #include "audio/voice_mixer.h"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
+#include <cstring>
+#include <memory>
 
 namespace gt3r {
+
+// The envelope's step, once a voice a sample: inlined into its callers' loops (run_envelope, render_voice; in this file).
+#if defined(_MSC_VER)
+#define GT3R_MIX_INLINE __forceinline
+#else
+#define GT3R_MIX_INLINE inline __attribute__((always_inline))
+#endif
 
 namespace {
 
@@ -17,6 +27,61 @@ constexpr u8 kFlagEnd = 1, kFlagRepeat = 2, kFlagLoopStart = 4;
 // The SPU's 4-point Gaussian interpolation table (hardware constant, as
 // documented in "psx-spx"; the SPU2 uses the same filter). Indexed by bits
 // 4..11 of the pitch counter.
+// The sinc filter: 16 taps, 256 fractional positions, four cutoff bands.
+// Band b serves voices whose pitch (source rate / 48 kHz) is at most
+// kSincBandPitch[b]; its cutoff is 0.9 of the output Nyquist divided by that
+// pitch, so a sample played faster than its rate is low-passed before it is
+// resampled (no aliasing on high engine notes). Kaiser window, beta 6. Each
+// row sums to 0x7FFF (unity at DC). Tap k weighs the window's sample k; the
+// output falls t of the way from sample 7 to sample 8. 32 KB, built once.
+constexpr int kSincTaps = 16, kSincPhases = 256, kSincBands = 4;
+constexpr u16 kSincBandPitch[kSincBands] = {0x1000, 0x1800, 0x2400, 0x4000};
+using SincTable = std::array<std::array<std::array<s16, kSincTaps>, kSincPhases>, kSincBands>;
+
+double bessel_i0(double x) {
+    double sum = 1, term = 1;
+    for (int k = 1; k < 32; ++k) {
+        term *= (x / (2 * k)) * (x / (2 * k));
+        sum += term;
+    }
+    return sum;
+}
+
+const SincTable& sinc_table() {
+    static const auto table = [] {
+        auto t = std::make_unique<SincTable>();
+        constexpr double kPi = 3.14159265358979323846, kBeta = 6.0;
+        const double i0b = bessel_i0(kBeta);
+        for (int b = 0; b < kSincBands; ++b) {
+            const double fc = 0.9 * 4096.0 / kSincBandPitch[b];
+            for (int ph = 0; ph < kSincPhases; ++ph) {
+                const double frac = ph / double(kSincPhases);
+                double w[kSincTaps], sum = 0;
+                for (int k = 0; k < kSincTaps; ++k) {
+                    const double x = (k - 7) - frac;
+                    const double r = x / 8.5; // window half-width: just past the outermost tap
+                    const double win = std::abs(r) < 1 ? bessel_i0(kBeta * std::sqrt(1 - r * r)) / i0b : 0;
+                    const double sinc = x == 0 ? 1.0 : std::sin(kPi * fc * x) / (kPi * fc * x);
+                    w[k] = sinc * win;
+                    sum += w[k];
+                }
+                int total = 0;
+                for (int k = 0; k < kSincTaps; ++k)
+                    total += (*t)[b][ph][k] = s16(std::lround(w[k] / sum * 32767.0));
+                (*t)[b][ph][frac < 0.5 ? 7 : 8] += s16(32767 - total); // rounding to the nearest tap
+            }
+        }
+        return t;
+    }();
+    return *table;
+}
+
+int sinc_band(u16 hw_pitch) {
+    int b = 0;
+    while (b < kSincBands - 1 && hw_pitch > kSincBandPitch[b]) ++b;
+    return b;
+}
+
 constexpr s16 kGauss[512] = {
     -1, -1, -1, -1, -1, -1, -1, -1,
     -1, -1, -1, -1, -1, -1, -1, -1,
@@ -92,10 +157,10 @@ VoiceMixer::VoiceMixer() {
 }
 
 VoiceMixer::Voice* VoiceMixer::find(VoiceId id) {
-    u32 idx = id.value & 0xFF;
+    u32 idx = id.value & 0x1FF;
     if (!id.valid() || idx >= u32(kAllVoices)) return nullptr;
     Voice& v = voices_[idx];
-    return (v.gen == (id.value >> 8) && v.phase != Phase::Off) ? &v : nullptr;
+    return (v.gen == (id.value >> 9) && v.phase != Phase::Off) ? &v : nullptr;
 }
 
 const VoiceMixer::Voice* VoiceMixer::find(VoiceId id) const { return const_cast<VoiceMixer*>(this)->find(id); }
@@ -103,16 +168,20 @@ const VoiceMixer::Voice* VoiceMixer::find(VoiceId id) const { return const_cast<
 VoiceId VoiceMixer::key_on(const VoiceParams& p) {
     if (!p.data || p.start + PsAdpcmDecoder::kFrameBytes > p.data->size()) return {};
     std::lock_guard lock(mutex_);
-    // A free voice first. Otherwise steal like the game's allocator: only
-    // voices whose priority value is >= the request's, preferring the
-    // highest value, then the oldest.
-    int pick = -1;
-    for (int i = 0; i < kVoices && pick < 0; ++i)
-        if (voices_[i].phase == Phase::Off) pick = i;
+    // A free voice while fewer than the limit sound. Otherwise steal like the
+    // game's allocator: only voices whose priority value is >= the request's,
+    // preferring the highest value, then the oldest.
+    int pick = -1, sounding = 0;
+    for (int i = 0; i < kMaxVoices; ++i) {
+        if (voices_[i].phase != Phase::Off) ++sounding;
+        else if (pick < 0) pick = i;
+    }
+    if (sounding >= voice_limit_.load()) pick = -1;
     if (pick < 0) {
         int best_prio = -1;
         u64 best_age = ~0ull;
-        for (int i = 0; i < kVoices; ++i) {
+        for (int i = 0; i < kMaxVoices; ++i) {
+            if (voices_[i].phase == Phase::Off) continue;
             const Voice& v = voices_[i];
             if (v.priority < p.priority) continue;
             if (v.priority > best_prio || (v.priority == best_prio && v.age < best_age))
@@ -126,12 +195,12 @@ VoiceId VoiceMixer::key_on(const VoiceParams& p) {
 VoiceId VoiceMixer::key_on_spare(int spare, const VoiceParams& p) {
     if (spare < 0 || spare >= kSpareVoices || !p.data || p.start + PsAdpcmDecoder::kFrameBytes > p.data->size()) return {};
     std::lock_guard lock(mutex_);
-    return key_on_at(kVoices + spare, p);
+    return key_on_at(kMaxVoices + spare, p);
 }
 
 VoiceId VoiceMixer::key_on_at(int pick, const VoiceParams& p) {
     Voice& v = voices_[pick];
-    u32 gen = (v.gen + 1) & 0xFFFFFF;
+    u32 gen = (v.gen + 1) & 0x7FFFFF;
     v = Voice{};
     v.gen = gen ? gen : 1;
     v.phase = Phase::Attack;
@@ -146,7 +215,7 @@ VoiceId VoiceMixer::key_on_at(int pick, const VoiceParams& p) {
     v.priority = p.priority;
     v.bus = u8(p.bus);
     v.age = ++clock_;
-    const VoiceId id{u32(pick) | (v.gen << 8)};
+    const VoiceId id{u32(pick) | (v.gen << 9)};
     if (rendering_) {
         Change c(Change::Kind::KeyOn, id);
         c.voice = v;
@@ -199,7 +268,7 @@ void VoiceMixer::change(Change c) {
 void VoiceMixer::apply(const Change& c) {
     using Kind = Change::Kind;
     switch (c.kind) {
-    case Kind::KeyOn: voices_[c.id.value & 0xFF] = c.voice; return;
+    case Kind::KeyOn: voices_[c.id.value & 0x1FF] = c.voice; return;
     case Kind::StopAll:
         for (auto& v : voices_) {
             v.phase = Phase::Off;
@@ -250,6 +319,11 @@ int VoiceMixer::active_voices() const {
     return int(std::count_if(voices_.begin(), voices_.end(), [](const Voice& v) { return v.phase != Phase::Off; }));
 }
 
+int VoiceMixer::keyed_voices() const {
+    std::lock_guard lock(mutex_);
+    return int(std::count_if(voices_.begin(), voices_.begin() + kMaxVoices, [](const Voice& v) { return v.phase != Phase::Off; }));
+}
+
 float VoiceMixer::envelope(VoiceId id) const {
     std::lock_guard lock(mutex_);
     const Voice* v = find(id);
@@ -275,6 +349,8 @@ void VoiceMixer::set_interpolation(Interpolation i) {
     std::lock_guard lock(mutex_);
     interp_ = i;
 }
+
+void VoiceMixer::set_voice_limit(int n) { voice_limit_ = std::clamp(n, kVoices, kMaxVoices); }
 
 void VoiceMixer::set_reverb(int mode, s16 depth_l, s16 depth_r) {
     std::lock_guard lock(mutex_);
@@ -305,30 +381,43 @@ void VoiceMixer::set_tick_hook(std::function<void()> hook, u32 samples_per_tick)
     until_tick_ = 0;
 }
 
-// Pulls the next decoded sample, following the frame flags the way the SPU
+// Decodes the voice's next frame, following the frame flags the way the SPU
 // does: a loop-start frame latches the loop address; after an end frame the
-// voice jumps to the loop address if the repeat flag is set, else it stops.
-s32 VoiceMixer::next_sample(Voice& v) {
-    if (v.block_pos >= 28) {
-        if (v.frame_flags & kFlagEnd) {
-            if (v.frame_flags & kFlagRepeat) {
-                v.addr = v.loop_addr;
-            } else {
-                v.ended = true;
-                return 0;
-            }
-        }
-        if (v.addr + PsAdpcmDecoder::kFrameBytes > v.data->size()) {
+// voice jumps to the loop address if the repeat flag is set, else it stops
+// (false, and the voice is marked ended).
+bool VoiceMixer::next_frame(Voice& v) {
+    if (v.frame_flags & kFlagEnd) {
+        if (v.frame_flags & kFlagRepeat) {
+            v.addr = v.loop_addr;
+        } else {
             v.ended = true;
-            return 0;
+            return false;
         }
-        const u8* f = v.data->data() + v.addr;
-        if (f[1] & kFlagLoopStart) v.loop_addr = v.addr;
-        v.frame_flags = v.dec.decode_frame(f, v.block);
-        v.addr += PsAdpcmDecoder::kFrameBytes;
-        v.block_pos = 0;
     }
-    return v.block[v.block_pos++];
+    if (v.addr + PsAdpcmDecoder::kFrameBytes > v.data->size()) {
+        v.ended = true;
+        return false;
+    }
+    const u8* f = v.data->data() + v.addr;
+    if (f[1] & kFlagLoopStart) v.loop_addr = v.addr;
+    v.frame_flags = v.dec.decode_frame(f, v.block);
+    v.addr += PsAdpcmDecoder::kFrameBytes;
+    v.block_pos = 0;
+    return true;
+}
+
+// The voice's next `want` decoded samples, in order, into `dst`. Returns how many it
+// gave: fewer than `want` when the voice ended (the sample that found the end is not given).
+size_t VoiceMixer::pull_samples(Voice& v, s16* dst, size_t want) {
+    size_t got = 0;
+    while (got < want) {
+        if (v.block_pos >= 28 && !next_frame(v)) break;
+        const size_t k = std::min(size_t(28 - v.block_pos), want - got);
+        std::copy_n(v.block + v.block_pos, k, dst + got);
+        v.block_pos += int(k);
+        got += k;
+    }
+    return got;
 }
 
 // One envelope step in the hardware's counter model. A rate (0..127) picks a
@@ -338,7 +427,10 @@ s32 VoiceMixer::next_sample(Voice& v) {
 // moves. Exponential decrease scales the step by the level; exponential
 // increase slows down above 0x6000. Returns false once the level has hit
 // the end of its range in the direction of travel.
-bool VoiceMixer::env_tick(Voice& v, int rate, int rate_mask, bool exponential, bool decrease) {
+namespace {
+// The step and counter increment of one envelope tick at level `env`.
+GT3R_MIX_INLINE void env_rate(int rate, int rate_mask, bool exponential, bool decrease, s32 env, s32& step_out,
+                              u32& inc_out) {
     s32 step = decrease ? -8 + (rate & 3) : 7 - (rate & 3);
     u32 inc = 0x8000;
     if (rate < 44) {
@@ -350,13 +442,21 @@ bool VoiceMixer::env_tick(Voice& v, int rate, int rate_mask, bool exponential, b
     }
     if (exponential) {
         if (decrease) {
-            step = s32((s64(step) * v.env) >> 15);
-        } else if (v.env > 0x6000) {
+            step = s32((s64(step) * env) >> 15);
+        } else if (env > 0x6000) {
             if (rate < 40) step >>= 2;
             else if (rate >= 44) inc >>= 2;
             else step >>= 1, inc >>= 1;
         }
     }
+    step_out = step, inc_out = inc;
+}
+} // namespace
+
+GT3R_MIX_INLINE bool VoiceMixer::env_tick(Voice& v, int rate, int rate_mask, bool exponential, bool decrease) {
+    s32 step;
+    u32 inc;
+    env_rate(rate, rate_mask, exponential, decrease, v.env, step, inc);
     v.env_counter += inc;
     if (v.env_counter & 0x8000) {
         v.env_counter = 0;
@@ -365,7 +465,7 @@ bool VoiceMixer::env_tick(Voice& v, int rate, int rate_mask, bool exponential, b
     return decrease ? v.env > 0 : v.env < kEnvMax;
 }
 
-void VoiceMixer::step_envelope(Voice& v) {
+GT3R_MIX_INLINE void VoiceMixer::step_envelope(Voice& v) {
     switch (v.phase) {
     case Phase::Attack:
         if (!env_tick(v, (v.adsr1 >> 8) & 0x7F, 0x7F, (v.adsr1 & 0x8000) != 0, false)) {
@@ -393,6 +493,35 @@ void VoiceMixer::step_envelope(Voice& v) {
         break;
     case Phase::Off: break;
     }
+}
+
+// Steps the envelope over up to `frames` frames, writing the level after each step to
+// env[]; returns the frames stepped: all of them, or up to and including the one whose
+// step ended the voice (Release reaching 0). A sustain that cannot move (its rate never
+// ticks, or the level sits at the end it moves towards) is done in one go: only the
+// counter moves, wrapping to 0 each time it reaches 0x8000, as tick by tick.
+size_t VoiceMixer::run_envelope(Voice& v, s32* env, size_t frames) {
+    if (v.phase == Phase::Sustain) {
+        const bool decrease = (v.adsr2 & 0x4000) != 0;
+        s32 step;
+        u32 inc;
+        env_rate((v.adsr2 >> 6) & 0x7F, 0x7F, (v.adsr2 & 0x8000) != 0, decrease, v.env, step, inc);
+        if (inc == 0 || v.env == (decrease ? 0 : kEnvMax)) {
+            if (inc) {
+                const u64 c0 = v.env_counter, first = (0x8000 - c0 + inc - 1) / inc; // ticks to the first wrap
+                if (frames < first) v.env_counter = u32(c0 + u64(frames) * inc);
+                else v.env_counter = u32(((frames - first) % ((0x8000 + inc - 1) / inc)) * inc);
+            }
+            std::fill_n(env, frames, v.env);
+            return frames;
+        }
+    }
+    for (size_t n = 0; n < frames; ++n) {
+        step_envelope(v);
+        env[n] = v.env;
+        if (v.phase == Phase::Off) return n + 1;
+    }
+    return frames;
 }
 
 void VoiceMixer::mix(s16* out, size_t frames) {
@@ -424,88 +553,262 @@ void VoiceMixer::render_block(s16* out, size_t frames) {
     BlockParams p;
     {
         std::lock_guard lock(mutex_);
-        block_ = voices_;
+        // Only the sounding voices are copied, rendered and copied back.
+        sounding_count_ = 0;
+        for (int i = 0; i < kAllVoices; ++i)
+            if (voices_[size_t(i)].phase != Phase::Off) {
+                sounding_[size_t(sounding_count_++)] = u16(i);
+                block_[size_t(i)] = voices_[size_t(i)];
+            }
         p.master = s32(master_ * 4096.0f);
-        p.gauss = interp_ == Interpolation::Gaussian;
+        p.interp = interp_;
         p.bus_gain = bus_gain_;
         p.ramp = volume_ramp_;
         rendering_ = true;
     }
     render(out, frames, p);
     std::lock_guard lock(mutex_);
-    voices_.swap(block_);
+    for (int k = 0; k < sounding_count_; ++k) {
+        const size_t i = sounding_[size_t(k)];
+        voices_[i] = std::move(block_[i]);
+        block_[i].data.reset();
+    }
     rendering_ = false;
     for (const Change& c : changes_) apply(c);
     changes_.clear();
 }
 
+namespace {
+// kGauss as four taps per position, in the order they weigh the window's newest four
+// samples (oldest first): one load per output sample instead of four.
+struct GaussTaps {
+    std::array<std::array<s16, 4>, 256> t{};
+    constexpr GaussTaps() {
+        for (int i = 0; i < 256; ++i) t[size_t(i)] = {kGauss[0x0FF - i], kGauss[0x1FF - i], kGauss[0x100 + i], kGauss[i]};
+    }
+};
+constexpr GaussTaps kGaussTaps;
+
+// True when every sinc row's absolute weights sum below 0x10000: a 16-tap sum of s16
+// samples then stays inside s32 (|acc| < 0x10000 * 0x8000), so it may be summed in s32.
+bool sinc_fits_s32() {
+    static const bool fits = [] {
+        const SincTable& t = sinc_table();
+        for (const auto& band : t)
+            for (const auto& row : band) {
+                s32 total = 0;
+                for (s16 w : row) total += w < 0 ? -s32(w) : s32(w);
+                if (total >= 0x10000) return false;
+            }
+        return true;
+    }();
+    return fits;
+}
+
+// out[n] = the sum of taps[n][k] * win4[n][k] >> 15 over the four k (each product scaled on its own).
+void gauss_rows(size_t count, const s16 (*__restrict taps)[4], const s16 (*__restrict win4)[4], s32* __restrict out) {
+    for (size_t n = 0; n < count; ++n)
+        out[n] = ((taps[n][0] * win4[n][0]) >> 15) + ((taps[n][1] * win4[n][1]) >> 15) +
+                 ((taps[n][2] * win4[n][2]) >> 15) + ((taps[n][3] * win4[n][3]) >> 15);
+}
+
+// Adds a voice's frames to its bus sums: e = sample * envelope, then each side's
+// volume, eased towards its target by at most kVolSlew a frame (n + 1 frames in,
+// the volume is l0 + clamp(dl, -(n + 1) * kVolSlew, (n + 1) * kVolSlew), what easing
+// frame by frame gives). Kept free of branches so the compiler vectorizes it.
+template <bool kRamp, bool kWet>
+void add_voice(size_t count, const s32* __restrict smp, const s32* __restrict env, s32 l0, s32 r0, s32 dl, s32 dr,
+               s32* const sum[4]) {
+    // The planes never overlap (VoiceMixer::render): said so, the loop needs no overlap checks to vectorize.
+    s32* __restrict dry_l = sum[0];
+    s32* __restrict dry_r = sum[1];
+    s32* __restrict wet_l = sum[2];
+    s32* __restrict wet_r = sum[3];
+    for (size_t n = 0; n < count; ++n) {
+        const s32 e = (smp[n] * env[n]) >> 15; // |smp| <= 0x8000 + a little, env <= 0x7FFF: inside s32
+        s32 vl = l0, vr = r0;
+        if constexpr (kRamp) {
+            const s32 lim = s32(n + 1) * kVolSlew;
+            vl += std::clamp(dl, -lim, lim);
+            vr += std::clamp(dr, -lim, lim);
+        }
+        const s32 l = (e * vl) >> 14, r = (e * vr) >> 14;
+        dry_l[n] += l;
+        dry_r[n] += r;
+        if constexpr (kWet) {
+            wet_l[n] += l;
+            wet_r[n] += r;
+        }
+    }
+}
+} // namespace
+
+// One voice over up to kChunk frames, in passes that each run straight through:
+// the envelope (it does not depend on the samples), the source samples the frames
+// consume (decoded in runs), the interpolation of every frame, then the sums.
+// Frame by frame this is: advance the position by pitch/0x1000 samples (decoding
+// as it goes; a voice whose data ends stops on that frame, silent and before its
+// envelope steps), interpolate, step the envelope, ease the volume, add; a voice
+// whose envelope ends stops after adding that frame. The voice's state afterwards is
+// what frame by frame leaves.
+bool VoiceMixer::render_voice(Voice& v, size_t frames, const BlockParams& p, s32* const sum[4]) {
+    RenderScratch& s = *scratch_;
+    s32* const env = s.env;
+    s32* const smp = s.smp;
+    s16* const src = s.src;
+    s16(*const taps)[4] = s.gauss_taps;
+    s16(*const win4)[4] = s.gauss_win;
+
+    const Phase phase0 = v.phase;
+    const s32 env0 = v.env;
+    const u32 env_counter0 = v.env_counter;
+    size_t count = run_envelope(v, env, frames);
+    const bool env_end = v.phase == Phase::Off;
+
+    // The source: the 16-sample window as it is, then what the frames consume. Frame n has
+    // consumed (c0 + (n + 1) * pitch) >> 12 samples; its window starts there.
+    for (int t = 0; t < 16; ++t) src[t] = s16(v.hist[v.hist_pos + 1 + t]);
+    const u32 pitch = v.hw_pitch, c0 = v.counter;
+    const size_t want = size_t((u64(c0) + u64(count) * pitch) >> 12);
+    const size_t got = pull_samples(v, src + 16, want);
+    size_t pushed = want;
+    const bool ended = got < want;
+    if (ended) {
+        // The pull that found the end still moved the position and entered a 0, on the
+        // first frame that needed sample `got`; that frame and the rest are not rendered,
+        // and the envelope stepped only for the frames before it.
+        src[16 + got] = 0;
+        pushed = got + 1;
+        const size_t stop = size_t(((u64(got) + 1) * 0x1000 - c0 + pitch - 1) / pitch) - 1;
+        v.phase = phase0, v.env = env0, v.env_counter = env_counter0;
+        for (size_t n = 0; n < stop; ++n) step_envelope(v);
+        v.counter = u32(u64(c0) + (u64(stop) + 1) * pitch - (u64(got) + 1) * 0x1000);
+        count = stop;
+    } else {
+        v.counter = u32((u64(c0) + u64(count) * pitch) & 0xFFF);
+    }
+    v.hist_pos = u8((v.hist_pos + pushed) & 15);
+    for (int t = 0; t < 16; ++t) {
+        const int i = (v.hist_pos + 1 + t) & 15;
+        v.hist[i] = v.hist[i + 16] = src[pushed + size_t(t)];
+    }
+
+    // Interpolation of each frame, between its window's samples at the fraction left
+    // in its position (positions are relative to the window's start).
+    u32 x = c0;
+    switch (p.interp) {
+    case Interpolation::Gaussian:
+        // Four taps from the table, each product scaled down on its own as the hardware does.
+        // Each frame's weights and samples are gathered first, so the arithmetic runs over
+        // plain rows the compiler can vectorize.
+        for (size_t n = 0; n < count; ++n) {
+            x += pitch;
+            std::memcpy(win4[n], src + (x >> 12) + 12, sizeof win4[n]);
+            std::memcpy(taps[n], kGaussTaps.t[(x >> 4) & 0xFF].data(), sizeof taps[n]);
+        }
+        gauss_rows(count, taps, win4, smp);
+        break;
+    case Interpolation::Cubic:
+        // 4-point Catmull-Rom between hist[1] and hist[2].
+        for (size_t n = 0; n < count; ++n) {
+            x += pitch;
+            const s16* w = src + (x >> 12) + 12;
+            const s32 p0 = w[0], p1 = w[1], p2 = w[2], p3 = w[3];
+            s64 a = -p0 + 3 * p1 - 3 * p2 + p3;
+            s64 b = 2 * p0 - 5 * p1 + 4 * p2 - p3;
+            s64 c = -p0 + p2;
+            s64 t = s32(x & 0xFFF);
+            s64 val = (((a * t >> 12) * t >> 12) * t >> 12) + ((b * t >> 12) * t >> 12) + (c * t >> 12) + 2 * p1;
+            smp[n] = s32(std::clamp<s64>(val / 2, -32768, 32767));
+        }
+        break;
+    case Interpolation::Sinc: {
+        // Between win[7] and win[8], at the position's top 8 fraction bits, in the band of the voice's pitch.
+        const auto& rows = sinc_table()[size_t(sinc_band(u16(pitch)))];
+        if (sinc_fits_s32()) {
+            for (size_t n = 0; n < count; ++n) {
+                x += pitch;
+                const s16* w = src + (x >> 12);
+                const s16* k = rows[(x >> 4) & 0xFF].data();
+                s32 acc = 0;
+                for (int t = 0; t < kSincTaps; ++t) acc += s32(k[t]) * w[t];
+                smp[n] = std::clamp(acc >> 15, -32768, 32767);
+            }
+        } else {
+            for (size_t n = 0; n < count; ++n) {
+                x += pitch;
+                const s16* w = src + (x >> 12);
+                const s16* k = rows[(x >> 4) & 0xFF].data();
+                s64 acc = 0;
+                for (int t = 0; t < kSincTaps; ++t) acc += s32(k[t]) * w[t];
+                smp[n] = s32(std::clamp<s64>(acc >> 15, -32768, 32767));
+            }
+        }
+        break;
+    }
+    }
+
+    // The sums, the volume eased (or taken at once on the first frame).
+    const s32 l0 = p.ramp ? v.vol_l : v.target_l, r0 = p.ramp ? v.vol_r : v.target_r;
+    const s32 dl = v.target_l - l0, dr = v.target_r - r0;
+    const bool ramp = dl != 0 || dr != 0;
+    if (ramp && v.reverb) add_voice<true, true>(count, smp, env, l0, r0, dl, dr, sum);
+    else if (ramp) add_voice<true, false>(count, smp, env, l0, r0, dl, dr, sum);
+    else if (v.reverb) add_voice<false, true>(count, smp, env, l0, r0, dl, dr, sum);
+    else add_voice<false, false>(count, smp, env, l0, r0, dl, dr, sum);
+    if (count) {
+        const s32 lim = s32(std::min<size_t>(count, 0x10000)) * kVolSlew;
+        v.vol_l = l0 + std::clamp(dl, -lim, lim);
+        v.vol_r = r0 + std::clamp(dr, -lim, lim);
+    }
+
+    if (ended || env_end) {
+        v.phase = Phase::Off;
+        v.data.reset();
+        return false;
+    }
+    return true;
+}
+
 void VoiceMixer::render(s16* out, size_t frames, const BlockParams& p) {
     const s32 master = p.master;
-    const bool gauss = p.gauss;
     const bool rev = reverb_.mode() != SpuReverb::Off;
     // Each bus sums its voices on its own and is scaled by its gain before the mix (a
     // gain of 1 leaves the sum unchanged), so the reverb return follows the gains too.
-    auto scaled = [&p](const s32 (&sum)[2]) {
-        return s32((s64(sum[0]) * p.bus_gain[0] + s64(sum[1]) * p.bus_gain[1]) >> 16);
-    };
-    for (size_t n = 0; n < frames; ++n) {
-        s32 bus_l[2] = {}, bus_r[2] = {}, bus_wet_l[2] = {}, bus_wet_r[2] = {};
-        for (Voice& v : block_) {
-            if (v.phase == Phase::Off) continue;
-            // Advance the source position by pitch/0x1000 samples.
-            v.counter += v.hw_pitch;
-            while (v.counter >= 0x1000 && !v.ended) {
-                v.counter -= 0x1000;
-                s32 s = next_sample(v);
-                v.hist[0] = v.hist[1];
-                v.hist[1] = v.hist[2];
-                v.hist[2] = v.hist[3];
-                v.hist[3] = s;
-            }
-            if (v.ended) {
-                v.phase = Phase::Off;
-                v.data.reset();
-                continue;
-            }
-            const s32 p0 = v.hist[0], p1 = v.hist[1], p2 = v.hist[2], p3 = v.hist[3];
-            s32 sample;
-            if (gauss) {
-                // Four taps from the table, each product scaled down on its
-                // own as the hardware does.
-                const u32 i = (v.counter >> 4) & 0xFF;
-                sample = ((kGauss[0x0FF - i] * p0) >> 15) + ((kGauss[0x1FF - i] * p1) >> 15) +
-                         ((kGauss[0x100 + i] * p2) >> 15) + ((kGauss[i] * p3) >> 15);
-            } else {
-                // 4-point Catmull-Rom between hist[1] and hist[2].
-                s64 a = -p0 + 3 * p1 - 3 * p2 + p3;
-                s64 b = 2 * p0 - 5 * p1 + 4 * p2 - p3;
-                s64 c = -p0 + p2;
-                s64 t = s32(v.counter);
-                s64 val = (((a * t >> 12) * t >> 12) * t >> 12) + ((b * t >> 12) * t >> 12) + (c * t >> 12) + 2 * p1;
-                sample = s32(std::clamp<s64>(val / 2, -32768, 32767));
-            }
-
-            step_envelope(v);
-            s32 e = s32((s64(sample) * v.env) >> 15);
-
-            // Slew volume towards the target (or take it at once).
-            if (p.ramp) {
-                v.vol_l += std::clamp(v.target_l - v.vol_l, -kVolSlew, kVolSlew);
-                v.vol_r += std::clamp(v.target_r - v.vol_r, -kVolSlew, kVolSlew);
-            } else {
-                v.vol_l = v.target_l, v.vol_r = v.target_r;
-            }
-            s32 l = (e * v.vol_l) >> 14, r = (e * v.vol_r) >> 14;
-            bus_l[v.bus] += l;
-            bus_r[v.bus] += r;
-            if (v.reverb) bus_wet_l[v.bus] += l, bus_wet_r[v.bus] += r;
-            if (v.phase == Phase::Off) v.data.reset();
+    auto scaled = [&p](s32 bus0, s32 bus1) { return s32((s64(bus0) * p.bus_gain[0] + s64(bus1) * p.bus_gain[1]) >> 16); };
+    // A voice at a time over the whole block, into the block's sums: eight planes of
+    // `frames` (dry left, dry right, wet left, wet right; bus 0 then bus 1 in each). The
+    // same sums as frame by frame (integer additions, in any order).
+    constexpr size_t kSums = 8;
+    const size_t stride = frames + 40; // planes apart by more than a multiple of 4 KB (see render_voice)
+    if (sums_.size() < stride * kSums) sums_.resize(stride * kSums);
+    std::fill_n(sums_.begin(), stride * kSums, 0);
+    if (!scratch_) scratch_ = std::make_unique<RenderScratch>();
+    s32* const plane = sums_.data();
+    for (int k = 0; k < sounding_count_; ++k) {
+        Voice& v = block_[sounding_[size_t(k)]];
+        if (v.phase == Phase::Off) continue;
+        const size_t bus = v.bus;
+        // A chunk consumes at most 4 * kChunk + 4 source samples at any pitch up to 0x4000.
+        const size_t most = std::clamp<size_t>((size_t(4 * kChunk + 4) * 0x1000 - 0xFFF) / std::max<u32>(v.hw_pitch, 1), 1, kChunk);
+        for (size_t done = 0; done < frames;) {
+            const size_t n = std::min(most, frames - done);
+            s32* const sum[4] = {plane + bus * stride + done, plane + (2 + bus) * stride + done,
+                                 plane + (4 + bus) * stride + done, plane + (6 + bus) * stride + done};
+            if (!render_voice(v, n, p, sum)) break;
+            done += n;
         }
-        s32 acc_l = scaled(bus_l), acc_r = scaled(bus_r);
+    }
+    const s32* dry_l = plane;
+    const s32* dry_r = plane + 2 * stride;
+    const s32* wet_l = plane + 4 * stride;
+    const s32* wet_r = plane + 6 * stride;
+    for (size_t n = 0; n < frames; ++n) {
+        s32 acc_l = scaled(dry_l[n], dry_l[stride + n]), acc_r = scaled(dry_r[n], dry_r[stride + n]);
         if (rev) {
-            const s32 wet_l = scaled(bus_wet_l), wet_r = scaled(bus_wet_r);
+            const s32 in_l = scaled(wet_l[n], wet_l[stride + n]), in_r = scaled(wet_r[n], wet_r[stride + n]);
             s32 rl, rr;
-            reverb_.process(wet_l, wet_r, rl, rr);
+            reverb_.process(in_l, in_r, rl, rr);
             acc_l += rl;
             acc_r += rr;
         }

@@ -13,6 +13,7 @@
 #include "race/exact_demo.h"
 #include "formats/db/gt_db.h"
 #include "game/gt_save.h"
+#include "sim/exact/params_build.h"
 #include "race/backend.h"
 #include "race/billboards.h"
 #include "race/camera_rig.h"
@@ -32,10 +33,13 @@
 #include "race/exact_car.h"
 #include "race/exact_field.h"
 #include "race/exact_setup.h"
+#include "base/game_random.h"
 #include "disc/core_image.h"
 #include "sim/exact/race.h"
 #include "race/interp.h"
+#include "base/threads.h"
 #include "race/lamp_glows.h"
+#include "race/occlusion_history.h"
 #include "race/occluder.h"
 #include "race/race_audio.h"
 #include "race/replay.h"
@@ -60,6 +64,7 @@
 #include <algorithm>
 #include <map>
 #include <cmath>
+#include <numeric>
 #include <set>
 #include <cstdlib>
 #include <cstring>
@@ -113,6 +118,50 @@ TEST(race_billboard_corners_stand_upright) {
     check({0.988f, 0.012f, 0.988f, 0.012f}, {0.988f, 0.988f, 0.012f, 0.012f}, {-1, 1, -1, 1}, {0, 0, 1, 1});
     // Smokey Mountain South: slightly turned UVs, by column from the right (mirrored).
     check({1.002f, 0.998f, 0.002f, -0.002f}, {0.002f, 1.002f, -0.002f, 0.998f}, {-1, -1, 1, 1}, {1, 0, 1, 0});
+}
+
+TEST(race_billboards_alpha_fail_blend) {
+    // GT4R #529: BLBd sprites draw with GS ALPHA 0x44 and TEST ATE=1, ATST=EQUAL, AREF=0x80,
+    // AFAIL=FB_ONLY so opaque texels (0x80) write depth while semi-transparent texels (Route 5's
+    // streetlamp flares and soft foliage edges) still blend without depth writes.
+    Bytes b(0x90, 0);
+    auto wr16 = [&](size_t o, u16 v) { b[o] = u8(v), b[o + 1] = u8(v >> 8); };
+    auto wr32 = [&](size_t o, u32 v) {
+        b[o] = u8(v), b[o + 1] = u8(v >> 8), b[o + 2] = u8(v >> 16), b[o + 3] = u8(v >> 24);
+    };
+    auto wrf = [&](size_t o, float f) {
+        u32 v;
+        std::memcpy(&v, &f, 4);
+        wr32(o, v);
+    };
+    std::memcpy(b.data(), "BLBd", 4);
+    wr16(0x10, 1);    // 1 list
+    wr16(0x14, 1);    // 1 type
+    wr32(0x18, 0x30); // list_ptrs
+    wr32(0x1C, 0x90); // tex_off (past end: untextured)
+    wr32(0x24, 0x50); // type_off
+    wr32(0x30, 0x34); // list 0 offset
+    wr32(0x34, 1);    // 1 sprite in list 0
+    wr16(0x38, 0);    // type 0
+    wr16(0x3A, 1);    // param 1
+    wrf(0x3C, 10.0f); // x
+    wrf(0x40, 5.6f);  // y
+    wrf(0x44, 22.0f); // z
+    wrf(0x50, 3.6f);  // half-width
+    wrf(0x54, 7.2f);  // height
+    wr32(0x58, 0x60); // uvp (4 * 8 bytes: 0x60..0x80)
+    wr32(0x5C, 0x80); // colp (4 * 4 bytes: 0x80..0x90)
+    const float uv[8] = {1, 0, 1, 1, 0, 0, 0, 1};
+    for (int i = 0; i < 8; ++i) wrf(0x60 + 4 * size_t(i), uv[i]);
+    for (int c = 0; c < 4; ++c) wr32(0x80 + 4 * size_t(c), 0x4D51736Bu); // Route 5 streetlamp color
+
+    const scene::Model m = race::Billboards::build_model(b, "route5");
+    CHECK(m.meshes.size() == 1);
+    CHECK(m.meshes[0].primitives.size() == 1);
+    const scene::Primitive& p = m.meshes[0].primitives[0];
+    const u32 want = scene::kAlphaBlend | scene::kAlphaTest | scene::kAlphaFailBlend | scene::kUnlit | scene::kDoubleSided;
+    CHECK(p.flags == want);
+    CHECK(near(p.alpha_ref, (0x7F + 0.5f) / 128.0f, 1e-6f));
 }
 
 TEST(race_stick_mapping) {
@@ -471,19 +520,40 @@ TEST(race_focus_loss) {
     CHECK(race::focus_loss(false, false, true) == FocusLoss::None);
 }
 
-// The car LOD by camera distance (< 30 m, < 80 m, beyond; at most the model's levels), and
-// [video] full_car_detail = on: full detail at every distance.
+// The car LOD by size on screen (at the chase camera's lens < 30 m, < 80 m, beyond; farther through a longer lens; at most
+// the model's levels), and CarLook::nearest: full detail at every distance.
 TEST(race_car_lod) {
-    CHECK(car_lod(5, 3) == 0);
-    CHECK(car_lod(29.9f, 3) == 0);
-    CHECK(car_lod(30, 3) == 1);
-    CHECK(car_lod(79.9f, 3) == 1);
-    CHECK(car_lod(80, 3) == 2);
-    CHECK(car_lod(500, 4) == 2);
-    CHECK(car_lod(500, 2) == 1);
-    CHECK(car_lod(500, 1) == 0);
-    CHECK(car_lod(500, 0) == 0);
-    for (float d : {0.0f, 30.0f, 80.0f, 2500.0f}) CHECK(car_lod(d, 3, true) == 0);
+    CHECK(car_lod(221, 220, 3) == 0);
+    CHECK(car_lod(220, 220, 3) == 1);
+    CHECK(car_lod(73, 220, 3) == 1);
+    CHECK(car_lod(72, 220, 3) == 2);
+    CHECK(car_lod(1, 220, 4) == 2);
+    CHECK(car_lod(1, 220, 2) == 1);
+    CHECK(car_lod(1, 220, 1) == 0);
+    CHECK(car_lod(1, 220, 0) == 0);
+    // At the chase camera's lens: 7.6 m and 22.9 m, the view's own car (half the limit) twice as far.
+    CHECK(car_lod(car_size(7.5f, 1), 220, 3) == 0);
+    CHECK(car_lod(car_size(7.6f, 1), 220, 3) == 1);
+    CHECK(car_lod(car_size(22.8f, 1), 220, 3) == 1);
+    CHECK(car_lod(car_size(23, 1), 220, 3) == 2);
+    CHECK(car_lod(car_size(15, 1), 110, 3) == 0);
+    CHECK(car_lod(car_size(45, 1), 110, 3) == 1);
+    // A trackside camera zoomed in on a far car; a car beside or behind the camera.
+    CHECK(car_lod(car_size(60, 8), 220, 3) == 0);
+    CHECK(car_lod(car_size(200, 1), 220, 3) == 2);
+    CHECK(car_lod(car_size(-5, 1), 220, 3) == 0);
+    // The course's limit (Env0 +0x54).
+    std::vector<u8> env(0xF40);
+    std::memcpy(env.data(), "Env0", 4);
+    CHECK(SunParams::from_env0(env).car_lod_size == 220);
+    const float strict = 440;
+    std::memcpy(env.data() + 0x54, &strict, 4);
+    CHECK(SunParams::from_env0(env).car_lod_size == 440);
+    const auto zoom = [](float z) {
+        return lens_zoom(render::perspective(ReplayDirector::zoom_fovy(1.7320508f * z), 16.0f / 9, 0.1f, 1000));
+    };
+    CHECK(std::fabs(zoom(1) - 1) < 1e-3f);
+    CHECK(std::fabs(zoom(8) - 8) < 1e-2f);
 }
 
 TEST(race_control_mapper) {
@@ -532,6 +602,18 @@ TEST(race_tyre_smoke_cull) {
     CHECK(!TyreSmoke::visible(v, 800.0f, 1.0f)); // beyond the far plane
     CHECK(TyreSmoke::visible(v, 3.0f, 3.4f));    // 1.732 x 3.4 = 5.9 < 6
     CHECK(!TyreSmoke::visible(v, 3.0f, 3.5f));   // 1.732 x 3.5 = 6.06: over two screen widths
+}
+
+// A view with fog thins the puffs by the fog's visibility at their depth; without it, or nearer than A, they are whole.
+TEST(race_tyre_smoke_fog) {
+    TyreSmoke::View v;
+    CHECK(TyreSmoke::fog_share(v, 1000.0f) == 1.0f);
+    v.fog_a = 50, v.fog_b = 0.2f;
+    CHECK(TyreSmoke::fog_share(v, 10.0f) == 1.0f && TyreSmoke::fog_share(v, 50.0f) == 1.0f);
+    CHECK(near(TyreSmoke::fog_share(v, 100.0f), 0.6f, 1e-5f));
+    CHECK(near(TyreSmoke::fog_share(v, 1e7f), 0.2f, 1e-3f));
+    v.fog_a = 0;
+    CHECK(near(TyreSmoke::fog_share(v, 1.0f), 0.2f, 1e-5f));
 }
 
 TEST(race_fixed_step) {
@@ -1172,6 +1254,19 @@ TEST(race_paint_assignment) {
     CHECK(same_as_player <= 1); // the draw avoids the player's colour
     PaintRng rng2;
     CHECK(assign_paints(colors, e, rng2) == p); // deterministic
+
+    // Cold-resume fallback: stable for the same canonical identities, distinct where one model has enough paints, and
+    // independent of the race module's paint RNG.
+    std::vector<PaintEntry> cold(4, PaintEntry{"ni0137"});
+    const std::vector<std::string> keys{"player#entry0", "car-a#entry1#grid0", "car-b#entry2#grid1", "car-c#entry3#grid2"};
+    const std::vector<int> first = assign_paints_deterministic(colors, cold, keys);
+    CHECK(first == assign_paints_deterministic(colors, cold, keys));
+    CHECK(first.size() == cold.size());
+    for (int paint : first) CHECK(paint >= 0 && size_t(paint) < r34->size());
+    if (r34->size() >= cold.size()) {
+        std::set<int> unique(first.begin(), first.end());
+        CHECK(unique.size() == cold.size());
+    }
 }
 
 // Licence tests drive the event's entry 0 in the event's slot-0 colour (+0x110): every set id
@@ -1588,6 +1683,32 @@ TEST(race_gt_grid_rule) {
     CHECK(sim::exact::shown_power(ee::F(300.0f), true) == 295); // 295.857
     CHECK(sim::exact::shown_power(ee::F(304.9f), true) == 300); // 300.69
     CHECK(sim::exact::shown_power(ee::F(304.2f), true) == 299); // 299.99898
+}
+
+TEST(shuffle_player_place_80_percent) {
+    CHECK(race::shuffle_player_place(20) == 16);
+    CHECK(race::shuffle_player_place(6) == 5);
+    CHECK(race::shuffle_player_place(3) == 2);
+    CHECK(race::shuffle_player_place(2) == 2);
+    CHECK(race::shuffle_player_place(1) == 1);
+}
+
+TEST(shuffle_grid_places_draw) {
+    GameRandom rng;
+    const std::vector<int> places = race::shuffle_grid_places(19, rng);
+    CHECK(places.size() == 19);
+    std::vector<int> sorted = places, want(19);
+    std::iota(want.begin(), want.end(), 0);
+    std::sort(sorted.begin(), sorted.end());
+    CHECK(sorted == want); // every place exactly once
+    CHECK(race::shuffle_grid_places(0, rng).empty());
+    GameRandom a, b; // the same seed draws the same grid
+    CHECK(race::shuffle_grid_places(8, a) == race::shuffle_grid_places(8, b));
+    // One draw per attempt (FieldConfig::shuffle_seed): the same seed draws the same grid — the pre-race entry list's
+    // draw and the race start's — and the seed picks which draw.
+    CHECK(race::shuffle_grid_places(8, 0x1234u) == race::shuffle_grid_places(8, 0x1234u));
+    CHECK(race::shuffle_grid_places(8, 0x1234u) != race::shuffle_grid_places(8, 0x4321u));
+    CHECK(race::shuffle_grid_places(0, 0x1234u).empty());
 }
 
 // A judged licence run as GT3's licence display shows it, from the race flow's result words: a medal with its time; slower
@@ -2065,6 +2186,132 @@ TEST(race_arcade_drift_tyres_disc) {
     CHECK(!race::arcade_car(db, "r34_gtr_v_99", 0, "trialmt")); // a catalogue car, not an arcade entry
 }
 
+// Quick race's tire choices on a synthetic car: the stages it has both tires of (sim::exact::tire_stages), a chosen stage
+// fitted to both axles before the course's tires (race::fit_chosen_tires): on tarmac as chosen, on a wet course its wet set
+// (Simulation, 9, on 22), on a dirt course the dirt set whatever was chosen; a stage the car lacks keeps its own tires.
+TEST(race_quick_race_tires) {
+    auto db = test::cardb::empty_database();
+    CHECK(db != nullptr);
+    if (!db) return;
+    test::cardb::add_car(*db, "syn_car", 300);
+    const u64 car_id = db::id_hash("syn_car");
+    auto add_tire = [&](data::TableId table, const std::string& label, u8 stage) {
+        Bytes rec(0x18, 0);
+        test::cardb::put64(rec, 0, db::id_hash(label));
+        test::cardb::put64(rec, 8, car_id);
+        rec[0x10] = stage;
+        db->put_record(table, rec);
+    };
+    for (u8 stage : {0, 5, 9, 12, 13, 18, 22}) {
+        add_tire(data::TableId::FrontTire, "ft_syn_" + std::to_string(stage), stage);
+        add_tire(data::TableId::RearTire, "rt_syn_" + std::to_string(stage), stage);
+    }
+    add_tire(data::TableId::FrontTire, "ft_syn_10", 10); // (a front set without its rear one: not offered)
+    db->rebuild();
+    namespace ex = sim::exact;
+    CHECK((ex::tire_stages(*db, car_id) == std::vector<s32>{0, 5, 9, 12}));
+    auto fitted = [&](int stage, u8 category) {
+        ex::Equipment eq;
+        eq.car = car_id;
+        eq.part[size_t(data::TableId::FrontTire)] = db::id_hash("ft_syn_0");
+        eq.part[size_t(data::TableId::RearTire)] = db::id_hash("rt_syn_0");
+        race::fit_chosen_tires(*db, eq, stage, category);
+        // Both axles: the records of one stage (-99: front and rear differ).
+        const u64 f = eq.part[size_t(data::TableId::FrontTire)], r = eq.part[size_t(data::TableId::RearTire)];
+        for (int st = 0; st < 25; ++st)
+            if (f == db::id_hash("ft_syn_" + std::to_string(st))) return r == db::id_hash("rt_syn_" + std::to_string(st)) ? st : -99;
+        return -99;
+    };
+    CHECK(fitted(-1, 0) == 0);  // Default: its own
+    CHECK(fitted(9, 0) == 9);   // Simulation on tarmac
+    CHECK(fitted(5, 0) == 5);   // a racing compound
+    CHECK(fitted(9, 1) == 22);  // wet: the chosen set's wet version
+    CHECK(fitted(5, 1) == 18);
+    CHECK(fitted(-1, 1) == 13);
+    CHECK(fitted(9, 2) == 12);  // dirt: the dirt set
+    CHECK(fitted(-1, 2) == 12);
+    CHECK(fitted(10, 0) == 0);  // a stage the car lacks (a front set alone): its own tires
+    CHECK(fitted(11, 1) == 13);
+}
+
+// Quick race's tires through the race's own set-up (race::make_exact_field, the custom race's field): the player on
+// Simulation, an arcade car on its drift set, a disc car on a racing compound and one left on Default. On tarmac each car's
+// chosen records on both axles, the untouched car as without any choice; on a wet course each chosen set's wet version (stage
+// + 13: Simulation on 22); on a dirt course every car as the course fits it whatever was chosen (its dirt set; the arcade
+// GT-One has none and keeps its own).
+TEST(race_quick_race_tires_field_disc) {
+    Disc* disc = test::any_region_disc();
+    if (!disc) SKIP("needs GT3R_DISC");
+    Vfs vfs(&disc->volume());
+    data::CarDatabase db;
+    CHECK(db.load(vfs));
+    const std::shared_ptr<const sim::exact::ProgramData> data = exact_program_data(vfs);
+    CHECK(data != nullptr);
+    if (!data) return;
+    if (!db.event("ANST0001")) SKIP("needs GT3 Single Race");
+    namespace ex = sim::exact;
+    const std::string car = "r34_gtr_v_99", arcade = "arm_gt_one_race_99";
+    const std::optional<ex::Equipment> base = exact_equipment(db, {car}), arc = exact_equipment(db, {arcade});
+    CHECK(base && arc);
+    if (!base || !arc) return;
+    const std::vector<s32> stages = ex::tire_stages(db, base->car), arc_stages = ex::tire_stages(db, arc->car);
+    auto has = [](const std::vector<s32>& v, s32 s) { return std::find(v.begin(), v.end(), s) != v.end(); };
+    int compound = -1;
+    for (int s = 2; s <= 8 && compound < 0; ++s)
+        if (has(stages, s)) compound = s;
+    CHECK(has(stages, 9) && compound >= 0 && has(arc_stages, 11));
+    if (!has(stages, 9) || compound < 0 || !has(arc_stages, 11)) return;
+    auto stage_of = [&](const ex::StartEntry& e, data::TableId t) {
+        const ByteSpan* r = db.record(t, e.eq.part[size_t(t)]);
+        return r && r->size() > 0x10 ? int((*r)[0x10]) : -1;
+    };
+    // The field's entries (the player first, then the opponents in their order) on `course`, with or without the choices.
+    auto field = [&](const std::string& course, bool chosen) -> std::vector<ex::StartEntry> {
+        std::optional<Bytes> file = vfs.read(course_file_path(vfs, course));
+        CHECK(file.has_value());
+        if (!file) return {};
+        std::unique_ptr<RaceTrack> track = make_track(vfs, *file, course);
+        FieldConfig cfg;
+        cfg.event = "ANST0001";
+        cfg.opponents = {arcade, car, car};
+        cfg.max_opponents = 3;
+        if (chosen) cfg.opponent_tires = {11, compound, -1};
+        cfg.exact.data = data;
+        cfg.exact.course_file = std::make_shared<const Bytes>(*file);
+        cfg.exact.course = course;
+        cfg.exact.kind = ex::Conductor::SinglePlayer;
+        cfg.exact.laps = 1;
+        cfg.exact.player.car = {car};
+        cfg.exact.player.tires = chosen ? 9 : -1;
+        std::string err;
+        std::unique_ptr<RaceField> f = track ? make_exact_field(*track, db, cfg, &err) : nullptr;
+        if (!f) std::printf("  %s: %s\n", course.c_str(), err.c_str());
+        CHECK(f != nullptr);
+        std::shared_ptr<const ex::RaceRecord> rec = f ? exact_recording(*f) : nullptr;
+        CHECK(rec && rec->entries.size() == 4);
+        return rec ? rec->entries : std::vector<ex::StartEntry>{};
+    };
+    // (want -1: as without any choice)
+    auto check = [&](const std::string& course, const std::vector<int>& want) {
+        const std::vector<ex::StartEntry> mine = field(course, true), plain = field(course, false);
+        if (mine.size() != 4 || plain.size() != 4) return;
+        for (size_t k = 0; k < 3; ++k)
+            for (data::TableId t : {data::TableId::FrontTire, data::TableId::RearTire})
+                CHECK(want[k] < 0 ? mine[k].eq.part[size_t(t)] == plain[k].eq.part[size_t(t)] : stage_of(mine[k], t) == want[k]);
+        // The car left on Default: as the race fits it without any choice.
+        for (data::TableId t : {data::TableId::FrontTire, data::TableId::RearTire})
+            CHECK(mine[3].eq.part[size_t(t)] == plain[3].eq.part[size_t(t)]);
+    };
+    check("trialmt", {9, 11, compound});
+    std::string wet;
+    for (const data::Course& c : db.courses())
+        if (wet.empty() && c.surface == 1 && exact_course_category(db, c.label) == 1 && !course_file_path(vfs, c.label).empty())
+            wet = c.label;
+    CHECK(!wet.empty());
+    if (!wet.empty()) check(wet, {22, 24, compound + 13});
+    check("tahitidirt", {12, -1, 12});
+}
+
 // 2P battle from the arcade 2P car page: player 2's own arcade car with DRIFT tyres (the request's
 // car2 / tire_mode2) runs as the race's second player with them.
 TEST(race_two_player_drift_disc) {
@@ -2127,6 +2374,45 @@ TEST(race_replay_driver_kind) {
     CHECK(kinds[0] == 1 && kinds[1] == 1 && kinds[2] == 0 && kinds[3] == 0 && kinds[4] == 5 && kinds[5] == 5);
 }
 
+// A cold-resume replay prefix keeps the canonical pad stream's tick count and HUD echo, then appends post-resume inputs.
+TEST(race_replay_adopt_prefix) {
+    ReplayRecorder rec;
+    rec.begin("trialmt", "r34_gtr_v_99", true, 0, {}, 60.0);
+    std::vector<sim::ControlInputs> prefix;
+    std::vector<u8> reverse;
+    for (int i = 0; i < 3; ++i) {
+        sim::exact::PadFrame f;
+        f.kind = 2;
+        f.steer = s16(1024 * (i + 1));
+        f.throttle = u16(1024 * (i + 1));
+        f.brake = u16(512 * i);
+        f.third = i == 1 ? 4096 : 0;
+        f.shift = i == 2 ? 1 : 0;
+        f.back = i == 1 ? 4096 : 0;
+        sim::ControlInputs base;
+        base.automatic = i != 2;
+        prefix.push_back(race::exact_control_inputs(f, base));
+        reverse.push_back(f.back ? 1 : 0);
+    }
+    rec.adopt_prefix(prefix, reverse, 61.25);
+    sim::ControlInputs post;
+    post.throttle = 0.5f;
+    rec.record(post);
+    rec.set_reverse(false);
+    CHECK(rec.tick() == 4 && rec.replay().inputs.size() == 4 && rec.replay().reverse.size() == 4);
+    CHECK(rec.replay().inputs[0].steer < -0.24f && rec.replay().inputs[0].steer > -0.26f);
+    CHECK(rec.replay().inputs[0].throttle > 0.24f && rec.replay().inputs[0].throttle < 0.26f);
+    CHECK(rec.replay().inputs[1].handbrake && rec.replay().reverse[1] == 1);
+    CHECK(rec.replay().inputs[2].shift_up && !rec.replay().inputs[2].automatic);
+    CHECK(rec.replay().inputs[3].throttle > 0.49f && rec.replay().inputs[3].throttle < 0.51f);
+    CHECK(rec.replay().best_lap == 61.25);
+
+    Replay recorded = rec.replay();
+    recorded.exact = test::race_record_stub();
+    const Replay round = Replay::parse(recorded.serialize());
+    CHECK(round.inputs.size() == 4 && round.reverse.size() == 4 && round.reverse[1] == 1);
+}
+
 // The players' reverse requests survive a file round trip (format v10); a file of a version before
 // 12 is refused (ReplayTooOld), not played approximately.
 TEST(race_replay_reverse) {
@@ -2177,7 +2463,7 @@ TEST(race_record_v4_entries) {
         return std::search(b.begin(), b.end(), p, p + 8) - b.begin();
     };
     const auto first = start(ids[0]), second = start(ids[1]);
-    b.erase(b.end() - 9); // (version 7's made grid byte, before the final hash)
+    b.erase(b.end() - 10, b.end() - 8); // (version 7's made grid byte and version 10's section byte, before the final hash)
     b.erase(b.begin() + second + (second - first) - 1); // (each entry's last byte: whether it has overrides)
     b.erase(b.begin() + second - 1);
     const u32 v4 = 4;
@@ -2679,6 +2965,41 @@ TEST(race_flare_disc_mesh) {
     race::Flare::add_mesh(m, s3, fr, {0, 0, 100, 100}, 0, 0, 10, std::array<float, 4>{1, 1, -0.5f, 0.5f}, {1, 1, 1}, 1);
     if (!s3.verts.empty()) // rim 0 at view (1, 1): right of and above the centre by as much
         CHECK(std::fabs((s3.verts[0].x - 50) + (s3.verts[0].y - 50)) < 1e-3f && s3.verts[0].x > 50);
+}
+
+// The thinned ray grid (consoles): three of the nine cells a frame, one in each row and column, every cell over the
+// cycle; a light new to the test gets all nine.
+TEST(race_occlusion_thin_grid) {
+    race::OcclusionHistory h;
+    h.set_thin(true);
+    const render::Mat4 view = render::look_at({0, 0, 0}, {0, 0, -1}, {0, 1, 0});
+    const int light = 0;
+    int cast[3][3] = {};
+    for (int f = 0; f < 1 + race::OcclusionHistory::kCycle; ++f) {
+        h.begin({0, 0, 0}, view);
+        int n = 0, rows[3] = {}, cols[3] = {};
+        for (int gy = -1; gy <= 1; ++gy)
+            for (int gx = -1; gx <= 1; ++gx)
+                if (h.casts(&light, gx, gy)) ++n, ++rows[gy + 1], ++cols[gx + 1], cast[gy + 1][gx + 1] += f > 0;
+        CHECK(n == (f == 0 ? 9 : 3));
+        if (f > 0)
+            for (int k = 0; k < 3; ++k) CHECK(rows[k] == 1 && cols[k] == 1);
+        CHECK(h.add(&light, 0.5f) == 0.5f);
+    }
+    for (const auto& row : cast)
+        for (int c : row) CHECK(c >= 2);
+}
+
+// Work shared with the kept helpers: every index once, job after job, and again after they were stopped.
+TEST(frame_parallel_every_index_once) {
+    for (int round = 0; round < 2; ++round) {
+        for (size_t n = 0; n < 300; ++n) {
+            std::vector<std::atomic<int>> hits(n);
+            frame_parallel(n, [&](size_t k) { ++hits[k]; });
+            for (const std::atomic<int>& h : hits) CHECK(h == 1);
+        }
+        stop_frame_workers();
+    }
 }
 
 // A bar lamp's halo (fn_0019B6B0 / fn_002481F0): v = e ((a - b) + b / |e|), columns H v and H b / |v| (-v.y, v.x).

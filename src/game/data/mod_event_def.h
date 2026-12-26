@@ -7,6 +7,7 @@
 // a championship scores past GT3's own table).
 
 #include <array>
+#include <map>
 #include <string>
 #include <vector>
 
@@ -35,13 +36,17 @@ struct ModEventTune {
 struct ModEventRace {
     std::string course; // course label (table 34)
     int laps = 3;
+    // Ours (issue 707): a point-to-point race, from section_start to section_finish once (fractions of the lap from the start
+    // line, 0 .. 1; a finish below the start runs over the line), in place of laps. The grid lines up behind the start.
+    bool section = false;
+    float section_start = 0, section_finish = 0;
     // Its own lineup; empty = the event's field. (Championship rounds always race the field.) It is
     // the race's pool: the race draws its opponents from it as GT3's races do (every car, in the draw's
     // order), the player behind them.
     std::vector<ModEventCar> opponents;
     // How many opponents it draws from its pool (event +0x1B5 less the player's car), up to 31: more than the
-    // pool has repeats its cars (GT3's draw); 0 = as many as the pool has, at most 5.
-    int cars = 0;
+    // pool has repeats its cars (GT3's draw); 0 = none, the player alone; -1 (no `cars`) = as many as the pool has, at most 5.
+    int cars = -1;
     // How the opponents drive: the race record's own driver percentages (event +0x19C .. +0x1B3, every
     // CPU car of a driveline class alike, ai §9.2), -1 the base race's, 0 .. 3 the arcade race of that
     // difficulty's (Easy .. Professional: A{E,N,H,P}ST0001, on dirt A?AD0001).
@@ -63,6 +68,30 @@ struct ModEventRace {
     int place = 0;
 };
 
+// The entry limits and time limits a file sets, as the files write them, for every game that reads this format
+// (docs/MODDING.md "Adding events"). A game writes the ones its race records hold (mod_event_limits_held) and
+// leaves the rest out with a warning; GT3's records hold the dirt-tire rule and a time limit of up to 255 minutes.
+//   [entry] tires = any | standard | sports | dirt | snow
+//                                                     (0 any tires, 1 standard tires, 2 standard or sports, 3 dirt, 4 snow;
+//                                                      no key: -1, the game's own rule for the course)
+//           years = 1970-1979 | -1979 | 1990-       (the model years allowed; 0 = open)
+//           min_power = <PS>                          (in steps of 10)
+//           max_weight = <kg>                         (in steps of 10)
+//           max_length = <mm>                         (in steps of 100)
+//           country = japan | usa | uk | italy | france | germany | europe  (1 .. 7)
+//   [raceN] time_limit = <minutes>                    (the race runs until the time is over; its laps are not used)
+struct ModEventLimits {
+    int tires = -1; // -1: no key; 0: `tires = any`, written back as such (a game may give the two different meanings)
+    int year_from = 0, year_to = 0, min_power = 0, max_weight = 0, max_length = 0, country = 0;
+    std::vector<int> time_limits; // by race, minutes (0 or missing: the race runs its laps)
+    int time_limit(size_t race) const { return race < time_limits.size() ? time_limits[race] : 0; }
+    bool any_entry() const { return tires > 0 || year_from || year_to || min_power || max_weight || max_length || country; }
+};
+constexpr int kModEventMaxTimeLimit = 1440; // minutes a file may set (a 24-hour race)
+constexpr int kModEventTireDirt = 3;        // ModEventLimits::tires
+extern const char* const kModEventTires[5];     // "any", "standard", "sports", "dirt", "snow"
+extern const char* const kModEventCountries[8]; // "any", "japan", "usa", "uk", "italy", "france", "germany", "europe"
+
 // A prize car: a car label and its paint (a carcolor id, -1 = a random paint).
 struct ModEventPrize {
     std::string car;
@@ -76,6 +105,12 @@ struct ModEventDef {
 
     // [event]
     std::string title, description;
+    // The title and description in a language of the menus (title.<code>, description.<code>), by mod_event_language's
+    // code ("GB", "ES"); `title` and `description` serve the other languages (mod_event_title).
+    std::map<std::string, std::string> titles, descriptions;
+    // The difficulty label Gran Turismo 4 Revisited gives its rally tickets: "easy", "normal", "hard" or "" (none). This
+    // game shows none and keeps it in the file.
+    std::string level;
     std::string picture; // host path of the event's picture (PNG, 640x448 shown), "" = none
     std::string icon;    // host path of its strip icon on the league page (PNG, 51x27 shown), "" = the picture
     // The league page it is listed on, as the disc's race map links it ("r/beginner/beginner");
@@ -104,6 +139,8 @@ struct ModEventDef {
     int aspiration = 0; // 0 any, 1 NA, 2 turbo
     int car_class = 0;  // 0 any, 1 race or rally cars, 2 tuned cars, 3 stock production cars
     std::vector<std::string> allowed; // only these cars (car labels); empty = any
+    // [entry] tires .. country and each [raceN] time_limit, as the file sets them (ModEventLimits).
+    ModEventLimits limits;
 
     // [field] the opponents of every race without its own lineup, and of a championship
     std::vector<ModEventCar> field;

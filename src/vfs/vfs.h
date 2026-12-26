@@ -7,6 +7,7 @@
 #include <functional>
 #include <map>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <string>
 #include <vector>
@@ -14,12 +15,16 @@
 namespace gt3r {
 
 class IniDocument;
+namespace render {
+struct ModShaderPass;
+}
 
 // A mod is a directory under <user data>/mods/<id>/ containing:
 //   mod.ini   [mod] name, version, author, description, priority, discs
 //   files/    files mirroring GT3.VOL paths; each overrides or adds a file
 //   cars/     new car definitions (*.ini, see game/data/mod_cars.h)
-//   courses/  new courses (*.ini: name and surface; the course file itself is in files/courses/US/)
+//   courses/  new courses (*.ini: name and surface; the course file itself is in files/courses/US/, or the INI is a
+//             recipe (formats/course/course_recipe.h) whose course file is served at courses/US/<label>)
 //   events/   GT Mode events (*.ini, see game/data/mod_events.h)
 //   textures/ replacement textures (PNGs named by key, formats/texture_pack.h)
 //   liveries/ custom paint colours (*.ini or <name>/livery.ini, race/custom_paints.h)
@@ -40,6 +45,10 @@ struct ModInfo {
     bool for_disc = true; // the open disc is one of `discs`
     bool active() const { return enabled && for_disc; }
     size_t texture_count() const { return textures.size() + pcsx2_pictures.size(); }
+    // textures/ and the PCSX2 pictures looked through: at load for an active mod; for the others when one is turned on, or
+    // when a screen counts them (Vfs::list_textures). A pack of tens of thousands of pictures that is off is not listed
+    // at every start.
+    bool textures_listed = false;
     std::string root; // absolute path to the mod directory
     std::vector<std::string> files; // VOL-relative paths provided
     std::vector<std::string> cars;  // host paths of cars/*.ini (game/data/mod_cars.h)
@@ -48,9 +57,17 @@ struct ModInfo {
     std::vector<std::string> events; // host paths of events/*.ini (game/data/mod_events.h)
     std::vector<std::string> liveries; // host paths of liveries/*.ini and liveries/*/livery.ini (race/custom_paints.h)
     std::string pcsx2_folder; // PCSX2 replacements: the registered pack's folder, or mods/<id>/replacements
+    bool pcsx2_registered = false; // pcsx2_folder is a registered pack's (mod.ini's pcsx2_folder)
     std::vector<std::pair<std::string, std::string>> pcsx2_pictures; // their PCSX2 names and host paths
+    // A registered pack (mod.ini's pcsx2_folder) whose pictures came from the listing its folder keeps
+    // (texture_pack::kPcsx2ListingFile), not from the pack: it is to be listed again (vfs/pcsx2_relister.h).
+    bool pcsx2_from_listing = false;
     std::vector<std::pair<u64, std::string>> textures; // textures/: key and host path of each picture
     std::vector<std::string> wheels; // host paths of wheels/*.ini (vfs/mod_wheels.h)
+    // Shader mods (render/mod_shaders.h): host paths of its passes in shaders/, in the order drawn ([shader] passes, else
+    // every shaders/*.glsl by name), and their parameters ([shader.parameters]: name = number, at most 16).
+    std::vector<std::string> shaders;
+    std::vector<std::pair<std::string, float>> shader_params;
 };
 
 // Layered read-only filesystem: enabled mods (by priority) over GT3.VOL.
@@ -72,11 +89,34 @@ public:
     const WheelDirs& wheel_dirs() const { return wheel_dirs_; }
     void set_wheel_dirs(WheelDirs dirs);
 
+    // Where the mods' course recipes (formats/course/course_recipe.h) are served and how each of their files is built:
+    // by default at courses/US/<label>, by build_mod_course_recipe. A game whose courses lie elsewhere, or come in more
+    // than one file, sets its own before scan_mods.
+    struct CourseRecipes {
+        using Reader = std::function<std::optional<Bytes>(const std::string&)>;
+        // The paths a recipe's course `label` is served at.
+        std::function<std::vector<std::string>(const std::string& label)> paths;
+        // The file at `path` (one of those) of the recipe `ini` for the mod course `label`; `root` is the mod's folder,
+        // the game's files are read through `read`. Throws FormatError when it cannot be built.
+        std::function<Bytes(const IniDocument& ini, const std::string& label, const std::string& path, const std::string& root,
+                            const Reader& read)>
+            build;
+    };
+    void set_course_recipes(CourseRecipes recipes);
+
     // Scans `mods_dir` for mods; the player's choices come from `config`: [mods.<disc key>] for
     // this disc, else [mods] (the choices before discs had their own).
     void scan_mods(const std::string& mods_dir, const IniDocument* config);
     const std::vector<ModInfo>& mods() const { return mods_; }
+    // The active mods' shader passes, in the order drawn: the mods from the lowest priority up, each mod's in its own order.
+    std::vector<render::ModShaderPass> shader_passes() const;
+    // Every mod's textures listed, the ones that are off too (a screen that shows their count).
+    void list_textures();
     void set_mod_enabled(const std::string& id, bool enabled);
+    // A registered pack listed again (texture_pack::pcsx2_pictures_in(folder)): the pictures of the mod `id` while its
+    // pack is still `folder`, kept in its folder's listing. True when they changed (textures() then has them).
+    bool set_pcsx2_pictures(const std::string& id, const std::string& folder,
+                            std::vector<std::pair<std::string, std::string>> pictures);
 
     bool exists(const std::string& path) const;
     std::optional<Bytes> read(const std::string& path) const;
@@ -133,6 +173,7 @@ public:
 
 private:
     void rebuild_index();
+    void rebuild_textures();
     Volume* base_;
     WheelDirs wheel_dirs_;
     std::optional<Language> language_;
@@ -148,6 +189,16 @@ private:
         RimShape shape;
     };
     std::map<std::string, ModRim> rims_;
+    // Mod courses built from a recipe: vol path (courses/US/<label>, or set_course_recipes's) -> its INI, its mod's
+    // folder and its label. The last one built is kept (a race reads its course file more than once).
+    struct ModRecipe {
+        std::string ini, root, label;
+    };
+    CourseRecipes course_recipes_;
+    std::map<std::string, ModRecipe> recipes_;
+    mutable std::mutex recipe_mutex_;
+    mutable std::string recipe_cached_path_;
+    mutable std::shared_ptr<const Bytes> recipe_cached_;
 };
 
 std::string normalize_vfs_path(std::string_view path);
@@ -166,6 +217,16 @@ bool mod_for_disc(const std::vector<std::string>& discs, std::string_view key, s
 // A course file's path: the one the game reads (RegionData::course_path in the language),
 // else another folder's that has it; "" when none does.
 std::string course_file_path(const Vfs& vfs, std::string_view label);
+// A course file by its label through a reader: the language's folder's (RegionData::course_path), else another
+// folder's; nullopt when none has it.
+std::optional<Bytes> read_course_file(const std::function<std::optional<Bytes>(const std::string&)>& read, std::string_view label);
+// A file of a mod's folder `root` by its path from there ("parts/sky.glb"); nullopt when there is none. Throws
+// FormatError on a path that leaves the folder (absolute, a drive, "..").
+std::optional<Bytes> read_mod_folder_file(const std::string& root, std::string_view path);
+// The course file of a mod course recipe (formats/course/course_recipe.h): its INI, its label, its mod's folder
+// `root` (the mod's files: read from there), courses read through `read`. Throws FormatError when it cannot be built.
+Bytes build_mod_course_recipe(const IniDocument& ini, const std::string& label, const std::string& root,
+                              const std::function<std::optional<Bytes>(const std::string&)>& read);
 // The names of a host folder's immediate children, sorted (none when it is missing).
 std::vector<std::string> list_host_dir(const std::string& dir);
 

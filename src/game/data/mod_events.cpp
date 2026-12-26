@@ -11,6 +11,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <iterator>
 #include <map>
 
 namespace gt3r::data {
@@ -74,6 +75,7 @@ int keyword(const std::string& v, const char* const (&names)[N], const char* wha
 }
 
 const char* const kLicenses[] = {"none", "b", "a", "ib", "ia", "s", "r"};
+const char* const kLevels[] = {"", "easy", "normal", "hard"};
 const char* const kDrives[] = {"any", "ff", "fr", "4wd", "mr", "rr"};
 const char* const kAspirations[] = {"any", "na", "turbo"};
 const char* const kClasses[] = {"any", "race", "tuned", "stock"};
@@ -82,6 +84,8 @@ const char* const kStarts[] = {"league", "standing", "rolling"};
 const char* const kWears[] = {"league", "off", "on"};
 const char* const kCatchUps[] = {"league", "off", "on"};
 const char* const kGrids[] = {"drawn", "listed"};
+const char* const kTireRules[] = {"", "standard tires", "standard or sports tires", "dirt tires", "snow tires"};
+const char* const kCountryNames[] = {"", "Japan", "USA", "UK", "Italy", "France", "Germany", "Europe"};
 
 // "car:color, car, tune:<name>:color" (a carcolor id; none = drawn at the race start).
 std::vector<ModEventCar> parse_lineup(const std::string& text) {
@@ -171,6 +175,9 @@ void copy_bytes(Bytes& b, const Event* src, size_t from, size_t to) {
 
 } // namespace
 
+const char* const kModEventTires[5] = {"any", "standard", "sports", "dirt", "snow"};
+const char* const kModEventCountries[8] = {"any", "japan", "usa", "uk", "italy", "france", "germany", "europe"};
+
 std::optional<std::array<u64, 27>> mod_event_tune_parts(const CarDatabase& db, const ModEventTune& t,
                                                         std::vector<std::string>* left_out) {
     const Car* car = db.car(t.car);
@@ -211,6 +218,19 @@ std::optional<ModEventDef> parse_mod_event(std::string_view text, const std::str
     auto get = [&](const char* sec, const char* key) { return value_text(ini.get(sec, key).value_or("")); };
     d.title = get("event", "title");
     d.description = get("event", "description");
+    if (const IniDocument::Section* ev = ini.find("event"))
+        for (const auto& [key, raw] : ev->entries) {
+            const std::string k = to_lower(key);
+            const bool title = k.rfind("title.", 0) == 0;
+            if (!title && k.rfind("description.", 0) != 0) continue;
+            const std::string v = value_text(raw);
+            if (v.empty()) continue;
+            const std::string code(trim(std::string_view(key).substr(title ? 6 : 12)));
+            if (const std::string lang = mod_event_language(code); !lang.empty()) (title ? d.titles : d.descriptions)[lang] = v;
+            else if (warnings)
+                warnings->push_back("[event] " + key + ": unknown language '" + code + "' (JP, US, GB, FR, DE, IT, ES, PT, KR, CN, TW)");
+        }
+    d.level = kLevels[keyword(get("event", "level"), kLevels, "level", "[event] level", warnings)];
     d.picture = get("event", "picture");
     d.icon = get("event", "icon");
     d.league = get("event", "league");
@@ -257,6 +277,42 @@ std::optional<ModEventDef> parse_mod_event(std::string_view text, const std::str
     const std::string allowed = get("entry", "allowed");
     for (std::string_view c : split(allowed, ','))
         if (!trim(c).empty()) d.allowed.emplace_back(trim(c));
+    // A number from `lo` to `hi`, rounded to steps of `step`; 0 when the key is not there.
+    auto number = [&](const std::string& sec, const char* key, int lo, int hi, int step) {
+        const std::string v = get(sec.c_str(), key);
+        if (v.empty()) return 0;
+        const std::optional<long> n = integer(v);
+        if (!n || *n < lo || *n > hi) {
+            if (warnings)
+                warnings->push_back("[" + sec + "] " + key + ": a number from " + std::to_string(lo) + " to " + std::to_string(hi) +
+                                    ", not '" + v + "'");
+            return 0;
+        }
+        return step > 1 ? int((*n + step / 2) / step * step) : int(*n);
+    };
+    // The limits (ModEventLimits): a value it does not take is left out with a warning.
+    {
+        ModEventLimits& l = d.limits;
+        // No key, or a value it does not take: -1; `any`: 0.
+        const std::string tires = get("entry", "tires");
+        l.tires = keyword(tires, kModEventTires, "tire rule", "[entry] tires", warnings);
+        if (l.tires == 0 && to_lower(tires) != kModEventTires[0]) l.tires = -1;
+        l.country = keyword(get("entry", "country"), kModEventCountries, "country", "[entry] country", warnings);
+        l.min_power = number("entry", "min_power", 10, 2550, 10);
+        l.max_weight = number("entry", "max_weight", 10, 2550, 10);
+        l.max_length = number("entry", "max_length", 100, 25500, 100);
+        if (const std::string y = get("entry", "years"); !y.empty()) {
+            const size_t dash = y.find('-');
+            const std::optional<long> from = integer(std::string(trim(std::string_view(y).substr(0, dash)))),
+                                      to = dash == std::string::npos ? from : integer(std::string(trim(std::string_view(y).substr(dash + 1))));
+            const bool open_from = dash == 0, open_to = dash != std::string::npos && dash + 1 == y.size();
+            auto year = [](const std::optional<long>& v) { return v && *v >= 1900 && *v <= 2100; };
+            if ((open_from || year(from)) && (open_to || year(to)) && !(open_from && open_to) && (open_from || open_to || *from <= *to))
+                l.year_from = open_from ? 0 : int(*from), l.year_to = open_to ? 0 : int(*to);
+            else if (warnings)
+                warnings->push_back("[entry] years: a model year or a range such as 1970-1979, -1979 or 1990-, not '" + y + "'");
+        }
+    }
     d.field = parse_lineup(get("field", "opponents"));
     for (int k = 1; k <= ModEventDef::kMaxRaces; ++k) {
         const std::string sec = "race" + std::to_string(k);
@@ -264,8 +320,24 @@ std::optional<ModEventDef> parse_mod_event(std::string_view text, const std::str
         ModEventRace r;
         r.course = get(sec.c_str(), "course");
         r.laps = int(std::clamp<long>(integer(get(sec.c_str(), "laps")).value_or(3), 1, 99));
+        const std::string section = to_lower(get(sec.c_str(), "section"));
+        r.section = section == "true" || section == "1" || section == "yes";
+        auto fraction = [&](const char* key) {
+            const std::string value = get(sec.c_str(), key);
+            char* end = nullptr;
+            const float n = std::strtof(value.c_str(), &end);
+            return end == value.c_str() || *end ? 0.0f : std::clamp(n, 0.0f, 1.0f);
+        };
+        r.section_start = fraction("section_start");
+        r.section_finish = fraction("section_finish");
+        if (r.section_start >= 1) r.section_start = 0; // (the lap's end is its start)
+        if (r.section_finish >= 1) r.section_finish = 0;
+        if (r.section && r.section_start == r.section_finish) {
+            if (warnings) warnings->push_back("[" + sec + "] section: its start and finish are the same point; the race runs laps");
+            r.section = false;
+        }
         r.opponents = parse_lineup(get(sec.c_str(), "opponents"));
-        r.cars = int(std::clamp<long>(integer(get(sec.c_str(), "cars")).value_or(0), 0, ModEventDef::kMaxOpponents));
+        if (const std::optional<long> cars = integer(get(sec.c_str(), "cars"))) r.cars = int(std::clamp<long>(*cars, 0, ModEventDef::kMaxOpponents));
         r.skill = keyword(get(sec.c_str(), "skill"), kSkills, "skill", "[" + sec + "] skill", warnings) - 1;
         r.start = keyword(get(sec.c_str(), "start"), kStarts, "start", "[" + sec + "] start", warnings) - 1;
         r.wear = keyword(get(sec.c_str(), "tire_wear"), kWears, "tire wear", "[" + sec + "] tire_wear", warnings) - 1;
@@ -275,6 +347,14 @@ std::optional<ModEventDef> parse_mod_event(std::string_view text, const std::str
             const std::optional<long> n = integer(place);
             if (n && *n >= 1) r.place = int(std::min<long>(*n, ModEventDef::kMaxOpponents + 1));
             else if (warnings) warnings->push_back("[" + sec + "] place: last or a place from 1 (pole), not '" + place + "'");
+        }
+        if (const int minutes = number(sec, "time_limit", 1, kModEventMaxTimeLimit, 1)) {
+            if (r.section) {
+                if (warnings) warnings->push_back("[" + sec + "] time_limit: a point-to-point race runs once; left out");
+            } else {
+                d.limits.time_limits.resize(size_t(k) - 1, 0);
+                d.limits.time_limits.push_back(minutes);
+            }
         }
         d.races.push_back(std::move(r));
     }
@@ -309,6 +389,11 @@ std::string format_mod_event(const ModEventDef& d) {
     IniDocument ini;
     ini.set("event", "title", d.title);
     if (!d.description.empty()) ini.set("event", "description", d.description);
+    for (const auto& [lang, t] : d.titles)
+        if (!t.empty()) ini.set("event", "title." + lang, t);
+    for (const auto& [lang, t] : d.descriptions)
+        if (!t.empty()) ini.set("event", "description." + lang, t);
+    if (!d.level.empty()) ini.set("event", "level", d.level);
     if (!d.picture.empty()) ini.set("event", "picture", d.picture);
     if (!d.icon.empty()) ini.set("event", "icon", d.icon);
     if (!d.league.empty()) ini.set("event", "league", d.league);
@@ -338,19 +423,36 @@ std::string format_mod_event(const ModEventDef& d) {
         for (const std::string& c : d.allowed) a += (a.empty() ? "" : ", ") + c;
         ini.set("entry", "allowed", a);
     }
+    const ModEventLimits& l = d.limits;
+    if (l.tires >= 0 && l.tires < int(std::size(kModEventTires))) ini.set("entry", "tires", kModEventTires[l.tires]);
+    if (l.year_from || l.year_to)
+        ini.set("entry", "years", (l.year_from ? std::to_string(l.year_from) : std::string()) + "-" + (l.year_to ? std::to_string(l.year_to) : std::string()));
+    if (l.min_power) ini.set("entry", "min_power", std::to_string(l.min_power));
+    if (l.max_weight) ini.set("entry", "max_weight", std::to_string(l.max_weight));
+    if (l.max_length) ini.set("entry", "max_length", std::to_string(l.max_length));
+    if (l.country > 0 && l.country < int(std::size(kModEventCountries))) ini.set("entry", "country", kModEventCountries[l.country]);
     ini.set("field", "opponents", format_lineup(d.field));
     for (size_t k = 0; k < d.races.size(); ++k) {
         const ModEventRace& r = d.races[k];
         const std::string sec = "race" + std::to_string(k + 1);
         ini.set(sec, "course", r.course);
         ini.set(sec, "laps", std::to_string(r.laps));
+        if (const int t = l.time_limit(k); t && !r.section) ini.set(sec, "time_limit", std::to_string(t));
+        if (r.section) {
+            char start[32], finish[32];
+            std::snprintf(start, sizeof(start), "%.7f", double(r.section_start));
+            std::snprintf(finish, sizeof(finish), "%.7f", double(r.section_finish));
+            ini.set(sec, "section", "true");
+            ini.set(sec, "section_start", start);
+            ini.set(sec, "section_finish", finish);
+        }
         ini.set(sec, "skill", kSkills[std::clamp(r.skill, -1, 3) + 1]);
         if (r.start >= 0) ini.set(sec, "start", kStarts[std::clamp(r.start, -1, 1) + 1]);
         if (r.wear >= 0) ini.set(sec, "tire_wear", kWears[std::clamp(r.wear, -1, 1) + 1]);
         if (r.catch_up >= 0) ini.set(sec, "catch_up", kCatchUps[std::clamp(r.catch_up, -1, 1) + 1]);
         if (r.grid > 0) ini.set(sec, "grid", kGrids[std::clamp(r.grid, 0, 1)]);
         if (r.place > 0) ini.set(sec, "place", std::to_string(r.place));
-        if (r.cars > 0) ini.set(sec, "cars", std::to_string(r.cars));
+        if (r.cars >= 0) ini.set(sec, "cars", std::to_string(r.cars));
         if (!r.opponents.empty() && !d.championship) ini.set(sec, "opponents", format_lineup(r.opponents));
     }
     for (const ModEventTune& t : d.tunes) {
@@ -361,6 +463,28 @@ std::string format_mod_event(const ModEventDef& d) {
         ini.set(sec, "parts", parts);
     }
     return ini.serialize();
+}
+
+std::string mod_event_language(std::string_view code) {
+    static constexpr const char* kCodes[][2] = {{"JP", "JP"}, {"US", "US"}, {"GB", "GB"}, {"BR", "GB"}, {"FR", "FR"}, {"DE", "DE"},
+                                                {"GR", "DE"}, {"IT", "IT"}, {"ES", "ES"}, {"SP", "ES"}, {"PT", "PT"}, {"KR", "KR"},
+                                                {"CN", "CN"}, {"TW", "TW"}};
+    std::string c(trim(code));
+    for (char& ch : c) ch = char(std::toupper(static_cast<unsigned char>(ch)));
+    for (const auto& [file, lang] : kCodes)
+        if (c == file) return lang;
+    return {};
+}
+
+const std::string& mod_event_text(const std::map<std::string, std::string>& localized, const std::string& fallback,
+                                  std::string_view language) {
+    if (localized.empty()) return fallback;
+    const std::string lang = mod_event_language(language);
+    if (lang.empty()) return fallback;
+    if (const auto t = localized.find(lang); t != localized.end()) return t->second;
+    if (lang == "GB" || lang == "US")
+        if (const auto t = localized.find(lang == "GB" ? "US" : "GB"); t != localized.end()) return t->second;
+    return fallback;
 }
 
 std::string mod_event_series(const std::string& mod, const std::string& id) {
@@ -377,10 +501,15 @@ std::string mod_event_series(const std::string& mod, const std::string& id) {
     return s;
 }
 
-bool add_mod_event(CarDatabase& db, const ModEventDef& def, std::string* error) {
+bool add_mod_event(CarDatabase& db, const ModEventDef& def, std::string* error, std::vector<std::string>* warnings) {
     auto fail = [&](std::string e) {
         if (error) *error = std::move(e);
         return false;
+    };
+    // What it leaves out or changes: logged, and kept for the Mods screen.
+    auto warn = [&](std::string w) {
+        LOG_WARN("Mod event %s: %s", def.id.c_str(), w.c_str());
+        if (warnings) warnings->push_back(std::move(w));
     };
     if (def.races.empty()) return fail("no races");
     if (def.races.size() > size_t(ModEventDef::kMaxRaces)) return fail("more than 10 races");
@@ -391,18 +520,23 @@ bool add_mod_event(CarDatabase& db, const ModEventDef& def, std::string* error) 
     ModEvent ev;
     ev.def = def;
     ev.series = mod_event_series(def.mod, def.id);
+    // Another file's codes stay its own (a save's results and a replay keep them).
+    for (const ModEvent& x : db.mod_events())
+        if (x.series == ev.series && !x.def.file.empty() && !def.file.empty() && x.def.file != def.file)
+            return fail("its race codes (" + ev.series + ") are those of " + x.def.file + " already: rename one of the files");
+    if (!def.level.empty()) warn("[event] level: this game shows no difficulty level (kept in the file)");
     // The tunes: variant records of their cars with their parts, as the disc's opponents are.
     std::map<std::string, std::string> tuned; // "tune:<name>" -> its variant's label
     for (const ModEventTune& t : ev.def.tunes) {
         const Car* car = db.car(t.car);
         if (!car) {
-            LOG_WARN("Mod event %s: tune %s: no car '%s' here, left out", def.id.c_str(), t.name.c_str(), t.car.c_str());
+            warn("tune " + t.name + ": no car '" + t.car + "' here, left out");
             continue;
         }
         std::vector<std::string> left_out;
         const std::array<u64, 27> parts = *mod_event_tune_parts(db, t, &left_out);
         for (const std::string& item : left_out)
-            LOG_WARN("Mod event %s: tune %s: no part '%s' for %s, left out", def.id.c_str(), t.name.c_str(), item.c_str(), t.car.c_str());
+            warn("tune " + t.name + ": no part '" + item + "' for " + t.car + ", left out");
         std::string label = ev.series + "_" + to_lower(t.name);
         for (char& c : label)
             if (!std::isalnum(static_cast<unsigned char>(c)) && c != '_') c = '_';
@@ -423,7 +557,7 @@ bool add_mod_event(CarDatabase& db, const ModEventDef& def, std::string* error) 
         std::vector<ModEventCar> ok;
         for (ModEventCar& c : cars) {
             if (known_car(db, c.label)) ok.push_back(std::move(c));
-            else LOG_WARN("Mod event %s: %s: no car '%s' here, left out", def.id.c_str(), where.c_str(), c.label.c_str());
+            else warn(where + ": no car '" + c.label + "' here, left out");
         }
         if (ok.size() > size_t(ModEventDef::kMaxPool)) ok.resize(size_t(ModEventDef::kMaxPool));
         cars = std::move(ok);
@@ -434,10 +568,10 @@ bool add_mod_event(CarDatabase& db, const ModEventDef& def, std::string* error) 
         std::vector<ModEventPrize> prizes;
         for (ModEventPrize& p : ev.def.prize_cars) {
             if (db.car(p.car)) prizes.push_back(std::move(p));
-            else LOG_WARN("Mod event %s: no prize car '%s' here, left out", def.id.c_str(), p.car.c_str());
+            else warn("no prize car '" + p.car + "' here, left out");
         }
         if (prizes.size() > ev.def.prize_room()) {
-            LOG_WARN("Mod event %s: single races of more than one race give one prize car, the first", def.id.c_str());
+            warn("single races of more than one race give one prize car, the first");
             prizes.resize(ev.def.prize_room());
         }
         ev.def.prize_cars = std::move(prizes);
@@ -448,7 +582,7 @@ bool add_mod_event(CarDatabase& db, const ModEventDef& def, std::string* error) 
         const std::string& course = ev.def.races[k].course;
         if (std::none_of(db.courses().begin(), db.courses().end(), [&](const Course& c) { return c.label == course; }))
             return fail("race " + std::to_string(k + 1) + ": no course '" + course + "' on this disc");
-        if (ev.lineup(k).empty()) return fail("race " + std::to_string(k + 1) + ": no opponents");
+        if (ev.def.races[k].cars != 0 && ev.lineup(k).empty()) return fail("race " + std::to_string(k + 1) + ": no opponents");
     }
 
     // The regulation: the cars it names (those this disc has).
@@ -463,7 +597,7 @@ bool add_mod_event(CarDatabase& db, const ModEventDef& def, std::string* error) 
         Bytes reg(t.records.front().begin(), t.records.front().end());
         const size_t slots = (reg.size() - 8) / 8;
         if (allowed.size() > slots) {
-            LOG_WARN("Mod event %s: %zu allowed cars, only the first %zu fit", def.id.c_str(), allowed.size(), slots);
+            warn(std::to_string(allowed.size()) + " allowed cars, only the first " + std::to_string(slots) + " fit");
             allowed.resize(slots);
         }
         regulation = ev.series + "_reg";
@@ -475,6 +609,11 @@ bool add_mod_event(CarDatabase& db, const ModEventDef& def, std::string* error) 
         db.put_record(TableId::Regulation, std::move(reg));
     }
     ev.def.allowed = allowed;
+    {
+        std::vector<std::string> left_out;
+        ev.def.limits = mod_event_limits_held(ev.def.limits, kGt3LimitsHeld, &left_out);
+        for (std::string& w : left_out) warn(std::move(w));
+    }
 
     // The starts and the tire wear the races ask for, from the disc's own races: a series race's standing start
     // and an endurance race's rolling one; a race without wear and an endurance race's (every disc race with wear has
@@ -508,17 +647,21 @@ bool add_mod_event(CarDatabase& db, const ModEventDef& def, std::string* error) 
             put32(b, kPaints + 4 * i, i < lineup.size() ? lineup[i].color : 0xFFFFFFFFu);
         }
         put64(b, kRegulation, regulation.empty() ? none : db::id_hash(regulation));
-        put8(b, kLaps, u8(std::clamp(r.laps, 1, 99)));
+        // Its length: a point-to-point section runs once; a time limit's race has no laps (as the disc's 2-hour races), and
+        // runs until the time is over.
+        const int minutes = r.section ? 0 : ev.def.limits.time_limit(k);
+        put8(b, kLaps, u8(r.section ? 1 : minutes ? 0 : std::clamp(r.laps, 1, 99)));
         put8(b, kLicense, u8(std::clamp(ev.def.license, 0, 6)));
         // The cars it draws: the player and as many opponents as it asks for (cars =, up to 31), more than the pool
         // holds too (GT3's draw repeats cars once every entry is taken: a one-make race from a pool of one); when it
-        // does not say, as many as the pool has, at most five (as GT3's races).
-        const int n = r.cars > 0 ? r.cars : std::min<int>(int(lineup.size()), ModEventDef::kDefaultOpponents);
-        put8(b, kCars, u8(std::clamp(n, 1, ModEventDef::kMaxOpponents) + 1));
-        put8(b, kSpecial, course->surface == kSurfaceDirt ? kDirtTires : 0);
+        // does not say, as many as the pool has, at most five (as GT3's races); none, the player alone.
+        const int n = r.cars >= 0 ? r.cars : std::min<int>(int(lineup.size()), ModEventDef::kDefaultOpponents);
+        put8(b, kCars, u8(std::clamp(n, 0, ModEventDef::kMaxOpponents) + 1));
+        // Dirt tires: on a dirt course (as the disc's rally races), or for `tires = dirt`.
+        put8(b, kSpecial, course->surface == kSurfaceDirt || ev.def.limits.tires == kModEventTireDirt ? kDirtTires : 0);
         for (size_t p = 0; p < 6; ++p) put16(b, kPrize + 2 * p, hundreds(ev.def.prizes[p]));
         put16(b, kBonus, ev.def.championship ? hundreds(ev.def.bonus) : 0);
-        put8(b, kTimeLimit, 0);
+        put8(b, kTimeLimit, u8(minutes));
         put8(b, kLeague, 0); // (no disc league: GtMode's league checks never see it)
         put8(b, kClass, u8(std::clamp(ev.def.car_class, 0, 3)));
         put8(b, kAspiration, u8(std::clamp(ev.def.aspiration, 0, 2)));
@@ -530,7 +673,7 @@ bool add_mod_event(CarDatabase& db, const ModEventDef& def, std::string* error) 
         // Its start and tire wear, when it asks for them (else the base race's).
         if (r.start >= 0) {
             const Event* src = r.start == 1 ? rolling : standing;
-            if (!src) LOG_WARN("Mod event %s: race %zu: this disc has no %s start to copy", def.id.c_str(), k + 1, r.start == 1 ? "rolling" : "standing");
+            if (!src) warn("race " + std::to_string(k + 1) + ": this disc has no " + (r.start == 1 ? "rolling" : "standing") + " start to copy");
             copy_bytes(b, src, kStartSpeed, kStartSpeed + 1);
             copy_bytes(b, src, kCountdown, kStartType + 1);
         }
@@ -541,7 +684,7 @@ bool add_mod_event(CarDatabase& db, const ModEventDef& def, std::string* error) 
         if (r.catch_up == 0) std::fill(b.begin() + std::ptrdiff_t(kBand), b.begin() + std::ptrdiff_t(kBandEnd), u8(0));
         else if (r.catch_up == 1) {
             const Event* src = db.event(mod_event_skill_event(db, 1, course->surface == kSurfaceDirt));
-            if (!src || src->bytes.size() < kMinSize) LOG_WARN("Mod event %s: race %zu: this disc has no arcade Normal race to copy its catch-up from", def.id.c_str(), k + 1);
+            if (!src || src->bytes.size() < kMinSize) warn("race " + std::to_string(k + 1) + ": this disc has no arcade Normal race to copy its catch-up from");
             else copy_bytes(b, src, kBand, kBandEnd);
         }
         db.add_label(code);
@@ -552,6 +695,63 @@ bool add_mod_event(CarDatabase& db, const ModEventDef& def, std::string* error) 
              ev.def.championship ? " as a championship" : "", base->label.c_str());
     db.add_mod_event(std::move(ev));
     return true;
+}
+
+ModEventLimits mod_event_limits_held(const ModEventLimits& l, const ModEventLimitsHeld& held, std::vector<std::string>* warnings) {
+    ModEventLimits out = l;
+    auto drop = [&](int& v, bool kept, const char* key, const char* what) {
+        if (!v || kept) return;
+        if (warnings) warnings->push_back(std::string("[entry] ") + key + ": this game has no " + what);
+        v = 0;
+    };
+    if (out.tires > 0 && out.tires < int(std::size(kTireRules)) && !(held.tires & (1u << out.tires))) {
+        if (warnings) warnings->push_back(std::string("[entry] tires: this game has no rule for ") + kTireRules[out.tires]);
+        out.tires = 0;
+    }
+    drop(out.min_power, held.power, "min_power", "power limit");
+    drop(out.max_weight, held.weight, "max_weight", "weight limit");
+    drop(out.max_length, held.length, "max_length", "length limit");
+    drop(out.country, held.country, "country", "country rule");
+    if ((out.year_from || out.year_to) && !held.years) {
+        if (warnings) warnings->push_back("[entry] years: this game has no model-year rule");
+        out.year_from = out.year_to = 0;
+    }
+    for (size_t k = 0; k < out.time_limits.size(); ++k)
+        if (int& t = out.time_limits[k]; t > held.max_time_limit) {
+            if (warnings)
+                warnings->push_back("[race" + std::to_string(k + 1) + "] time_limit: " + std::to_string(held.max_time_limit) +
+                                    " minutes at most in this game");
+            t = held.max_time_limit;
+        }
+    return out;
+}
+
+std::vector<std::string> mod_event_limits_summary(const ModEventLimits& l) {
+    std::vector<std::string> out;
+    if (l.tires > 0 && l.tires < int(std::size(kTireRules))) out.emplace_back(kTireRules[l.tires]);
+    if (l.country > 0 && l.country < int(std::size(kCountryNames))) out.emplace_back(kCountryNames[l.country]);
+    if (l.min_power) out.push_back(std::to_string(l.min_power) + " PS or more");
+    if (l.max_weight) out.push_back(std::to_string(l.max_weight) + " kg or less");
+    if (l.max_length) out.push_back(std::to_string(l.max_length) + " mm or less");
+    if (l.year_from || l.year_to)
+        out.push_back(l.year_from && l.year_to ? std::to_string(l.year_from) + "-" + std::to_string(l.year_to)
+                      : l.year_from            ? std::to_string(l.year_from) + " or later"
+                                               : "up to " + std::to_string(l.year_to));
+    return out;
+}
+
+std::vector<int> mod_event_time_limit_choices(int most, int now) {
+    std::vector<int> out;
+    for (int m : {0, 5, 10, 15, 20, 30, 45, 60, 90, 120, 180, 240, 360, 480, 540, 720, 1440})
+        if (m <= most) out.push_back(m);
+    if (now > 0 && std::find(out.begin(), out.end(), now) == out.end()) out.insert(std::upper_bound(out.begin(), out.end(), now), now);
+    return out;
+}
+
+std::string mod_event_time_limit_name(int minutes) {
+    if (minutes <= 0) return "None (laps)";
+    const int n = minutes % 60 == 0 ? minutes / 60 : minutes;
+    return std::to_string(n) + (minutes % 60 == 0 ? (n == 1 ? " hour" : " hours") : (n == 1 ? " minute" : " minutes"));
 }
 
 void load_mod_event_files(CarDatabase& db, const std::vector<std::string>& files, const std::string& mod) {
@@ -574,11 +774,14 @@ void load_mod_event_files(CarDatabase& db, const std::vector<std::string>& files
             def->picture = mod_path(f, def->picture);
             def->icon = mod_path(f, def->icon);
         }
-        if (!def || !add_mod_event(db, *def, &err)) {
+        if (!def || !add_mod_event(db, *def, &err, &warns)) {
             LOG_WARN("Mod event %s: %s", f.c_str(), err.c_str());
             db.add_mod_car_error(f + ": " + err);
+            for (const std::string& w : warns) db.add_mod_car_warning(f + ": " + w);
             continue;
         }
+        // (the Mods screen lists them under the file, as it does a car's)
+        for (const std::string& w : warns) db.add_mod_car_warning(f + ": " + w);
         any = true;
     }
     if (any) db.rebuild();

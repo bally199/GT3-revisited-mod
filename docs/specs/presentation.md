@@ -2509,6 +2509,14 @@ becomes the loading object (`RacePS2Base::vf42` 0x17D3D8: `vf9` start, `vf44` ca
   Ours: `race::TitleClock` (`RaceScreen::start_hud_clocks`, `long_title`; stopped live once the
   countdown or FINISH shows), the course table's name (`title_name_`), drawn by `Hud::draw_title`
   live and in replays whatever ITEM says (2P halves: none [?]).
+- **Outside replay meter** [C]. Digital speed, gear, the octagonal back panel (0x198730)
+  and the pedal gauges all use the integer alignment routine (0x19A790, PAL 0x19B698,
+  NTSC-J 0x198FB0). For align 4 it subtracts 106 in 16:9, zero in 4:3. Running the four
+  draw routines with the replay rows in the EE interpreter gives the same x positions
+  before projection on all three programs. From left to right, brake,
+  accelerator, speed's right edge, unit, panel's left edge and gear centre are
+  68, 88, 170, 175, 210, 250 in 4:3 and -38, -18, 64, 69, 104, 144 in 16:9.
+  The pedal gauges end at y 435, the text baselines are at 433 and the panel spans 406–436.
 - **Digital speed** (0x1970E0): "%3d" right-aligned at the pushed x, the unit (sw_12) at (+w,
   +h). **Gear** (0x196E98): centred in its box, pen at the cell's top. **Accel / brake**
   (0x198940): `brake_gage` at the pushed x, `accel_gage` at the pushed x + w (16 x 50), each a
@@ -2901,7 +2909,12 @@ wet Route 5 and Tahiti dirt (same look; the grids are not like for like).
   past the model's count (+0x10) or with a zero program offset: slot 6 of seattle,
   tahitidirt, tahitimaze (13 US files) names slot 1's nodes, past slot 5's 64 / 146 / 126, and
   those draw nothing. The billboards: `fn_00226EE8(blbd, node)` draws BLBd list `node` (node <
-  +0x10), for each node of the same list after the scenery.
+  +0x10), for each node of the same list after the scenery. `fn_00226D40` sets their state
+  first: texture, blending, fog, the depth test (GEQUAL), DATE off, the alpha test on with
+  ATST EQUAL, AREF 0x80 (`fn_00252730(4, 1.0)`), AFAIL FB_ONLY (`fn_002527A8(1)`), ALPHA 0x44
+  (`fn_002527E8(0x44, 0)`); `fn_00226EB0` turns texture, fog and blending off and AFAIL back to
+  KEEP. So a texel x vertex alpha of 0x80 writes colour and depth, any lower one blends without
+  depth (the same state as GT4's BLBd setup).
 - **The lists' order** is not the file's (none of the US slot 2 lists is sorted): blocks of 100
   nodes in ascending block order, each block in the same order of its own (Grand Valley from
   its hairpin: 47, 46, 45, 6, 5, 44, 74, ... then 147, 146, 145, ...). The packets reach the GS
@@ -3561,6 +3574,46 @@ Env0 or any file.
   was in eye space one race frame (1/60 s) earlier, from its last few drawn positions, so it spans one frame at any display
   rate; a cut of our camera (its mode, TV camera, director record or procedural cut, look-back) drops the saved positions.
   While the race stands still the streaks keep their last length (the original's fall to squares [I]).
+
+## U. The cars' level of detail [C unless marked; US v1.10 addresses]
+
+### U1. The size
+- A car body's op 0x07 has a sphere of radius 3.0 at the model's origin (all 287 `cars/day` files). Its size
+  (`fn_00224DE8`) is v = K x 3.0 / depth, the depth along the view of the sphere's centre, at least 0.0001
+  (0x3509BC).
+- K (0x353258, set by `fn_00225C68`) is the width in pixels of one unit at depth 1 through the view's projection
+  and viewport: the viewport's half width (`fn_00252BE8`) x the projection's x scale. Each view sets its own:
+  - one player (`RacePS2Base::vf45`): 320 x zoom, 554 at the chase camera's 1.732; x 0.75 when 0x2F424C is set;
+  - the 2P halves (vf48): the x scale is times 1.4285 x (height / width) x m, m = 1.2 (0x34FD0C) one above the
+    other, 1 side by side: 0.6 and about 0.73 of the one-player K.
+
+### U2. The level
+- The car model's callback picks it (`CarModel::Callback::vf3`, `fn_0021ED08`): the level at +8 when that is 0 or
+  more; else, with the limit T at +0xC, 0 for v > T, 1 for v > 0.33 T (0x350928), else 2. The constructor
+  (`fn_0021EC08`) sets -1 and 220.
+- `RacePS2Base::vf51` (the car pass) sets both before each car: the level its caller gives, and T = Env0 +0x54,
+  halved for the race's current car (race +0x96D8, set by `fn_00208B58`): the player's, the half's own player's in
+  a 2P race (`RaceSplitBattle::vf3` sets it before each half), and the followed car in a replay (`fn_00177A50`
+  and `fn_001A79C0` set it) [I].
+- Env0 +0x54 (docs/formats/course.md): 220 on most courses, 440 on route5, r_route5 and the skid pads, 200 on
+  r_grandvalley.
+- The level the callers give: -1 (by size) in the one-player view and the 2P halves; 0 in the licence menu's box
+  (vf48 with a2 = 0); 2 in the mirror (vf54). The wet road's mirrored cars (vf52) have 2, the car icon maker
+  (`fn_001ADCB8`) 0.
+
+Where the levels end at the chase camera's lens, in metres (3 K / T and 3 K / 0.33 T):
+
+| T | another car: level 0 / level 1 | the current car: level 0 / level 1 |
+|---|---|---|
+| 220 | 7.6 / 22.9 | 15.1 / 45.8 |
+| 440 | 3.8 / 11.5 | 7.6 / 22.9 |
+| 200 | 8.3 / 25.2 | 16.6 / 50.4 |
+
+### U3. Ours
+`race::car_size` and `race::car_lod`, set up for each view by `RaceScreen::set_car_lod`. The size is taken from the
+picture's height (`race::lens_zoom`, `WheelView::height`), so a wide screen has the 4:3 picture's levels (without the
+x 0.75). A headset's view goes by the distance at the chase camera's lens. `[video] car_detail = high` draws more
+cars at level 0, `full` every car (docs/dev/RENDERING.md "Automatic car detail").
 
 ## D. Differences to the repo notes / what to change
 

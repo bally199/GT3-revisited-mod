@@ -40,6 +40,7 @@
 #include "game/gt_mode.h"
 #include "game/gt_mode_mods.h"
 #include "game/net_car.h"
+#include "race/hud.h"
 #include "game/gt_parts.h"
 #include "race/pool_draw.h"
 #include "race/results.h"
@@ -55,6 +56,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdio>
 #include <functional>
 #include <map>
 
@@ -225,6 +227,9 @@ struct EventPicture {
 
 class EventCreatorScreen : public Screen {
 public:
+    ~EventCreatorScreen() override {
+        if (map_.tex) SDL_DestroyTexture(map_.tex);
+    }
     void update(App& app, double) override {
         update_page(app);
         // Every change is saved as it is made (the event's file; GT Mode reads it at its next visit).
@@ -359,7 +364,7 @@ public:
 
 private:
     enum class Page { List, Event, Race, Pool, Entry, Prizes, Points, Rules, Allowed, Cars, Courses };
-    enum Hit { kHitRow, kHitLeft, kHitRight, kHitButton, kHitFooter, kHitWait };
+    enum Hit { kHitRow, kHitLeft, kHitRight, kHitButton, kHitFooter, kHitWait, kHitMap };
     enum Foot { kFootChoose, kFootBack };
     enum class Pick { None, PrizeCar, PoolAdd, EntryCar, AllowedCar };
     enum class Text { None, Title, Description, Number };
@@ -379,6 +384,8 @@ private:
     static constexpr float kLeftX = 8, kLeftW = 310, kRowH = 18, kTopY = 26;
     static constexpr float kRightX = 326, kRightW = 306;
     static constexpr float kButtonY = 318, kButtonH = 22;
+    // A point-to-point race's Start point / Finish point rows, under its map at the right of the race page.
+    static constexpr float kSectionX = 256, kSectionW = 376, kSectionRowsY = kButtonY - 6 - 2 * kRowH;
 
     // --- data -----------------------------------------------------------------------------------
 
@@ -461,6 +468,146 @@ private:
         return it->second;
     }
 
+    // A course's lap length (metres; 0 unknown), read once.
+    float lap_length(App& app, const std::string& course) {
+        auto [it, fresh] = lap_lengths_.try_emplace(course, 0.0f);
+        if (fresh) it->second = course_lap_length(*app.vfs(), course);
+        return it->second;
+    }
+    // The course's map and centre line, read once per course (the page's renderer for the texture).
+    void load_section_map(App& app, const std::string& course) {
+        if (map_.course == course) return;
+        if (map_.tex) SDL_DestroyTexture(map_.tex);
+        map_ = {};
+        map_.course = course;
+        std::optional<Bytes> f = app.vfs() ? app.vfs()->read(course_file_path(*app.vfs(), course)) : std::nullopt;
+        if (!f) return;
+        try {
+            const course::CourseFile cf = course::CourseFile::parse(*f);
+            const course::Road road = course::Road::parse(cf.section(*f, course::kSlotRoad));
+            map_.lap = road.length;
+            for (const course::Checkpoint& c : road.checkpoints)
+                map_.centre.push_back({(c.x0 + c.x1) / 2, (c.z0 + c.z1) / 2, c.distance});
+            std::sort(map_.centre.begin(), map_.centre.end(), [](const auto& a, const auto& b) { return a[2] < b[2]; });
+            if (race::decode_course_map(cf.section(*f, course::kSlotCourseMap), map_.img)) {
+                map_.tex = SDL_CreateTexture(app.renderer(), SDL_PIXELFORMAT_RGBA32, SDL_TEXTUREACCESS_STATIC, int(map_.img.w),
+                                             int(map_.img.h));
+                if (map_.tex) {
+                    SDL_UpdateTexture(map_.tex, nullptr, map_.img.rgba.data(), int(map_.img.w * 4));
+                    SDL_SetTextureBlendMode(map_.tex, SDL_BLENDMODE_BLEND);
+                    SDL_SetTextureScaleMode(map_.tex, SDL_SCALEMODE_LINEAR);
+                }
+                map_.img.rgba.clear();
+            }
+        } catch (const std::exception& e) {
+            LOG_WARN("Event creator: %s's map: %s", course.c_str(), e.what());
+        }
+    }
+    // The centre line's point at fraction `at` of the lap (between the checkpoints round it, over the line too).
+    bool section_xz(float at, float& x, float& z) const {
+        const auto& c = map_.centre;
+        if (c.size() < 2 || map_.lap <= 0) return false;
+        const float d = at * map_.lap;
+        size_t k = 0;
+        while (k < c.size() && c[k][2] <= d) ++k;
+        const auto& a = c[(k + c.size() - 1) % c.size()];
+        const auto& b = c[k % c.size()];
+        float da = a[2], db = b[2];
+        float dd = d;
+        if (db <= da) db += map_.lap; // (the stretch over the line)
+        if (dd < da) dd += map_.lap;
+        const float t = db > da ? std::clamp((dd - da) / (db - da), 0.0f, 1.0f) : 0.0f;
+        x = a[0] + (b[0] - a[0]) * t, z = a[1] + (b[1] - a[1]) * t;
+        return true;
+    }
+    // The fraction of the lap (in the creator's 0.5% steps) of the centre line's point nearest to world (x, z).
+    float section_at(float x, float z) const {
+        const auto& c = map_.centre;
+        float best = 1e30f, at = 0;
+        for (size_t k = 0; k < c.size(); ++k) {
+            const auto& a = c[k];
+            const auto& b = c[(k + 1) % c.size()];
+            const float ex = b[0] - a[0], ez = b[1] - a[1], len2 = ex * ex + ez * ez;
+            const float t = len2 > 0 ? std::clamp(((x - a[0]) * ex + (z - a[1]) * ez) / len2, 0.0f, 1.0f) : 0.0f;
+            const float px = a[0] + ex * t - x, pz = a[1] + ez * t - z, d2 = px * px + pz * pz;
+            if (d2 < best) {
+                float db = b[2];
+                if (db <= a[2]) db += map_.lap;
+                best = d2, at = (a[2] + (db - a[2]) * t) / map_.lap;
+            }
+        }
+        at -= std::floor(at);
+        return float(int(std::lround(at * 200)) % 200) / 200;
+    }
+    // The map in `area` (fitted, its aspect kept) with the section's start (green) and finish (chequered); a tap places the
+    // selected one (the Finish row's, else the start).
+    void render_section_map(App& app, Ui& ui, const data::ModEventRace& r, UiRect area) {
+        load_section_map(app, r.course);
+        ui.text(area.x, area.y, "Tap the map to place the start point, or the finish point with its row chosen", colors::kDim);
+        area.y += 14, area.h -= 14;
+        if (!map_.tex || map_.img.w == 0 || map_.centre.size() < 2) {
+            ui.text(area.x, area.y + 20, "No map of this course: use Left/Right on its points", colors::kDim);
+            map_.box = {};
+            return;
+        }
+        const float s = std::min(area.w / float(map_.img.w), area.h / float(map_.img.h));
+        const float w = float(map_.img.w) * s, h = float(map_.img.h) * s;
+        map_.box = {area.x + (area.w - w) / 2, area.y + (area.h - h) / 2, w, h};
+        ui.fill(map_.box.x - 1, map_.box.y - 1, w + 2, h + 2, colors::kOutline);
+        ui.fill(map_.box.x, map_.box.y, w, h, colors::kPanel);
+        const SDL_FRect dst{map_.box.x, map_.box.y, w, h};
+        SDL_RenderTexture(app.renderer(), map_.tex, nullptr, &dst);
+        auto mark = [&](float at, bool finish) {
+            float wx, wz, px, py;
+            if (!section_xz(at, wx, wz)) return;
+            map_.img.to_pixel(wx, wz, px, py);
+            const float cx = map_.box.x + px * s, cy = map_.box.y + py * s, q = 3;
+            ui.fill(cx - q - 1, cy - q - 1, 2 * q + 2, 2 * q + 2, Color{0, 0, 0, 230});
+            if (!finish) ui.fill(cx - q, cy - q, 2 * q, 2 * q, colors::kGood);
+            else
+                for (int k = 0; k < 4; ++k)
+                    ui.fill(cx - q + float(k % 2) * q, cy - q + float(k / 2) * q, q, q,
+                            k == 0 || k == 3 ? Color{255, 255, 255} : Color{20, 20, 20});
+        };
+        mark(r.section_start, false);
+        mark(r.section_finish, true);
+        hits_.add(map_.box, kHitMap);
+    }
+    void place_on_map(App& app, float ux, float uy) {
+        if (page_ != Page::Race || map_.box.w <= 0 || map_.box.h <= 0) return;
+        data::ModEventRace& r = ed_.races[size_t(race_)];
+        if (!r.section || map_.course != r.course) return;
+        float x, z;
+        map_.img.to_world((ux - map_.box.x) / map_.box.w * float(map_.img.w), (uy - map_.box.y) / map_.box.h * float(map_.img.h),
+                          x, z);
+        const float at = section_at(x, z);
+        const std::vector<Row> rows = build_rows(app);
+        const bool finish = sel_ >= 0 && sel_ < int(rows.size()) && rows[size_t(sel_)].label == "Finish point";
+        float& mine = finish ? r.section_finish : r.section_start;
+        const float other = finish ? r.section_start : r.section_finish;
+        if (std::lround(at * 200) == std::lround(other * 200)) return; // (start and finish never the same point)
+        mine = at, dirty_ = true;
+        picker_sound(app, "ok");
+    }
+    // A point of a point-to-point section (a fraction of the lap) as the creator shows it: km along the lap from the line.
+    std::string section_point(App& app, const std::string& course, float at) {
+        const float lap = lap_length(app, course);
+        char s[48];
+        if (lap > 0) std::snprintf(s, sizeof(s), "%.2f km of %.2f", double(at * lap / 1000), double(lap / 1000));
+        else std::snprintf(s, sizeof(s), "%.1f%% of the lap", double(at * 100));
+        return s;
+    }
+    // A section's length in the race list.
+    std::string section_text(App& app, const data::ModEventRace& r) {
+        float d = r.section_finish - r.section_start;
+        if (d <= 0) d += 1;
+        const float lap = lap_length(app, r.course);
+        char s[48];
+        if (lap > 0) std::snprintf(s, sizeof(s), "%.2f km sprint", double(d * lap / 1000));
+        else std::snprintf(s, sizeof(s), "sprint");
+        return s;
+    }
+
     std::string course_name(const std::string& label) const {
         for (const PickerCourse& c : courses_)
             if (c.label == label) return c.name;
@@ -487,7 +634,7 @@ private:
     // The disc's variants of each car, named after a race that fields them (the menus' titles).
     void index_versions(App& app) {
         std::map<std::string, std::string> titles = game_menu_titles(*app.vfs(), app.language());
-        add_mod_event_titles(titles, data_->catalog, db_);
+        add_mod_event_titles(titles, data_->catalog, db_, app.language());
         std::map<std::string, std::string> where; // variant -> a series title
         for (const game::RaceSeries& sr : data_->catalog.series) {
             auto t = titles.find(sr.page);
@@ -687,7 +834,7 @@ private:
         for (size_t i = 0; i < events_.size(); ++i) {
             const data::ModEventDef& d = events_[i];
             const std::string races = std::to_string(d.races.size()) + (d.races.size() == 1 ? " race" : " races");
-            rows.push_back(action_row(d.title, d.championship ? "Championship, " + races : races,
+            rows.push_back(action_row(data::mod_event_title(d, app.language()), d.championship ? "Championship, " + races : races,
                                       "{Cross}: edit   In GT Mode: " + league_title(league_on_disc(d.league)),
                                       [this, &app, i] { edit_event(app, i); }, kLeftX, y));
         }
@@ -745,9 +892,11 @@ private:
         float ry = 146;
         for (size_t k = 0; k < ed_.races.size(); ++k) {
             const data::ModEventRace& r = ed_.races[k];
-            const std::string laps = std::to_string(r.laps) + (r.laps == 1 ? " lap" : " laps");
+            const int minutes = ed_.limits.time_limit(k);
+            const std::string laps = r.section ? section_text(app, r)
+                                     : minutes ? data::mod_event_time_limit_name(minutes)
+                                               : std::to_string(r.laps) + (r.laps == 1 ? " lap" : " laps");
             const bool own = !ed_.championship && !r.opponents.empty();
-            (void)app;
             rows.push_back(action_row("Race " + std::to_string(k + 1), course_name(r.course) + ", " + laps + (own ? ", own cars" : ""),
                                       "{Cross}: its course, laps and opponents", [this, &app, k] { open_race(app, int(k)); }, kRightX, ry,
                                       kRightW));
@@ -776,9 +925,58 @@ private:
             r.course = courses_[size_t((i + (h < 0 ? -1 : 1) + n) % n)].label;
             course_changed(app);
         };
-        rows.push_back(value_row("Laps", std::to_string(r.laps), "{Left/Right}: laps ({L1}/{R1}: 10 at a time)", [this, &r](int h) {
-            r.laps = (r.laps - 1 + h + kMaxLaps * 10) % kMaxLaps + 1, dirty_ = true;
-        }, x, y, w));
+        // Laps round the course, a time limit (GT3's records hold up to 255 minutes: the race runs until the time is over, as
+        // the disc's 2-hour endurance races), or a point-to-point section of it (issue 707): from a start to a finish, once.
+        const size_t k_race = size_t(race_);
+        const int minutes = r.section ? 0 : ed_.limits.time_limit(k_race);
+        auto set_minutes = [this, k_race](int m) {
+            std::vector<int>& t = ed_.limits.time_limits;
+            if (t.size() <= k_race) t.resize(k_race + 1, 0);
+            t[k_race] = m;
+        };
+        rows.push_back(value_row("Race", r.section ? "Point to point" : minutes ? "Time limit" : "Laps",
+                                 "Laps: round the course from its grid. Time limit: until the time is over. Point to point: from a start of your choosing to a finish, once",
+                                 [this, &r, minutes, set_minutes](int h) {
+                                     const int mode = (r.section ? 2 : minutes ? 1 : 0) + (h < 0 ? 2 : 1);
+                                     r.section = mode % 3 == 2;
+                                     set_minutes(mode % 3 == 1 ? 30 : 0);
+                                     if (r.section && r.section_start == r.section_finish) r.section_start = 0, r.section_finish = 0.5f;
+                                     dirty_ = true;
+                                 }, x, y, w));
+        if (minutes) {
+            std::vector<int> times = data::mod_event_time_limit_choices(data::kGt3LimitsHeld.max_time_limit, minutes);
+            times.erase(times.begin()); // (none: the Race row's Laps)
+            rows.push_back(value_row("Time limit", data::mod_event_time_limit_name(minutes),
+                                     "{Left/Right}: the time; the race then ends as the leader next crosses the line",
+                                     [this, times, minutes, set_minutes](int h) {
+                                         const int n = int(times.size());
+                                         const int i = int(std::find(times.begin(), times.end(), minutes) - times.begin());
+                                         set_minutes(times[size_t((i + (h < 0 ? -1 : 1) + n) % n)]), dirty_ = true;
+                                     }, x, y, w));
+        }
+        if (!r.section && !minutes)
+            rows.push_back(value_row("Laps", std::to_string(r.laps), "{Left/Right}: laps ({L1}/{R1}: 10 at a time)", [this, &r](int h) {
+                r.laps = (r.laps - 1 + h + kMaxLaps * 10) % kMaxLaps + 1, dirty_ = true;
+            }, x, y, w));
+        else if (r.section) {
+            // In steps of 0.5% of the lap (L1/R1: 5%), round the lap; start and finish never the same point.
+            auto move = [this](float& at, float other, int h) {
+                int k = int(std::lround(at * 200)) + h;
+                k = ((k % 200) + 200) % 200;
+                if (k == int(std::lround(other * 200)) % 200) k = ((k + (h < 0 ? -1 : 1)) % 200 + 200) % 200;
+                at = float(k) / 200, dirty_ = true;
+            };
+            // Under the map at the right (the left column is full).
+            float py = kSectionRowsY;
+            rows.push_back(value_row("Start point", section_point(app, r.course, r.section_start),
+                                     "{Left/Right}: where the race starts, along the lap from the start line ({L1}/{R1}: 10 steps); the grid lines up behind it",
+                                     [&r, move](int h) { move(r.section_start, r.section_finish, h); }, kSectionX, py,
+                                     kSectionW));
+            rows.push_back(value_row("Finish point", section_point(app, r.course, r.section_finish),
+                                     "{Left/Right}: where the race finishes ({L1}/{R1}: 10 steps); before the start: the race runs over the start line",
+                                     [&r, move](int h) { move(r.section_finish, r.section_start, h); }, kSectionX, py,
+                                     kSectionW));
+        }
         static const char* const kSkillNames[] = {"League's", "Easy", "Normal", "Hard", "Professional"};
         rows.push_back(value_row("Skill", kSkillNames[std::clamp(r.skill, -1, 3) + 1], skill_facts(r),
                                  [this, &r](int h) { r.skill = (r.skill + 1 + (h < 0 ? -1 : 1) + 5) % 5 - 1, dirty_ = true; }, x, y, w));
@@ -796,10 +994,10 @@ private:
         // As many as the grid holds, more than the pool has too (its cars come up more than once).
         const int most = std::min(data::ModEventDef::kMaxOpponents, grid_limit(app, r.course));
         const int n = racing_you(r, most);
-        rows.push_back(value_row("Racing you", std::to_string(n) + (n == 1 ? " car" : " cars"),
-                                 "How many cars it draws; fewer cars to draw from come up more than once (" +
+        rows.push_back(value_row("Racing you", n == 0 ? std::string("None") : std::to_string(n) + (n == 1 ? " car" : " cars"),
+                                 "How many cars it draws (none: you race alone); fewer cars to draw from come up more than once (" +
                                      course_name(r.course) + "'s grid has room for " + std::to_string(grid_limit(app, r.course)) + ")",
-                                 [this, &r, n, most](int h) { r.cars = std::clamp(n + (h < 0 ? -1 : 1), 1, std::max(most, 1)), dirty_ = true; },
+                                 [this, &r, n, most](int h) { r.cars = std::clamp(n + (h < 0 ? -1 : 1), 0, std::max(most, 1)), dirty_ = true; },
                                  x, y, w));
         static const char* const kStarts[] = {"Standing", "Rolling"};
         const bool league_rolling = league_rule(0x1F3) == 3;
@@ -818,27 +1016,33 @@ private:
         rows.push_back(value_row("Catch-up", r.catch_up < 0 ? std::string(kCatchUps[league_band]) + " (league's)" : kCatchUps[r.catch_up],
                                  "Catch-up: cars far ahead of you slow down, cars far behind you speed up",
                                  [this, &r](int h) { r.catch_up = (r.catch_up + 1 + (h < 0 ? -1 : 1) + 3) % 3 - 1, dirty_ = true; }, x, y, w));
-        // The grid (ours, not GT3's: see data::ModEventRace::grid) and the player's place on it.
-        rows.push_back(value_row("Grid", r.grid == 1 ? "As listed" : "By power (GT3's)",
-                                 ed_.championship ? "By power: lightest per power on pole, as GT3. As listed: the opponents in the order the first round lined them up"
-                                                  : "By power: drawn from its cars, lightest per power on pole, as GT3. As listed: its cars in their list's order from pole",
-                                 [this, &r](int) { r.grid = r.grid == 1 ? 0 : 1, dirty_ = true; }, x, y, w));
-        const int places = n + 1, place = r.place > 0 && r.place < places ? r.place : 0;
-        rows.push_back(value_row("Your place", place == 0 ? "Last (GT3's)" : ordinal(place) + (place == 1 ? " (pole)" : ""),
-                                 "Where you start: behind the opponents, as GT3, or any place on the grid",
-                                 [this, &r, place, places](int h) { r.place = (place + (h < 0 ? -1 : 1) + places) % places, dirty_ = true; },
-                                 x, y, w));
+        // The grid (ours, not GT3's: see data::ModEventRace::grid) and the player's place on it, when others race.
+        if (n > 0) {
+            rows.push_back(value_row("Grid", r.grid == 1 ? "As listed" : "By power (GT3's)",
+                                     ed_.championship ? "By power: lightest per power on pole, as GT3. As listed: the opponents in the order the first round lined them up"
+                                                      : "By power: drawn from its cars, lightest per power on pole, as GT3. As listed: its cars in their list's order from pole",
+                                     [this, &r](int) { r.grid = r.grid == 1 ? 0 : 1, dirty_ = true; }, x, y, w));
+            const int places = n + 1, place = r.place > 0 && r.place < places ? r.place : 0;
+            rows.push_back(value_row("Your place", place == 0 ? "Last (GT3's)" : ordinal(place) + (place == 1 ? " (pole)" : ""),
+                                     "Where you start: behind the opponents, as GT3, or any place on the grid",
+                                     [this, &r, place, places](int h) { r.place = (place + (h < 0 ? -1 : 1) + places) % places, dirty_ = true; },
+                                     x, y, w));
+        }
         rows.push_back(button(armed_ ? "Press again" : "Remove race", {kLeftX, kButtonY, 120, kButtonH}, [this, &app] { remove_race(app); },
                               false, "Takes the race out of the event (press twice)"));
         editing_buttons(rows);
         return rows;
     }
 
-    // How many opponents a race draws: its own count, else as many as its pool has, at most five (the loader's
-    // default); at most `most`.
+    // How many opponents a race draws: its own count (0: none), else as many as its pool has, at most five (the
+    // loader's default); at most `most`.
     int racing_you(const data::ModEventRace& r, int most) const {
-        const int n = r.cars > 0 ? r.cars : std::min(int(race_pool(r).size()), data::ModEventDef::kDefaultOpponents);
-        return std::clamp(n, 1, std::max(most, 1));
+        const int n = r.cars >= 0 ? r.cars : std::min(int(race_pool(r).size()), data::ModEventDef::kDefaultOpponents);
+        return std::clamp(n, 0, std::max(most, 1));
+    }
+    // Whether a race draws opponents from an empty pool (a race with none needs no cars).
+    bool lacks_opponents() const {
+        return std::any_of(ed_.races.begin(), ed_.races.end(), [this](const data::ModEventRace& r) { return r.cars != 0 && race_pool(r).empty(); });
     }
 
     // The pool a race draws from: its own cars, else the event's.
@@ -1041,6 +1245,7 @@ private:
         if (ed_.car_class) add(kTypes[ed_.car_class]);
         if (ed_.drivetrain) add(kDrives[ed_.drivetrain]);
         if (ed_.aspiration) add(kAspirations[ed_.aspiration]);
+        for (const std::string& t : data::mod_event_limits_summary(data::mod_event_limits_held(ed_.limits, data::kGt3LimitsHeld, nullptr))) add(t);
         if (!ed_.allowed.empty()) add(std::to_string(ed_.allowed.size()) + (ed_.allowed.size() == 1 ? " car" : " cars"));
         return out.empty() ? "Any car" : out;
     }
@@ -1058,7 +1263,7 @@ private:
         r.drive = ed_.drivetrain, r.aspiration = ed_.aspiration;
         if (ed_.car_class == 1) r.category = 2;
         if (ed_.car_class == 3) r.category = 1;
-        r.dirt_course = dirt_event();
+        r.dirt_course = dirt_event() || ed_.limits.tires == data::kModEventTireDirt;
         if (filters) r.allow_mods = filter_mods_, r.car_class = filter_class_, r.max_ps = filter_ps_;
         return r;
     }
@@ -1090,6 +1295,11 @@ private:
         rows.push_back(value_row("Drivetrain", kDrives[ed_.drivetrain], "The car's drivetrain", cycle(ed_.drivetrain, 5), kLeftX, y));
         rows.push_back(value_row("Engine", kAspirations[ed_.aspiration], "NA engines, or turbocharged ones", cycle(ed_.aspiration, 2),
                                  kLeftX, y));
+        // GT3's one tire rule: dirt tires, which a race on a dirt course asks for anyway.
+        rows.push_back(value_row("Tires", ed_.limits.tires == data::kModEventTireDirt ? "Dirt" : "Any",
+                                 "Dirt: only a car with dirt tires enters, as on the dirt courses",
+                                 [this](int) { ed_.limits.tires = ed_.limits.tires == data::kModEventTireDirt ? -1 : data::kModEventTireDirt, dirty_ = true; },
+                                 kLeftX, y));
         rows.push_back(action_row("Cars allowed",
                                   ed_.allowed.empty() ? "Any" : std::to_string(ed_.allowed.size()) + (ed_.allowed.size() == 1 ? " car" : " cars"),
                                   "{Cross}: the list of the cars that may enter (by class, power, or one by one)",
@@ -1097,6 +1307,8 @@ private:
         y += 6;
         rows.push_back(action_row("Any car", "", "Clears every rule above", [this] {
             ed_.car_class = ed_.drivetrain = ed_.aspiration = 0;
+            std::vector<int> times = std::move(ed_.limits.time_limits);
+            ed_.limits = {}, ed_.limits.time_limits = std::move(times);
             ed_.allowed.clear();
             dirty_ = true;
         }, kLeftX, y));
@@ -1254,6 +1466,14 @@ private:
         armed_ = false;
     }
 
+    // A new race: the first course, 3 laps, the event's field (the struct's defaults). Named fields, as a brace list
+    // shifts when ModEventRace gains a member (the point-to-point fields took the old list's -1 as section_start).
+    data::ModEventRace new_race() const {
+        data::ModEventRace r;
+        r.course = courses_.front().label;
+        return r;
+    }
+
     void new_event(App& app) {
         ed_ = data::ModEventDef{};
         ed_.title = "My event " + std::to_string(events_.size() + 1);
@@ -1261,7 +1481,7 @@ private:
         ed_.prizes = {5000, 3000, 2000, 1000, 500, 250};
         for (u32& p : ed_.prizes) p = std::min(p, max_prize_);
         ed_.bonus = std::min<u32>(10000, max_bonus_);
-        ed_.races.push_back({courses_.front().label, 3, {}, -1});
+        ed_.races.push_back(new_race());
         for (const PickerCourse& c : courses_)
             if (c.label == "trialmt") ed_.races.front().course = c.label;
         // Its opponents to start with: the pool of the league's first race (the disc's own cars for it).
@@ -1292,7 +1512,7 @@ private:
         std::erase_if(ed_.races, [this](const data::ModEventRace& r) {
             return std::none_of(courses_.begin(), courses_.end(), [&](const PickerCourse& c) { return c.label == r.course; });
         });
-        if (ed_.races.empty()) ed_.races.push_back({courses_.front().label, 3, {}, -1});
+        if (ed_.races.empty()) ed_.races.push_back(new_race());
         dirty_ = false;
         go(Page::Event);
         picker_sound(app, "ok");
@@ -1364,6 +1584,7 @@ private:
             return;
         }
         ed_.races.erase(ed_.races.begin() + race_);
+        if (size_t(race_) < ed_.limits.time_limits.size()) ed_.limits.time_limits.erase(ed_.limits.time_limits.begin() + race_);
         dirty_ = true;
         leave_sub(true);
         picker_sound(app, "ok");
@@ -1510,7 +1731,7 @@ private:
     // --- saving ---------------------------------------------------------------------------------
 
     bool check(App&) {
-        if (ed_.field.empty()) return note("Choose its opponents first"), false;
+        if (lacks_opponents()) return note("Choose its opponents first"), false;
         return true;
     }
 
@@ -1800,7 +2021,7 @@ private:
                 ui.text(tx, y, l, colors::kDim), y += 11;
             if (!ed_.prize_cars.empty())
                 for (const std::string& l : Ui::wrap(prize_line(ed_), tw)) ui.text(tx, y, l, colors::kDim), y += 11;
-            if (ed_.field.empty()) ui.text(tx, pic.y + pic.h - 10, "No opponents yet", colors::kBad);
+            if (lacks_opponents()) ui.text(tx, pic.y + pic.h - 10, "No opponents yet", colors::kBad);
             return;
         }
         if (page_ == Page::Race) {
@@ -1809,6 +2030,10 @@ private:
             const float x = 256;
             float y = kTopY + 4;
             const std::vector<data::ModEventCar>& p = race_pool(r);
+            if (r.section) { // ours: the course map with the section's start and finish, placed by a tap (issue 707)
+                render_section_map(app, ui, r, {x, y, 632 - x, kSectionRowsY - 4 - y});
+                return;
+            }
             ui.text(x, y, ed_.championship || r.opponents.empty() ? "It draws from the event's opponents:" : "It draws from its own cars:",
                     colors::kDim);
             y += 16;
@@ -1891,7 +2116,7 @@ private:
         float y = kTopY;
         if (!d.races.empty()) art_.course_still(app, d.races.front().course, SDL_FRect{x, y, w, 110}, true);
         y += 116;
-        ui.text(x, y, Ui::clip(d.title, w), colors::kAccent), y += 14;
+        ui.text(x, y, Ui::clip(data::mod_event_title(d, app.language()), w), colors::kAccent), y += 14;
         auto line = [&](std::string label, const std::string& value) {
             for (const std::string& l : Ui::wrap(value, w - 76)) {
                 ui.text(x, y, label, colors::kDim);
@@ -1900,7 +2125,7 @@ private:
                 label.clear();
             }
         };
-        if (!d.description.empty()) line("About", d.description);
+        if (const auto& about = data::mod_event_description(d, app.language()); !about.empty()) line("About", about);
         line("GT Mode", league_title(league_on_disc(d.league)));
         line("Format", d.championship ? "Championship" : "Single races");
         std::string races;
@@ -1936,6 +2161,10 @@ private:
             }
             return;
         }
+        if (h->id == kHitMap) {
+            if (click) place_on_map(app, a.x, a.y);
+            return;
+        }
         const int row = h->arg;
         const bool focused = sel_ == row;
         if (!focused) sel_ = row, armed_ = false;
@@ -1960,6 +2189,17 @@ private:
     std::vector<PickerCourse> courses_;
     std::vector<std::string> leagues_;
     std::map<std::string, int> grid_limits_;
+    std::map<std::string, float> lap_lengths_; // lap_length
+    // The race page's course map for a point-to-point section (load_section_map): the course's map and its road's centre line
+    // (checkpoint midpoints: world x, z and race distance, in distance order).
+    struct SectionMap {
+        std::string course;
+        SDL_Texture* tex = nullptr;
+        race::CourseMapImage img; // (its pixels dropped once uploaded)
+        float lap = 0;
+        std::vector<std::array<float, 3>> centre;
+        UiRect box; // where it was drawn last (UI units)
+    } map_;
     u32 max_prize_ = 0, max_bonus_ = 0;
     std::vector<data::ModEventDef> events_;
     std::vector<std::optional<game::CarFacts>> facts_; // per car, for the list's filters (stock)

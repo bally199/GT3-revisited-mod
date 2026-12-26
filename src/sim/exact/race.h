@@ -49,6 +49,11 @@ class CourseCollision;
 
 namespace gt3r::sim::exact {
 
+class ExactRace;
+struct ExactRaceSnapshot;
+ExactRaceSnapshot capture_exact_snapshot(const ExactRace& race);
+void install_exact_snapshot(ExactRace& race, const ExactRaceSnapshot& state);
+
 // A course as a race reads it, parsed and built once and shared (by every race on it and every copy of a race).
 struct RaceCourse {
     course::Road road;       // slot 28 (GTRW)
@@ -115,6 +120,12 @@ struct RaceSetup {
     // Grid places past the course's table made along its main line (start.h StartRace::made_grid): our own bigger fields
     // (Quick race's custom race, mod events, online), never one of GT3's races.
     MadeGrid made_grid = MadeGrid::Off;
+    // Ours (a mod event race's point-to-point section, issue 707): the single race runs from `section_start` to
+    // `section_finish` (fractions of the lap from the start line; a finish below the start runs over the line). The grid
+    // is made along the main line behind the start, the clock runs from the green light and each car finishes at the
+    // finish; the start line only counts laps. Off: GT3's race.
+    bool section = false;
+    float section_start = 0, section_finish = 0;
     // The solo race modes' recorders as the run starts (race_flow.h SoloRecorders: the race object's input devices and their
     // recordings; the race keeps its own copy). With them car 0 is the player's car, whose frames (pads[0]) its device
     // records, and `ghost_car` (if any) the ghost car, whose frames its device plays, both when their phases run, and the
@@ -172,6 +183,8 @@ struct SmokeParticle {
 };
 
 class ExactRace {
+    friend ExactRaceSnapshot capture_exact_snapshot(const ExactRace&);
+    friend void install_exact_snapshot(ExactRace&, const ExactRaceSnapshot&);
 public:
     // Throws std::runtime_error for a setup the port does not cover (no entries, more than 8, a course file without a road
     // block or with too short an Env0 block, a start the start port refuses: free practice on a course whose stop line has
@@ -211,6 +224,8 @@ public:
     // The frames of the free run ghost's extra step (the race step once more in its second entry mode, inside a step: the
     // ghost's pad is read again); by default the step's own.
     void set_nested_pads(std::function<void(std::span<PadFrame>)> f) { nested_pads_ = std::move(f); }
+    // The memory a copy of the race holds besides sizeof(ExactRace) (its cars, bodies, events, particles, recorders), bytes.
+    size_t heap_bytes() const;
     // The data logger (race info + 0x70 / + 0x74): its tables recorded or not from the next step (the Analyzer's pass ends:
     // + 0x74 cleared), its tables replaced (a race restarted to replay a pass: the pass's), and the Analyzer's REPLAY jump to
     // entry k (0x1873B8): race info + 0x50 cleared; car 0 and, with a recording on the ghost's device, car 1 back on their
@@ -256,6 +271,12 @@ public:
     Conductor kind() const { return kind_; }
     const RaceInputs& inputs() const { return race_; }
     const RaceFlowInputs& flow_inputs() const { return flow_in_; }
+    // Ours: a point-to-point section's start and finish on the racing line (x, z in the world's axes: the car's x and -y),
+    // when the race has a section and the course a line.
+    struct SectionMarks {
+        float start_x, start_z, finish_x, finish_z;
+    };
+    const std::optional<SectionMarks>& section_marks() const { return section_marks_; }
     const RaceCourse& course() const { return *course_; }
     const RubberBand& band() const { return band_; }
     const RaceConfig& rules() const { return cfg_; }
@@ -317,6 +338,7 @@ private:
     s32 band_mode_ = -1;
     bool band_cap_ = false;
     RaceFlowInputs flow_in_;
+    std::optional<SectionMarks> section_marks_; // section_marks
     PitInputs pit_in_;
     std::array<u32, 16> effect_kinds_{}; // 0x3306D0: a surface's effect kind
     std::array<F, 8> effect_scales_{};   // 0x330730: the size classes' emission scales

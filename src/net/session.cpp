@@ -321,6 +321,7 @@ void Session::close() {
     links_.clear();
     car_info_.clear();
     car_extra_.clear();
+    my_car_extra_.clear(); // offers belong to the session that registered their packages
     flag_log_.clear();
     offers_.clear();
     downloads_.clear();
@@ -415,7 +416,7 @@ double Session::clock_offset_ms() const {
 }
 
 double Session::race_start_ms() const {
-    if (start_host_ms_ <= 0) return 0;
+    if (phase_ != Phase::Racing || start_host_ms_ <= 0) return 0;
     return start_host_ms_ - clock_offset_ms();
 }
 
@@ -492,6 +493,7 @@ Writer Session::settings_msg() const {
         w.u8_(c.skill);
         w.bytes(c.driver);
     }
+    w.u8_(settings_.favorites_only ? 1 : 0);
     return w;
 }
 
@@ -701,7 +703,7 @@ void Session::punch(double t) {
         s.last_sent = t;
         for (const std::string& ep : p.endpoints) {
             Address a;
-            if (resolve(ep, kDefaultPort, a)) send_punch(a, p.id, s.heard);
+            if (parse_address(ep, kDefaultPort, a)) send_punch(a, p.id, s.heard);
         }
     }
 }
@@ -1059,7 +1061,7 @@ void Session::server_tick(double t) {
                 j.last_sent = t;
                 for (const std::string& ep : j.eps) {
                     Address a;
-                    if (resolve(ep, kDefaultPort, a)) send_join_punch(a, it->first, true, j.heard);
+                    if (parse_address(ep, kDefaultPort, a)) send_join_punch(a, it->first, true, j.heard);
                 }
             }
             ++it;
@@ -1083,10 +1085,19 @@ void Session::server_tick(double t) {
             my_join_.last_sent = t;
             for (const std::string& ep : my_join_.eps) {
                 Address a;
-                if (resolve(ep, kDefaultPort, a)) send_join_punch(a, join_nonce_, false, my_join_.heard);
+                if (parse_address(ep, kDefaultPort, a)) send_join_punch(a, join_nonce_, false, my_join_.heard);
             }
         }
     }
+    // A relay channel is kept while a link uses it or a join may still come through it. A player who came in through the
+    // relay and left took its link with them: its channel is let go (the relay forgets it once unused; re-binding it
+    // once a second was refused each time, one more for every player who left, until the host hit the relay's rate limit).
+    std::erase_if(binds_, [&](const auto& kv) {
+        if (joins_.count(kv.first)) return false;
+        for (const auto& c : conns_)
+            if (c->relay_key == kv.first) return false;
+        return true;
+    });
     for (auto& [key, bd] : binds_) {
         if (bd.bound && t - bd.last < 20000) continue; // re-bind now and then (keeps the channel)
         if (!bd.bound && t - bd.last < 1000) continue;
@@ -1181,10 +1192,11 @@ void Session::handle(Conn& c, ByteSpan msg, double arrived) {
     case Msg::Pong: {
         double t0 = r.f64_(), t1 = r.f64_(), t1s = r.f64_(), t2 = arrived;
         double sample = (t2 - t0) - (t1s - t1); // time on the wire (the other side's hold removed)
-        if (!r.ok() || sample < 0 || sample > 10000 || t1s < t1) return;
+        if (!r.ok() || !std::isfinite(sample) || sample < 0 || sample > 10000 || t1s < t1) return;
         c.rtt = c.rtt <= 0 ? sample : c.rtt * 0.8 + sample * 0.2;
         c.clock.emplace_back(sample, ((t1 - t0) + (t1s - t2)) * 0.5);
         if (c.clock.size() > kClockSamples) c.clock.pop_front();
+        if (!host_ && !c.peer && c.clock.size() == 1) client_countdown(c);
         if (host_ && c.player >= 0)
             if (Player* p = player_mut(u8(c.player))) p->ping_ms = u16(std::min(c.rtt, 65535.0));
         return;
@@ -1586,6 +1598,7 @@ void Session::handle(Conn& c, ByteSpan msg, double arrived) {
             }
             s.cpu_place = u8(std::min<size_t>(s.cpu_place, s.cpu.size()));
         }
+        if (r.remaining() >= 1) s.favorites_only = r.u8_() & 1; // (a host without it: any car)
         if (!r.ok()) break;
         settings_ = s;
         Event e;
@@ -1611,14 +1624,10 @@ void Session::handle(Conn& c, ByteSpan msg, double arrived) {
         break;
     }
     case Msg::Go: {
-        double start = r.f64_(); // host clock
-        if (!r.ok()) break;
+        const double start = r.f64_(); // host clock
+        if (!r.ok() || !std::isfinite(start) || start <= 0 || phase_ != Phase::Loading) break;
         start_host_ms_ = start;
-        Event e;
-        e.kind = Event::Kind::Go;
-        e.start_at_ms = race_start_ms();
-        phase_ = Phase::Racing;
-        push(std::move(e));
+        client_countdown(c);
         break;
     }
     case Msg::Finish:
@@ -1898,6 +1907,18 @@ bool Session::all_loaded() const {
     return !players_.empty();
 }
 
+// Go can arrive before the first Pong. A zero offset is a valid measurement, but
+// assuming it without a sample can start a client a whole countdown early. Keep the
+// host's target so the first sample translates the original instant, even over a relay.
+void Session::client_countdown(const Conn& host) {
+    if (phase_ != Phase::Loading || start_host_ms_ <= 0 || host.clock.empty()) return;
+    phase_ = Phase::Racing;
+    Event e;
+    e.kind = Event::Kind::Go;
+    e.start_at_ms = race_start_ms();
+    push(std::move(e));
+}
+
 void Session::go(u32 delay_ms) {
     if (!host_) return;
     phase_ = Phase::Racing;
@@ -2114,9 +2135,26 @@ void Session::pump_transfers(Conn& c) {
 }
 
 void Session::request_package(const std::string& hash, u8 owner) {
-    if (offers_.count(hash)) return; // we have it
+    // A guest can accept an offer before the host does. The host may already have
+    // relayed it, or still be waiting for it on the guest's behalf.
+    if (const auto it = offers_.find(hash); it != offers_.end()) {
+        if (!host_ || owner == 0) return;
+        Incoming& cached = downloads_[hash];
+        if (cached.d.done) return;
+        cached.data = *it->second;
+        cached.d = {u32(cached.data.size()), u32(cached.data.size()), true, false};
+        Event e;
+        e.kind = Event::Kind::PackageDone;
+        e.text = hash;
+        push(std::move(e));
+        return;
+    }
     Incoming& in = downloads_[hash];
-    if (in.d.done || (in.asked && !in.d.failed)) return;
+    if (in.d.done) return;
+    if (in.asked && !in.d.failed) {
+        if (host_ && std::find(in.waiting.begin(), in.waiting.end(), 0) == in.waiting.end()) in.waiting.push_back(0);
+        return;
+    }
     in = Incoming{};
     in.asked = true;
     Writer w;

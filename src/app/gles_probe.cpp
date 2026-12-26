@@ -1,6 +1,7 @@
 #include "app/gles_probe.h"
 
 #include "base/log.h"
+#include "platform/device_test_process.h"
 #include "render/gpu_context.h"
 
 #include <SDL3/SDL.h>
@@ -11,8 +12,6 @@
 #if defined(SDL_PLATFORM_WINDOWS) && !GT3R_UWP
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
-#elif defined(SDL_PLATFORM_LINUX)
-#include <unistd.h>
 #endif
 
 namespace gt3r {
@@ -33,39 +32,10 @@ Probe g_probes[2]; // by GlesKind
 
 const char* probe_arg(GlesKind kind) { return kind == GlesKind::Angle ? "angle" : "driver"; }
 
-// This executable, to start the copy; empty where there is none to start.
-std::string own_path() {
-#if GT3R_UWP
-    return {}; // no processes of its own to start: the renderer is offered without a probe
-#elif defined(SDL_PLATFORM_WINDOWS)
-    std::wstring w(MAX_PATH, L'\0');
-    for (;;) {
-        const DWORD n = GetModuleFileNameW(nullptr, w.data(), DWORD(w.size()));
-        if (n == 0) return {};
-        if (n < w.size()) {
-            w.resize(n);
-            break;
-        }
-        w.resize(w.size() * 2);
-    }
-    const int len = WideCharToMultiByte(CP_UTF8, 0, w.data(), int(w.size()), nullptr, 0, nullptr, nullptr);
-    if (len <= 0) return {};
-    std::string s(size_t(len), '\0');
-    WideCharToMultiByte(CP_UTF8, 0, w.data(), int(w.size()), s.data(), len, nullptr, nullptr);
-    return s;
-#elif defined(SDL_PLATFORM_LINUX)
-    char buf[4096];
-    const ssize_t n = readlink("/proc/self/exe", buf, sizeof buf);
-    return n > 0 && size_t(n) < sizeof buf ? std::string(buf, size_t(n)) : std::string();
-#else
-    return {};
-#endif
-}
-
 void start(GlesKind kind, Probe& p) {
     p.started = true;
     p.started_ms = SDL_GetTicks();
-    const std::string exe = own_path();
+    const std::string exe = platform::own_executable_path();
     if (!exe.empty()) {
         const char* args[] = {exe.c_str(), "--probe-3d", probe_arg(kind), nullptr};
         SDL_PropertiesID props = SDL_CreateProperties();
@@ -102,6 +72,11 @@ std::optional<bool> run_gles_probe(int argc, char** argv) {
     for (int i = 1; i + 1 < argc; ++i)
         if (std::strcmp(argv[i], "--probe-3d") == 0) {
 #if GT3R_GLES
+#ifdef SDL_PLATFORM_WINDOWS
+            // Either probe can load ANGLE (SDL falls back to EGL). Let missing DLL imports
+            // like WakeByAddressSingle on Windows 7 fail without a dialog in this child.
+            SetErrorMode(GetErrorMode() | SEM_FAILCRITICALERRORS);
+#endif
             return render::gles::probe(std::strcmp(argv[i + 1], "angle") == 0);
 #else
             return false;

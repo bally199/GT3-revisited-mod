@@ -4,16 +4,23 @@
 #include "base/config.h"
 #include "base/log.h"
 #include "disc/disc.h"
+#include "formats/course/course_recipe.h"
 #include "platform/ios_files.h"
+#include "render/mod_shader_source.h"
 
 #include <SDL3/SDL_filesystem.h>
 
 #include <algorithm>
+#include <cmath>
 #include <cstring>
 #include <memory>
 #include <set>
 
 namespace gt3r {
+
+namespace {
+constexpr const char* kCourseDirs[] = {"courses/", "courses/US/", "courses/UK/", "courses/EU/", "courses/JP/"};
+}
 
 std::string normalize_vfs_path(std::string_view path) {
     std::string out;
@@ -30,6 +37,11 @@ Vfs::Vfs(Volume* base) : base_(base) {}
 
 void Vfs::set_wheel_dirs(WheelDirs dirs) {
     wheel_dirs_ = std::move(dirs);
+    rebuild_index();
+}
+
+void Vfs::set_course_recipes(CourseRecipes recipes) {
+    course_recipes_ = std::move(recipes);
     rebuild_index();
 }
 
@@ -59,6 +71,65 @@ void collect_files(const std::string& root, const std::string& rel, std::vector<
     }
 }
 
+// mod.ini's [shader] passes (file names in shaders/, in the order drawn, separated by commas) and [shader.parameters]
+// (name = number). True when it lists the passes: then only those are drawn.
+bool read_mod_shaders(const IniDocument& ini, const std::string& root, ModInfo& mod) {
+    if (const IniDocument::Section* params = ini.find("shader.parameters")) {
+        for (const auto& [key, value] : params->entries) {
+            const std::string name(trim(key));
+            const std::string text(trim(value));
+            char* end = nullptr;
+            const float v = std::strtof(text.c_str(), &end);
+            if (!render::mod_shader_param_name_ok(name) || end == text.c_str() || !std::isfinite(v)) {
+                LOG_WARN("Mod %s: shader parameter '%s = %s' left out (a name of letters, digits and _, and a number)",
+                         mod.id.c_str(), name.c_str(), text.c_str());
+                continue;
+            }
+            if (mod.shader_params.size() == size_t(render::kModShaderMaxParams)) {
+                LOG_WARN("Mod %s: more than %d shader parameters; '%s' left out", mod.id.c_str(), render::kModShaderMaxParams,
+                         name.c_str());
+                continue;
+            }
+            mod.shader_params.emplace_back(name, v);
+        }
+    }
+    std::optional<std::string> list = ini.get("shader", "passes");
+    if (!list) return false;
+    for (const char* comment : {" ;", "\t;", " #", "\t#"}) // (a comment after the list)
+        if (const size_t at = list->find(comment); at != std::string::npos) list->erase(at);
+    for (std::string_view item : split(*list, ',')) {
+        const std::string name(trim(item));
+        if (name.empty()) continue;
+        if (name.find("..") != std::string::npos || name.find(':') != std::string::npos || name[0] == '/' || name[0] == '\\') {
+            LOG_WARN("Mod %s: shader pass '%s' left out (a file in shaders/)", mod.id.c_str(), name.c_str());
+            continue;
+        }
+        const std::string path = root + "/shaders/" + name;
+        if (!host_path_exists(path)) {
+            LOG_WARN("Mod %s: shader pass %s not found", mod.id.c_str(), path.c_str());
+            continue;
+        }
+        mod.shaders.push_back(path);
+    }
+    return true;
+}
+
+// A mod's textures/ (keys and paths) and its PCSX2 pictures, once: a registered pack's from the listing its mod keeps
+// when there is one (Pcsx2Relister lists the pack again), else from the pack, then kept in that listing.
+void list_mod_textures(ModInfo& m) {
+    if (m.textures_listed) return;
+    m.textures = texture_pack::pictures_in(m.root + "/textures");
+    if (auto listed = m.pcsx2_registered ? texture_pack::read_pcsx2_listing(m.root, m.pcsx2_folder) : std::nullopt) {
+        m.pcsx2_pictures = std::move(*listed);
+        m.pcsx2_from_listing = true;
+    } else {
+        m.pcsx2_pictures = texture_pack::pcsx2_pictures_in(m.pcsx2_folder);
+        if (m.pcsx2_registered && !texture_pack::write_pcsx2_listing(m.root, m.pcsx2_folder, m.pcsx2_pictures))
+            LOG_WARN("Could not save %s/%s", m.root.c_str(), texture_pack::kPcsx2ListingFile);
+    }
+    m.textures_listed = true;
+}
+
 } // namespace
 
 bool mod_for_disc(const std::vector<std::string>& discs, std::string_view key, std::string_view serial) {
@@ -86,12 +157,14 @@ void Vfs::scan_mods(const std::string& mods_dir, const IniDocument* config) {
         mod.root = root;
         mod.name = mod.id;
         mod.pcsx2_folder = root + "/replacements";
+        bool shader_list = false;
         if (auto ini = IniDocument::load(root + "/mod.ini")) {
             mod.name = ini->get("mod", "name").value_or(mod.id);
             mod.version = ini->get("mod", "version").value_or("");
             mod.author = ini->get("mod", "author").value_or("");
             mod.description = ini->get("mod", "description").value_or("");
             if (auto folder = ini->get("mod", "pcsx2_folder"); folder && !folder->empty()) {
+                mod.pcsx2_registered = true;
                 const auto slash = mods_dir.find_last_of("/\\");
                 const auto parent = slash == std::string::npos ? std::string() : mods_dir.substr(0, slash + 1);
                 if (platform::restore_folder_access(*ini, "mod", "pcsx2_folder", parent) && !ini->save(root + "/mod.ini"))
@@ -101,6 +174,7 @@ void Vfs::scan_mods(const std::string& mods_dir, const IniDocument* config) {
                 mod.pcsx2_folder = rel == "." ? *folder : *folder + "/" + rel;
             }
             mod.priority = std::atoi(ini->get("mod", "priority").value_or("0").c_str());
+            shader_list = read_mod_shaders(*ini, root, mod);
             const std::string discs = ini->get("mod", "discs").value_or("");
             for (std::string_view d : split(discs, ','))
                 if (!trim(d).empty()) mod.discs.emplace_back(trim(d));
@@ -130,11 +204,13 @@ void Vfs::scan_mods(const std::string& mods_dir, const IniDocument* config) {
         std::sort(mod.liveries.begin(), mod.liveries.end());
         for (const std::string& name : list_host_dir(root + "/wheels"))
             if (name.size() > 4 && to_lower(name.substr(name.size() - 4)) == ".ini") mod.wheels.push_back(root + "/wheels/" + name);
-        mod.textures = texture_pack::pictures_in(root + "/textures");
-        mod.pcsx2_pictures = texture_pack::pcsx2_pictures_in(mod.pcsx2_folder);
-        LOG_INFO("Mod '%s' (%s): %zu files, %zu cars, %zu events, %zu wheels, %zu textures, priority %d, %s",
-                 mod.name.c_str(), mod.id.c_str(), mod.files.size(), mod.cars.size(), mod.events.size(),
-                 mod.wheels.size(), mod.texture_count(), mod.priority,
+        if (mod.shaders.empty() && !shader_list) // (every shaders/*.glsl by name)
+            for (const std::string& name : list_host_dir(root + "/shaders"))
+                if (name.size() > 5 && to_lower(name.substr(name.size() - 5)) == ".glsl") mod.shaders.push_back(root + "/shaders/" + name);
+        if (mod.active()) list_mod_textures(mod); // (one that is off: when it is turned on, or the mods page counts them)
+        LOG_INFO("Mod '%s' (%s): %zu files, %zu cars, %zu events, %zu wheels, %s textures, %zu shader passes, priority %d, %s",
+                 mod.name.c_str(), mod.id.c_str(), mod.files.size(), mod.cars.size(), mod.events.size(), mod.wheels.size(),
+                 mod.textures_listed ? std::to_string(mod.texture_count()).c_str() : "unlisted", mod.shaders.size(), mod.priority,
                  !mod.for_disc ? "for other discs" : mod.enabled ? "enabled" : "disabled");
         mods_.push_back(std::move(mod));
     }
@@ -145,20 +221,70 @@ void Vfs::scan_mods(const std::string& mods_dir, const IniDocument* config) {
     rebuild_index();
 }
 
+std::vector<render::ModShaderPass> Vfs::shader_passes() const {
+    std::vector<render::ModShaderPass> out;
+    for (const ModInfo& m : mods_) // (sorted by priority, then id)
+        if (m.active())
+            for (const std::string& path : m.shaders) out.push_back({m.name, path, m.shader_params});
+    return out;
+}
+
 void Vfs::set_mod_enabled(const std::string& id, bool enabled) {
     for (ModInfo& m : mods_)
         if (m.id == id) m.enabled = enabled;
     rebuild_index();
 }
 
+bool Vfs::set_pcsx2_pictures(const std::string& id, const std::string& folder,
+                             std::vector<std::pair<std::string, std::string>> pictures) {
+    for (ModInfo& m : mods_) {
+        if (m.id != id || m.pcsx2_folder != folder) continue;
+        m.pcsx2_from_listing = false;
+        if (pictures == m.pcsx2_pictures) return false;
+        m.pcsx2_pictures = std::move(pictures);
+        if (!texture_pack::write_pcsx2_listing(m.root, folder, m.pcsx2_pictures))
+            LOG_WARN("Could not save %s/%s", m.root.c_str(), texture_pack::kPcsx2ListingFile);
+        rebuild_textures();
+        return true;
+    }
+    return false;
+}
+
+void Vfs::list_textures() {
+    for (ModInfo& m : mods_) list_mod_textures(m);
+}
+
 void Vfs::rebuild_index() {
     overrides_.clear();
     override_source_.clear();
+    recipes_.clear();
+    {
+        std::lock_guard lock(recipe_mutex_);
+        recipe_cached_path_.clear();
+        recipe_cached_.reset();
+    }
     for (const ModInfo& m : mods_) { // ascending priority: later wins
         if (!m.active()) continue;
         for (const std::string& f : m.files) {
             overrides_[f] = m.root + "/files/" + f;
             override_source_[f] = m.id;
+            recipes_.erase(f);
+        }
+        // Course recipes: served where a mod's course file would be (their own course file, if any, is read from
+        // the mod's folder).
+        for (const std::string& f : m.courses) {
+            const std::optional<IniDocument> ini = course::load_course_ini(f);
+            if (!ini || !course::is_course_recipe(*ini)) continue;
+            std::string label = f.substr(f.find_last_of('/') + 1);
+            label.resize(label.size() - 4);
+            // A course of the disc stays the disc's (the database refuses the INI, saying so).
+            if (base_ && !course_recipes_.paths &&
+                std::any_of(std::begin(kCourseDirs), std::end(kCourseDirs), [&](const char* dir) { return base_->find(dir + label) != nullptr; }))
+                continue;
+            for (const std::string& p : course_recipes_.paths ? course_recipes_.paths(label) : std::vector{"courses/US/" + label}) {
+                recipes_[p] = {f, m.root, label};
+                override_source_[p] = m.id;
+            }
         }
     }
     // Mod wheels: their rims as the disc keeps its wheels. A label the disc has stays the disc's (the
@@ -203,11 +329,16 @@ void Vfs::rebuild_index() {
             rims_[p] = r;
         }
     }
+    rebuild_textures();
+}
+
+void Vfs::rebuild_textures() {
     auto pack = std::make_shared<texture_pack::Pack>();
     // Descending priority: the first file of a name stays. Each picture carries its mod's place
     // in the load order, which decides between a native and a PCSX2 picture of one texture.
     for (auto m = mods_.rbegin(); m != mods_.rend(); ++m) {
         if (!m->active()) continue;
+        list_mod_textures(*m); // (one turned on since the load)
         const size_t priority = size_t(m.base() - mods_.begin());
         for (const auto& [key, path] : m->textures) pack->add_file(key, path, m->id, priority);
         for (const auto& [name, path] : m->pcsx2_pictures) pack->add_pcsx2_file(name, path, m->id, priority);
@@ -217,7 +348,7 @@ void Vfs::rebuild_index() {
 
 bool Vfs::exists(const std::string& path) const {
     std::string p = normalize_vfs_path(path);
-    return overrides_.count(p) || rims_.count(p) || (base_ && base_->find(p));
+    return overrides_.count(p) || rims_.count(p) || recipes_.count(p) || (base_ && base_->find(p));
 }
 
 std::optional<Bytes> Vfs::read(const std::string& path) const {
@@ -258,6 +389,27 @@ std::optional<Bytes> Vfs::read(const std::string& path) const {
         if (!base_ && !language_) return std::nullopt;
         std::string code = text::language_code(language());
         return Bytes(code.begin(), code.end());
+    }
+    if (auto it = recipes_.find(p); it != recipes_.end()) {
+        {
+            std::lock_guard lock(recipe_mutex_);
+            if (recipe_cached_ && recipe_cached_path_ == p) return *recipe_cached_;
+        }
+        try {
+            const std::optional<IniDocument> ini = course::load_course_ini(it->second.ini);
+            if (!ini) throw FormatError("cannot read it");
+            const auto reader = [this](const std::string& q) { return read(q); };
+            auto built = std::make_shared<const Bytes>(
+                course_recipes_.build ? course_recipes_.build(*ini, it->second.label, p, it->second.root, reader)
+                                      : build_mod_course_recipe(*ini, it->second.label, it->second.root, reader));
+            std::lock_guard lock(recipe_mutex_);
+            recipe_cached_path_ = p;
+            recipe_cached_ = built;
+            return *built;
+        } catch (const std::exception& e) {
+            LOG_WARN("Course recipe %s: %s", it->second.ini.c_str(), e.what());
+            return std::nullopt;
+        }
     }
     if (auto it = overrides_.find(p); it != overrides_.end()) return read_host_file(it->second);
     if (auto it = rims_.find(p); it != rims_.end()) {
@@ -324,6 +476,8 @@ std::vector<std::string> Vfs::list_dir(const std::string& dir) const {
         add(it->first);
     for (auto it = rims_.lower_bound(prefix); it != rims_.end() && it->first.compare(0, prefix.size(), prefix) == 0; ++it)
         add(it->first);
+    for (auto it = recipes_.lower_bound(prefix); it != recipes_.end() && it->first.compare(0, prefix.size(), prefix) == 0; ++it)
+        add(it->first);
     std::vector<std::string> out(dirs.begin(), dirs.end());
     out.insert(out.end(), files.begin(), files.end());
     return out;
@@ -347,10 +501,46 @@ std::string disc_key_of(const std::function<std::optional<Bytes>(const std::stri
     return region_key(region_data(read).region);
 }
 
+std::optional<Bytes> read_course_file(const std::function<std::optional<Bytes>(const std::string&)>& read, std::string_view label) {
+    const std::string own = region_data(read).course_path(label, language_of(read));
+    if (std::optional<Bytes> b = read(own)) return b;
+    for (const char* dir : kCourseDirs)
+        if (const std::string p = dir + std::string(label); p != own)
+            if (std::optional<Bytes> b = read(p)) return b;
+    return std::nullopt;
+}
+
+std::optional<Bytes> read_mod_folder_file(const std::string& root, std::string_view path) {
+    const std::string p = normalize_vfs_path(path);
+    if (p.empty() || p[0] == '/' || p.find(':') != std::string::npos || p == ".." || p.rfind("../", 0) == 0 ||
+        p.find("/../") != std::string::npos || (p.size() >= 3 && p.compare(p.size() - 3, 3, "/..") == 0))
+        throw FormatError("a path in the mod's folder, not " + std::string(path));
+    return read_host_file(root + "/" + p);
+}
+
+Bytes build_mod_course_recipe(const IniDocument& ini, const std::string& label, const std::string& root,
+                              const std::function<std::optional<Bytes>(const std::string&)>& read) {
+    // Recipes may start from other mods' courses, recipes too, but not from each other in a loop: the labels being
+    // built on this thread, the outermost first.
+    thread_local std::vector<std::string> building;
+    struct Nest {
+        explicit Nest(const std::string& l) { building.push_back(l); }
+        ~Nest() { building.pop_back(); }
+    } nest(label);
+    course::RecipeSources s;
+    s.course = [&](const std::string& l) {
+        if (std::find(building.begin(), building.end(), l) != building.end())
+            throw FormatError("recipes name each other in a loop ('" + l + "' is being made)");
+        return read_course_file(read, l);
+    };
+    s.file = [&](const std::string& path) { return read_mod_folder_file(root, path); };
+    return course::build_course_recipe(ini, label, s);
+}
+
 std::string course_file_path(const Vfs& vfs, std::string_view label) {
     std::string own = vfs.region().course_path(label, vfs.language());
     if (vfs.exists(own)) return own;
-    for (const char* dir : {"courses/", "courses/US/", "courses/UK/", "courses/EU/", "courses/JP/"}) {
+    for (const char* dir : kCourseDirs) {
         std::string p = dir + std::string(label);
         if (vfs.exists(p)) return p;
     }

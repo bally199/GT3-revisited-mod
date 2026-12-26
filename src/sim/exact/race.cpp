@@ -164,6 +164,13 @@ ExactRace::ExactRace(const RaceSetup& s) {
     f.logger = s.logger != 0, f.logger_record = s.logger_record != 0;
     f.licence_times = s.licence_times;
     f.speed_unit = s.speed_unit;
+    // Ours: a mod event race's point-to-point section (single races only), in metres along the lap.
+    const bool section = s.section && kind_ == Conductor::SinglePlayer;
+    const float lap_m = course_->query->lap_length().host();
+    float section_m = (s.section_finish - s.section_start) * lap_m;
+    if (section_m <= 0) section_m += lap_m;
+    f.section = section;
+    f.section_start = F(s.section_start * lap_m), f.section_length = F(section_m);
     x70_ = s.logger;
     flow_.session = s.session;
     flow_.entries = s.records;
@@ -193,6 +200,12 @@ ExactRace::ExactRace(const RaceSetup& s) {
     r.start_type = s.start_type, r.kind = kind_, r.handicap = s.handicap, r.mark_pit = has_pits(kind_);
     r.info = s.info, r.conductor = s.conductor, r.course_addr = s.course_addr, r.road = s.road_addr;
     r.made_grid = s.made_grid, r.walls = course_->collision.get();
+    r.section = section, r.section_start = f.section_start;
+    if (section) {
+        F sx, sy, fx, fy;
+        if (racing_line_point(r, f.section_start, sx, sy) && racing_line_point(r, f.section_start + f.section_length, fx, fy))
+            section_marks_ = SectionMarks{sx.host(), -sy.host(), fx.host(), -fy.host()};
+    }
     const StartResult sr = start_cars(r, s.entries);
     cars_.resize(n);
     for (size_t i = 0; i < n; ++i) {
@@ -699,6 +712,15 @@ void ExactRace::close_recordings(bool lap) {
     if (!rec_) return;
     rec_->player.rec.close(rec_->pool0);
     if (lap) rec_->lap.rec.close(rec_->pool1);
+}
+
+size_t ExactRace::heap_bytes() const {
+    auto vec = [](const auto& v) { return v.capacity() * sizeof(typename std::decay_t<decltype(v)>::value_type); };
+    size_t n = vec(cars_) + vec(bodies_) + vec(events_) + vec(pit_events_) + vec(hits_) + vec(particles_) + vec(hit_) +
+               vec(hit_43c_) + vec(posed_) + vec(car_contacts_) + vec(inputs_) + vec(spark_points_);
+    for (const std::vector<SparkPoint>& p : spark_points_) n += vec(p);
+    if (rec_) n += sizeof(SoloRecorders) + vec(rec_->pool0) + vec(rec_->pool1);
+    return n;
 }
 
 } // namespace gt3r::sim::exact

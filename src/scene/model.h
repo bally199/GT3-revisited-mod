@@ -74,6 +74,15 @@ enum PrimitiveFlags : u32 {
     // in the far side; our MSAA (shaded at pixel centres past the triangle) and mip levels would.
     kClampU = 1u << 18,
     kClampV = 1u << 19,
+    // A car pass on the PS2's frame-buffer alpha (gtm1::Options::frame_alpha_reflection), whatever
+    // the item: it writes its fragment alpha unless kKeepAlpha (kAlphaOnly: only that), and with
+    // kAdditive | kDestAlphaAdd it is added weighted by the frame alpha. kDestAlphaTest passes draw
+    // where no pass has left the full 0x80 (View3D keeps that in a stencil bit, from these flags).
+    kFrameAlpha = 1u << 20,
+    // With kFrameAlpha: some of the pass's fragments write the full alpha 0x80 (texel x vertex
+    // alpha); kFullAlphaAll: all of them.
+    kFullAlphaSome = 1u << 21,
+    kFullAlphaAll = 1u << 22,
 };
 
 // Fixed-function lighting material of a lit primitive (GT3 cars: GTM1 material
@@ -164,6 +173,10 @@ struct Texture {
     // The game samples it point-filtered (its Tex1 record's TEX1: MMAG NEAREST): no texel's colour
     // spreads into its neighbours there (gtm1 cut-out copies rely on it). Texture pack pictures: false.
     bool nearest = false;
+    // > 0: a cut-out drawn by alpha-to-coverage (DrawItem::alpha_coverage), its mip levels coverage-preserving: each keeps
+    // the share of level 0's texels whose alpha reaches this (its alpha test's threshold, 1..255). 0: the plain means. The
+    // game sets it; nothing in GT3 does.
+    u8 coverage_ref = 0;
     // A livery's coverage of each texel (0..255; gtm1::overlay_livery), null when no livery covers it: the
     // lower-detail models take a livery from the textures that have one (formats/model/livery_transfer.h).
     std::shared_ptr<const std::vector<u8>> livery_cover;

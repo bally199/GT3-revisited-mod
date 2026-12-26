@@ -1298,6 +1298,23 @@ TEST(race_pause_exit_question) {
     press(m, MenuKey::Confirm);
     press(m, MenuKey::Left); // OK
     CHECK(m.cursor() == 0 && press(m, MenuKey::Confirm) == PauseMenu::Result::Exit);
+    // Ours: a race that can be suspended has SUSPEND & EXIT, EXIT and CANCEL; CANCEL and EXIT are where CANCEL and OK were
+    // from the cursor.
+    m.open(PauseMenu::Kind::Race);
+    m.set_suspend_offered(true);
+    m.tick(0);
+    press(m, MenuKey::Right);
+    press(m, MenuKey::Confirm);
+    CHECK(m.confirming() && m.cursor() == 2); // on CANCEL
+    press(m, MenuKey::Left);
+    press(m, MenuKey::Left);
+    CHECK(m.cursor() == 0 && press(m, MenuKey::Confirm) == PauseMenu::Result::Suspend);
+    CHECK(m.confirming()); // (the race may stay: another one is suspended, or it cannot be saved)
+    press(m, MenuKey::Right);
+    CHECK(m.cursor() == 1 && press(m, MenuKey::Confirm) == PauseMenu::Result::Exit);
+    press(m, MenuKey::Cancel);
+    CHECK(!m.confirming() && m.cursor() == 0);
+    m.set_suspend_offered(false);
     // Triangle / Square in the button row: CONTINUE.
     m.open(PauseMenu::Kind::Retry);
     m.tick(0);
@@ -1634,6 +1651,103 @@ TEST(race_replay_mark_timer) {
     CHECK(step - back >= 1799 && step - back <= 1803); // 30 s hidden before it comes back
 }
 
+// The in-car gear panel sits between the two dials, even with touch controls (issue 653).
+// Read its dark top edge on a light background without loading any disc artwork.
+TEST(hud_incar_meters_beside_touch_controls) {
+    SDL_Surface* surface = SDL_CreateSurface(800, 360, SDL_PIXELFORMAT_RGBA32);
+    SDL_Renderer* r = surface ? SDL_CreateSoftwareRenderer(surface) : nullptr;
+    CHECK(r != nullptr);
+    if (!r) {
+        SDL_DestroySurface(surface);
+        return;
+    }
+    Hud hud;
+    HudData d;
+    d.items = kItemMeters;
+    d.onboard = true;
+    auto centre = [&](float width, float left, float right, bool turbo, const SDL_FRect* viewport = nullptr) {
+        hud.set_screen({0, 0, width, 360});
+        d.four_three = viewport != nullptr;
+        d.safe_area = {left, 44, right - left, 316};
+        d.has_turbo = turbo;
+        SDL_SetRenderDrawColor(r, 240, 240, 240, 255);
+        SDL_RenderClear(r);
+        hud.draw(r, d, viewport);
+        SDL_FlushRenderer(r);
+        for (int y = 260; y < 315; ++y) {
+            const auto* line = static_cast<const u8*>(surface->pixels) + y * surface->pitch;
+            int first = 800, last = -1;
+            for (int x = 0; x < 800; ++x) {
+                const u8* p = line + x * 4;
+                if (p[0] < 180 && p[0] == p[1] && p[1] == p[2]) first = std::min(first, x), last = x;
+            }
+            if (last - first >= 30) return (first + last + 1) * 0.5f;
+        }
+        return -1.0f;
+    };
+    // 20:9 phone, with and without the steering buttons. The extra boost dial sits to the right.
+    for (bool turbo : {false, true}) {
+        CHECK(near(centre(800, 0, 800, turbo), 400, 1));
+        CHECK(near(centre(800, 176, 630, turbo), 400, 1));
+        CHECK(near(centre(800, 0, 630, turbo), 400, 1));
+        CHECK(near(centre(800, 190, 800, turbo), 400, 1));
+        const SDL_FRect classic{160, 0, 480, 360};
+        CHECK(near(centre(800, 176, 630, turbo, &classic), 400, 1));
+    }
+    // At 16:9 the dials fit at the centre. The turbo's extra dial needs a small shift
+    // to clear the handbrake (282 frame units from the centre, at 70% scale).
+    CHECK(near(centre(640, 192, 446, false), 320, 1));
+    CHECK(near(centre(640, 192, 446, true), 446 - 282 * 0.75f * 0.7f, 1));
+    // A steering button further in from the left, then a custom gap narrower
+    // than the two dials at their minimum size (210 units).
+    CHECK(near(centre(640, 225, 445, false), 330, 1));
+    CHECK(near(centre(640, 240, 420, false), 330, 1));
+    SDL_DestroyRenderer(r);
+    SDL_DestroySurface(surface);
+}
+
+// The outside replay meter sits beside the pedals, even when the menu buttons reserve
+// space on the right after fading out (presentation §D9, §D11).
+TEST(hud_replay_meter_beside_pedals) {
+    // Two pixels per UI unit make the half-unit difference between the original
+    // integer push and the floating-point widescreen margin visible.
+    SDL_Surface* surface = SDL_CreateSurface(1600, 720, SDL_PIXELFORMAT_RGBA32);
+    SDL_Renderer* r = surface ? SDL_CreateSoftwareRenderer(surface) : nullptr;
+    CHECK(r != nullptr);
+    if (!r) {
+        SDL_DestroySurface(surface);
+        return;
+    }
+    SDL_SetRenderScale(r, 2, 2);
+    Hud hud;
+    HudData d;
+    d.mode = HudMode::Replay;
+    d.items = kItemMeters;
+    d.speed_kmh = 136;
+    d.gear = 3;
+    auto meter = [&](SDL_FRect area) {
+        d.safe_area = area;
+        SDL_SetRenderDrawColor(r, 64, 64, 64, 255);
+        SDL_RenderClear(r);
+        hud.draw(r, d);
+        SDL_FlushRenderer(r);
+        const auto* pixels = static_cast<const u8*>(surface->pixels);
+        return std::vector<u8>(pixels + 640 * surface->pitch, pixels + 720 * surface->pitch);
+    };
+    for (float width : {480.f, 640.f, 800.f}) {
+        hud.set_screen({0, 0, width, 360});
+        const auto normal = meter({0, 0, width, 360});
+        // The original panel starts at frame x 210 in 4:3 and 104 in 16:9
+        // (presentation spec §K3). Check the straight left edge above the text.
+        const auto* line = normal.data() + 32 * surface->pitch;
+        if (width == 480) CHECK(line[314 * 4] == 64 && line[315 * 4] < 64);
+        if (width == 640) CHECK(line[315 * 4] == 64 && line[316 * 4] < 64);
+        CHECK(meter({100, 34, width - 200, 326}) == normal);
+    }
+    SDL_DestroyRenderer(r);
+    SDL_DestroySurface(surface);
+}
+
 // Touch controls (presentation §D11): the top corner blocks stay in their corners beside the
 // controls (and over one that only comes up under their bottom line), move sideways just clear
 // of a control that would cover them, and go inside the safe area when that is further than its
@@ -1693,13 +1807,19 @@ TEST(hud_top_blocks_beside_touch_controls) {
 
 // The scenery's fades between visibility lists (race::SceneryFade): the first frame, a camera cut
 // and the first list after none switch at once; a node that joins fades in over kSeconds and one
-// that leaves fades out, in groups of 1/16 steps; the list's order is kept; no list = every node.
+// that leaves fades out, in groups of 1/16 steps, the leaving ones in groups of their own (drawn on
+// the dither's other end, DrawItem::fade_leaving); the list's order is kept; no list = every node.
 TEST(race_scenery_fade) {
     using race::SceneryFade;
     auto weight = [](const SceneryFade& f, u16 n) {
         for (const SceneryFade::Group& g : f.faded())
             if (std::find(g.nodes.begin(), g.nodes.end(), n) != g.nodes.end()) return g.weight;
         return 0.0f;
+    };
+    auto leaving = [](const SceneryFade& f, u16 n) {
+        for (const SceneryFade::Group& g : f.faded())
+            if (std::find(g.nodes.begin(), g.nodes.end(), n) != g.nodes.end()) return g.leaving;
+        return false;
     };
     auto settled = [](const SceneryFade& f) {
         for (const SceneryFade::Group& g : f.faded())
@@ -1715,6 +1835,7 @@ TEST(race_scenery_fade) {
     CHECK((*f.solid() == std::vector<u16>{2, 5}));
     CHECK(weight(f, 7) == 3.0f / SceneryFade::kLevels);  // 1/6 of the way in
     CHECK(weight(f, 9) == 13.0f / SceneryFade::kLevels); // 1/6 of the way out
+    CHECK(!leaving(f, 7) && leaving(f, 9));
     f.update(&a, {2, 0, 0}, step); // back: 9 rejoins at its weight, 7 leaves again
     CHECK(*f.solid() == a && settled(f));
     f.update(&b, {3, 0, 0}, step);

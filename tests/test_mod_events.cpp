@@ -9,6 +9,7 @@
 #include "disc/volume.h"
 #include "formats/menu/mbl.h"
 #include "formats/png_writer.h"
+#include "formats/text/charset.h"
 #include "game/data/car_database.h"
 #include "game/data/mod_events.h"
 #include "game/gt_mode.h"
@@ -156,6 +157,13 @@ TEST(mod_event_parse) {
     CHECK(data::parse_mod_event("[event]\ntitle = x\n[entry]\nlicense = q\n[race1]\ncourse = rome\n", "x", &err, &warns));
     CHECK(warns.size() == 1);
     CHECK(!data::parse_mod_event("[event]\ntitle = x\n", "x", &err) && !err.empty());
+    // A race's count of opponents: none without `cars` (as many as the pool has), 0 the player alone; both read back.
+    auto solo = data::parse_mod_event("[event]\ntitle = x\n[race1]\ncourse = rome\ncars = 0\n[race2]\ncourse = rome\n", "x", &err);
+    CHECK(solo && solo->races.size() == 2 && solo->races[0].cars == 0 && solo->races[1].cars == -1);
+    if (solo) {
+        auto back = data::parse_mod_event(data::format_mod_event(*solo), "x", &err);
+        CHECK(back && back->races.size() == 2 && back->races[0].cars == 0 && back->races[1].cars == -1);
+    }
 }
 
 TEST(mod_event_series_names) {
@@ -562,7 +570,9 @@ TEST(mod_event_disc_one_make) {
     two.course = "midfield", two.laps = 1, two.cars = 5; // the field's two cars
     data::ModEventRace plain;
     plain.course = "midfield", plain.laps = 1; // no count: as many as the pool has
-    def.races = {one, two, plain};
+    data::ModEventRace alone;
+    alone.course = "midfield", alone.laps = 1, alone.cars = 0; // the player alone
+    def.races = {one, two, plain, alone};
     std::string err;
     CHECK(data::add_mod_event(w.data->db, def, &err));
     w.data->db.rebuild();
@@ -570,6 +580,11 @@ TEST(mod_event_disc_one_make) {
     CHECK(gt.rules("Xmy_events_one_make_0001")->cars == 6);
     CHECK(gt.rules("Xmy_events_one_make_0002")->cars == 6);
     CHECK(gt.rules("Xmy_events_one_make_0003")->cars == 3);
+    CHECK(gt.rules("Xmy_events_one_make_0004")->cars == 1);
+    {
+        GameRandom rng{1};
+        CHECK(gt.pick_opponents("Xmy_events_one_make_0004", "go_race", rng).empty());
+    }
     for (u32 seed = 1; seed < 50; ++seed) {
         GameRandom rng{seed};
         std::vector<int> paints;
@@ -668,6 +683,41 @@ course = trialmt
     CHECK(d->prize_room() == 1);
     d->races.resize(1);
     CHECK(d->prize_room() == 4);
+}
+
+TEST(mod_event_parse_section) {
+    std::string err;
+    std::vector<std::string> warns;
+    const char* text = R"(
+[event]
+title = Sprints
+[race1]
+course = trialmt
+section = true
+section_start = 0.8
+section_finish = 0.25
+[race2]
+course = rome
+section = yes
+section_start = 0.5
+section_finish = 0.5
+[race3]
+course = midfield
+section_start = 0.3
+)";
+    auto d = data::parse_mod_event(text, "sprints", &err, &warns);
+    CHECK(d.has_value());
+    if (!d) return;
+    CHECK(d->races[0].section && d->races[0].section_start == 0.8f && d->races[0].section_finish == 0.25f);
+    CHECK(!d->races[1].section && warns.size() == 1); // (the same point: laps)
+    CHECK(!d->races[2].section);
+    const std::string out = data::format_mod_event(*d);
+    CHECK(out.find("section = true") != std::string::npos && out.find("section_start = 0.8") != std::string::npos);
+    auto again = data::parse_mod_event(out, "sprints", &err);
+    CHECK(again.has_value());
+    if (!again) return;
+    CHECK(again->races[0].section && again->races[0].section_start == 0.8f && again->races[0].section_finish == 0.25f);
+    CHECK(!again->races[1].section && !again->races[2].section);
 }
 
 TEST(championship_points_table) {
@@ -828,4 +878,263 @@ TEST(mod_event_disc_roulette_points) {
     CHECK(gt.record_race("Xmy_events_two_0002", 0).new_cars.size() == 1);
     gt.record_race("Xmy_events_two_0001", 0);
     CHECK(gt.record_race("Xmy_events_two_0002", 0).new_cars.empty());
+}
+
+// A car pack and an event pack: a mod car not for sale (`[dealer] for_sale = no`) is at no dealer, and an event of
+// another mod names it as its prize car; winning the event gives the car.
+TEST(mod_event_disc_prize_car_of_another_mod) {
+    Disc* disc = any_region_disc();
+    if (!disc) SKIP("needs GT3R_DISC");
+    const std::vector<std::string> cars = disc_cars(*disc);
+    if (cars.empty()) SKIP("no GT Mode races on this disc"); // (GT Concept)
+    auto vfs = std::make_shared<Vfs>(&disc->volume());
+    const std::filesystem::path root = temp_dir("mod_event_prize_car");
+    const std::filesystem::path car_ini = root / "car_pack" / "cars" / "earned.ini", event_ini = root / "event_pack" / "events" / "earn.ini";
+    CHECK(write_text(car_ini, "[car]\nlabel = test_earned_car\nname = Earned Car\ndonor = " + cars[0] +
+                                  "\nprice = 50000\n[dealer]\nfor_sale = no\n"));
+    {
+        // (One prize car: the car pack's.)
+        std::string text = with_cars(kOneRace, cars);
+        const size_t at = text.find("prize_cars = ");
+        text.replace(at, text.find('\n', at) - at, "prize_cars = test_earned_car");
+        CHECK(write_text(event_ini, text));
+    }
+    const std::string list = "car_pack\t" + car_ini.generic_string() + "\nevent_pack\t" + event_ini.generic_string() + "\n";
+    menu::flow::FileReader read = [vfs, list](const std::string& p) -> std::optional<Bytes> {
+        if (p == Vfs::kModCarsList) return Bytes(list.begin(), list.end());
+        return vfs->read(p);
+    };
+    game::install_mod_menu_patches();
+    game::forget_mod_menu_plan();
+    auto data = std::make_shared<game::GtData>();
+    CHECK(data->load(read));
+    CHECK(data->db.car("test_earned_car") != nullptr);
+    for (const std::string& e : data->db.mod_car_errors()) std::printf("    %s\n", e.c_str());
+    // At no dealer.
+    std::optional<Bytes> mb = read("menu/gt_mode.mbl");
+    CHECK(mb.has_value());
+    if (mb) {
+        menu::MblFile flow = menu::MblFile::parse(*mb);
+        menu::flow::menu_patches().flow("gt_mode", read, flow);
+        bool at_dealer = false;
+        for (const menu::MblPage& pg : flow.pages)
+            for (const menu::MblItem& it : pg.items) at_dealer = at_dealer || it.name == "test_earned_car";
+        CHECK(!at_dealer);
+    }
+    // The event's prize (one car: the series' set, given once every race is won): the car; winning gives it.
+    std::string event;
+    for (const data::Event& e : data->db.events())
+        if (e.label.rfind("Xevent_pack_earn_", 0) == 0 && e.label.size() > 4 && e.label.compare(e.label.size() - 4, 4, "0000") != 0) event = e.label;
+    std::printf("  the event's race: %s\n", event.c_str());
+    const game::PrizeSet* prize = data->prize_set("Xevent_pack_earn_0000");
+    CHECK(prize && prize->cars.size() == 1 && prize->cars[0].car == "test_earned_car");
+    game::GtMode gt(data);
+    const game::Award a = gt.record_race(event, 0);
+    CHECK(a.new_cars.size() == 1);
+    if (!a.new_cars.empty()) CHECK(gt.state().garage[size_t(a.new_cars[0])].car == "test_earned_car");
+    game::forget_mod_menu_plan();
+    std::filesystem::remove_all(root);
+}
+
+// The limits ([entry] tires .. country, [raceN] time_limit): the same keys and values in every game that reads the format;
+// GT3 holds the dirt-tire rule and time limits up to 255 minutes, and leaves the rest out with a warning.
+TEST(mod_event_parse_limits) {
+    std::vector<std::string> warnings;
+    std::string error;
+    const std::optional<data::ModEventDef> d = data::parse_mod_event(
+        "[event]\ntitle = T\n[entry]\ntires = Dirt\nyears = -1979 ; classics\nmin_power = 304\nmax_weight = 1000\nmax_length = 3400\n"
+        "country = europe\n[race1]\ncourse = tsukuba\nlaps = 2\n[race2]\ncourse = mini\ntime_limit = 240\n",
+        "t", &error, &warnings);
+    CHECK(d && warnings.empty());
+    if (!d) return;
+    const data::ModEventLimits& l = d->limits;
+    CHECK(l.tires == 3 && l.year_from == 0 && l.year_to == 1979 && l.min_power == 300 && l.max_weight == 1000 && l.max_length == 3400);
+    CHECK(l.country == 7 && l.time_limit(0) == 0 && l.time_limit(1) == 240 && l.time_limit(5) == 0);
+    // Written and read back.
+    const std::optional<data::ModEventDef> again = data::parse_mod_event(data::format_mod_event(*d), "t", &error);
+    CHECK(again && again->limits.year_to == 1979 && again->limits.year_from == 0 && again->limits.time_limit(1) == 240 &&
+          again->limits.tires == 3 && again->limits.country == 7 && again->limits.min_power == 300);
+    // Values it does not take: left out, each with a warning.
+    warnings.clear();
+    const std::optional<data::ModEventDef> bad = data::parse_mod_event(
+        "[event]\ntitle = T\n[entry]\ntires = racing\nyears = 1990-1980\nmax_length = 99999\n[race1]\ncourse = tsukuba\ntime_limit = 2000\n"
+        "[race2]\ncourse = mini\nsection = true\nsection_start = 0.2\nsection_finish = 0.6\ntime_limit = 10\n",
+        "t", &error, &warnings);
+    CHECK(bad && warnings.size() == 5 && !bad->limits.any_entry() && bad->limits.time_limit(0) == 0 && bad->limits.time_limit(1) == 0);
+    // An open-ended range and a single year.
+    const std::optional<data::ModEventDef> from = data::parse_mod_event("[entry]\nyears = 1990-\n[race1]\ncourse = x\n", "t", &error);
+    const std::optional<data::ModEventDef> one = data::parse_mod_event("[entry]\nyears = 1985\n[race1]\ncourse = x\n", "t", &error);
+    CHECK(from && from->limits.year_from == 1990 && from->limits.year_to == 0 && one && one->limits.year_from == 1985 && one->limits.year_to == 1985);
+
+    // The tire rule's three states: no key (-1), `any` (0) and a rule; each written back as it was read.
+    const std::optional<data::ModEventDef> no_key = data::parse_mod_event("[race1]\ncourse = x\n", "t", &error);
+    const std::optional<data::ModEventDef> any = data::parse_mod_event("[entry]\ntires = Any\n[race1]\ncourse = x\n", "t", &error);
+    CHECK(no_key && no_key->limits.tires == -1 && !no_key->limits.any_entry());
+    CHECK(any && any->limits.tires == 0 && !any->limits.any_entry());
+    if (no_key && any) {
+        const std::string no_key_text = data::format_mod_event(*no_key), any_text = data::format_mod_event(*any);
+        CHECK(no_key_text.find("tires") == std::string::npos && any_text.find("tires = any") != std::string::npos);
+        const std::optional<data::ModEventDef> no_key2 = data::parse_mod_event(no_key_text, "t", &error),
+                                               any2 = data::parse_mod_event(any_text, "t", &error);
+        CHECK(no_key2 && no_key2->limits.tires == -1 && any2 && any2->limits.tires == 0);
+    }
+    CHECK(bad && bad->limits.tires == -1); // an unknown rule: as no key
+    CHECK(data::mod_event_limits_summary(any ? any->limits : data::ModEventLimits{}).empty());
+
+    // What GT3's records hold: dirt tires and up to 255 minutes.
+    warnings.clear();
+    data::ModEventLimits all = d->limits;
+    all.time_limits = {300, 120};
+    const data::ModEventLimits gt3 = data::mod_event_limits_held(all, data::kGt3LimitsHeld, &warnings);
+    CHECK(gt3.tires == 3 && !gt3.year_to && !gt3.min_power && !gt3.max_weight && !gt3.max_length && !gt3.country);
+    CHECK(gt3.time_limit(0) == 255 && gt3.time_limit(1) == 120);
+    CHECK(warnings.size() == 6);
+    CHECK(std::find(warnings.begin(), warnings.end(), "[entry] min_power: this game has no power limit") != warnings.end());
+    data::ModEventLimits snow;
+    snow.tires = 4;
+    warnings.clear();
+    CHECK(data::mod_event_limits_held(snow, data::kGt3LimitsHeld, &warnings).tires == 0 && warnings.size() == 1 &&
+          warnings[0] == "[entry] tires: this game has no rule for snow tires");
+
+    // The creator's words.
+    const std::vector<std::string> summary = data::mod_event_limits_summary(d->limits);
+    CHECK(summary.size() == 6 && summary[0] == "dirt tires" && summary[1] == "Europe" && summary[2] == "300 PS or more" &&
+          summary[5] == "up to 1979");
+    CHECK(data::mod_event_time_limit_name(0) == "None (laps)" && data::mod_event_time_limit_name(45) == "45 minutes" &&
+          data::mod_event_time_limit_name(120) == "2 hours" && data::mod_event_time_limit_name(60) == "1 hour");
+    const std::vector<int> times = data::mod_event_time_limit_choices(255, 100);
+    CHECK(times.front() == 0 && times.back() == 240 && std::find(times.begin(), times.end(), 100) != times.end() &&
+          std::is_sorted(times.begin(), times.end()));
+}
+
+// On the disc: a time limit is the record's minutes with no laps (as the 2-hour endurance races), `tires = dirt` the
+// dirt-tire rule on a tarmac course too, which GT3's own entry check enforces; the limits GT3 has no field for change nothing.
+TEST(mod_event_disc_time_limit_tires) {
+    Disc* disc = any_region_disc();
+    if (!disc) SKIP("needs GT3R_DISC");
+    const std::vector<std::string> cars = disc_cars(*disc);
+    if (cars.empty()) SKIP("no GT Mode races on this disc"); // (GT Concept)
+    const std::string text = with_cars(R"(
+[event]
+title = Timed
+prizes = 1000, 0, 0, 0, 0, 0
+[entry]
+tires = dirt
+years = -1979
+min_power = 300
+[field]
+opponents = {A}, {B}
+[race1]
+course = trialmt
+time_limit = 300
+[race2]
+course = super
+laps = 2
+[race3]
+course = trialmt
+time_limit = 30
+)", cars);
+    EventWorld w = event_world(*disc, {{"timed", text}});
+    CHECK(w.error.empty());
+    const data::CarDatabase& db = w.data->db;
+    const data::Event* r1 = db.event("Xmy_events_timed_0001");
+    const data::Event* r2 = db.event("Xmy_events_timed_0002");
+    const data::Event* r3 = db.event("Xmy_events_timed_0003");
+    CHECK(r1 && r2 && r3);
+    if (!r1 || !r2 || !r3) return;
+    CHECK(r1->bytes[0x199] == 0 && r1->bytes[0x1E4] == 255); // (300 minutes: GT3's byte holds 255)
+    CHECK(r2->bytes[0x199] == 2 && r2->bytes[0x1E4] == 0);
+    CHECK(r3->bytes[0x199] == 0 && r3->bytes[0x1E4] == 30);
+    CHECK(r1->bytes[0x1D2] == 9 && r2->bytes[0x1D2] == 9);
+    const race::EventStart st = race::event_start(*r3);
+    CHECK(st.laps == 0 && st.time_limit_s == 30 * 60);
+    const data::ModEvent* me = db.mod_event("Xmy_events_timed_0001");
+    CHECK(me && !me->def.limits.year_to && !me->def.limits.min_power && me->def.limits.tires == 3);
+    // What GT3 leaves out goes to the Mods screen under the file ("<file>: <warning>").
+    if (me) {
+        auto warned = [&](const std::string& w) {
+            const auto& ws = db.mod_car_warnings();
+            return std::find(ws.begin(), ws.end(), me->def.file + ": " + w) != ws.end();
+        };
+        CHECK(warned("[entry] min_power: this game has no power limit") && warned("[entry] years: this game has no model-year rule"));
+        CHECK(warned("[race1] time_limit: 255 minutes at most in this game"));
+    }
+    // GT3's entry check: dirt tires owned, or the car is refused.
+    game::GtMode gt(w.data);
+    std::optional<game::EventRules> r = gt.rules("Xmy_events_timed_0002");
+    CHECK(r && r->dirt_tires);
+    game::GarageCar g;
+    g.car = cars[0];
+    if (const data::Car* c = db.car(g.car)) g.parts = c->parts;
+    CHECK(gt.check_entry("Xmy_events_timed_0002", g).dirt_tires);
+    g.owned.set(66);
+    CHECK(gt.check_entry("Xmy_events_timed_0002", g).ok());
+}
+
+// A title and description per language, and Gran Turismo 4 Revisited's difficulty label: read, kept when the creator
+// writes the file, and chosen for a language with the English and default fallbacks.
+TEST(mod_event_parse_localized_level) {
+    std::string err;
+    std::vector<std::string> warns;
+    auto d = data::parse_mod_event("[event]\ntitle = Edge\ntitle.es = Borde ; a comment\nTITLE.Gr = Rand\ntitle.US = \n"
+                                   "title.xx = Nope\ndescription = Plain\ndescription.BR = British\nlevel = Hard\n"
+                                   "[race1]\ncourse = rome\n",
+                                   "edge", &err, &warns);
+    CHECK(d.has_value());
+    if (!d) return;
+    CHECK(d->titles.size() == 2 && d->titles.at("ES") == "Borde" && d->titles.at("DE") == "Rand");
+    CHECK(d->descriptions.size() == 1 && d->descriptions.at("GB") == "British");
+    CHECK(d->level == "hard");
+    CHECK(warns.size() == 1 && warns[0].find("unknown language 'xx'") != std::string::npos);
+    // Either game's code finds its language; English falls back to the other English, then the default.
+    CHECK(data::mod_event_title(*d, "SP") == "Borde" && data::mod_event_title(*d, "es") == "Borde");
+    CHECK(data::mod_event_title(*d, "GR") == "Rand" && data::mod_event_title(*d, "DE") == "Rand");
+    CHECK(data::mod_event_title(*d, "FR") == "Edge" && data::mod_event_title(*d, "") == "Edge" && data::mod_event_title(*d, "US") == "Edge");
+    CHECK(data::mod_event_description(*d, "US") == "British" && data::mod_event_description(*d, "BR") == "British");
+    CHECK(data::mod_event_description(*d, "JP") == "Plain");
+    auto again = data::parse_mod_event(data::format_mod_event(*d), "edge", &err, &warns);
+    CHECK(again && again->titles == d->titles && again->descriptions == d->descriptions && again->level == "hard");
+    // An unknown level is left out with a warning; a file without the keys writes none of them.
+    warns.clear();
+    auto bad = data::parse_mod_event("[event]\ntitle = x\nlevel = extreme\n[race1]\ncourse = rome\n", "x", &err, &warns);
+    CHECK(bad && bad->level.empty() && warns.size() == 1 && warns[0].find("unknown level 'extreme'") != std::string::npos);
+    if (bad) {
+        const std::string text = data::format_mod_event(*bad);
+        CHECK(text.find("level") == std::string::npos && text.find("title.") == std::string::npos && text.find("description") == std::string::npos);
+    }
+    CHECK(data::mod_event_language("br") == "GB" && data::mod_event_language("SP") == "ES" && data::mod_event_language("EN").empty());
+}
+
+// Two files of one mod with the same codes ("dup_a" and "dup-a"): the first keeps them, the second is refused. A
+// localized title shows on the league page in the menus' language.
+TEST(mod_event_disc_duplicate_localized) {
+    Disc* disc = test_disc();
+    if (!disc) SKIP("needs GT3R_DISC");
+    const char* kOne = "[event]\ntitle = First\ntitle.US = Coupé (US)\ndescription.US = Nürburgring\ntitle.SP = Primero\nlevel = easy\n[field]\nopponents = vitz_euro_00\n[race1]\ncourse = trialmt\nlaps = 1\n";
+    const char* kTwo = "[event]\ntitle = Second\n[field]\nopponents = vitz_euro_00\n[race1]\ncourse = midfield\nlaps = 1\n";
+    EventWorld w = event_world(*disc, {{"dup_a", kOne}, {"dup-a", kTwo}});
+    CHECK(w.error.empty());
+    const data::ModEvent* ev = w.data->db.mod_event("Xmy_events_dup_a_0001");
+    CHECK(ev && ev->def.title == "First" && ev->def.file.find("dup_a.ini") != std::string::npos && ev->def.level == "easy");
+    CHECK(std::any_of(w.data->db.mod_car_errors().begin(), w.data->db.mod_car_errors().end(), [](const std::string& e) {
+        return e.find("dup-a.ini") != std::string::npos && e.find("Xmy_events_dup_a") != std::string::npos;
+    }));
+    CHECK(std::any_of(w.data->db.mod_car_warnings().begin(), w.data->db.mod_car_warnings().end(),
+                      [](const std::string& e) { return e.find("dup_a.ini") != std::string::npos && e.find("level") != std::string::npos; }));
+    menu::flow::MenuSet set(w.read, "gt_mode", "US");
+    const menu::flow::MenuSet::PageRef cu = set.page("r/custom/custom");
+    CHECK(cu);
+    CHECK(ev && data::mod_event_title(ev->def, "US") == "Coupé (US)");
+    bool us = false, description = false, plain = false;
+    if (cu)
+        for (const menu::Layer& l : cu.layout().layers)
+            for (const std::vector<menu::Element>* v : {&l.elements, &l.widgets})
+                for (const menu::Element& e : *v)
+                    if (e.text) {
+                        const std::string decoded = text::game_text_to_utf8(e.text->text, nullptr);
+                        us |= decoded == "Coupé (US)";
+                        description |= decoded == "Nürburgring";
+                        plain |= decoded == "First";
+                    }
+    CHECK(us && description && !plain);
 }

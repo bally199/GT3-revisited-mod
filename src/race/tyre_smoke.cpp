@@ -37,7 +37,7 @@ float TyreSmoke::rand01() {
     return float(rng_ >> 8) / 16777216.0f;
 }
 
-bool TyreSmoke::load(render::GpuContext& ctx, ByteSpan e, ByteSpan tex) {
+bool TyreSmoke::load(render::GpuContext& ctx, ByteSpan e, ByteSpan tex, const LoadOptions& options) {
     gpu_.reset();
     gpu_blend_.reset();
     clear();
@@ -59,7 +59,8 @@ bool TyreSmoke::load(render::GpuContext& ctx, ByteSpan e, ByteSpan tex) {
         s32 v = s32(rd32(e, o));
         return v <= 0 || v > 64 ? 1 : v;
     };
-    additive_ = divisor(0x914) != 1 || divisor(0x91C) != 1;
+    whole_ = !options.blend && (divisor(0x914) != 1 || divisor(0x91C) != 1);
+    additive_ = options.blend ? *options.blend == 0x48 : whole_;
     scene::Model m;
     m.name = "tyre_smoke";
     try {
@@ -103,7 +104,7 @@ bool TyreSmoke::load(render::GpuContext& ctx, ByteSpan e, ByteSpan tex) {
     m.compute_bounds();
     verts_ = m.meshes[0].vertices;
     gpu_ = std::make_unique<render::GpuModel>(ctx, m);
-    if (additive_) { // the mirror draws the puffs straight into its picture with ALPHA 0x44 (Env0 +0x918)
+    if (whole_) { // the mirror draws the puffs straight into its picture with ALPHA 0x44 (Env0 +0x918)
         m.meshes[0].primitives[0].flags =
             scene::kAlphaBlend | scene::kUnlit | scene::kNoDepthWrite | scene::kDoubleSided;
         gpu_blend_ = std::make_unique<render::GpuModel>(ctx, m);
@@ -117,6 +118,13 @@ void TyreSmoke::clear() {
 
 size_t TyreSmoke::live() const {
     return size_t(std::count_if(puffs_.begin(), puffs_.end(), [](const Puff& p) { return p.live; }));
+}
+
+float TyreSmoke::farthest(const render::Vec3& eye) const {
+    float far = 0;
+    for (const Puff& p : puffs_)
+        if (p.live) far = std::max(far, render::length(p.pos - eye) + 2.0f * p.size); // (a margin past sqrt 2)
+    return far;
 }
 
 void TyreSmoke::emit(const render::Vec3& contact, int surface_index, float intensity, float sun, bool right_side) {
@@ -184,7 +192,7 @@ void TyreSmoke::add_items(std::vector<render::DrawItem>& items, const render::Ve
     for (size_t q = 0; q < order.size(); ++q) {
         const Puff& p = puffs_[order[q]];
         const Class& k = classes_[size_t(p.cls)];
-        float a = std::min(1.0f, 1.99f * p.strength * p.weight * k.opacity);
+        float a = std::min(1.0f, 1.99f * p.strength * p.weight * k.opacity * fog_share(view, render::dot(p.pos - eye, view.forward)));
         u32 rgb = u32(std::clamp(p.rgb[0], 0.0f, 1.0f) * 255) | u32(std::clamp(p.rgb[1], 0.0f, 1.0f) * 255) << 8 |
                   u32(std::clamp(p.rgb[2], 0.0f, 1.0f) * 255) << 16;
         float r = p.rot * 3.14159265f / 180.0f, cs = std::cos(r), sn = std::sin(r);
@@ -215,7 +223,7 @@ void TyreSmoke::add_items(std::vector<render::DrawItem>& items, const render::Ve
         bool crosses = false, above = false, below = false;
         for (const V& c : quad) (c.pos.y >= g ? above : below) = true;
         crosses = above && below;
-        if (p.size > 3.0f || !crosses || additive_ || mirror) {
+        if (p.size > 3.0f || !crosses || whole_ || mirror) {
             put(0, {quad[0], quad[1], quad[2], quad[3]});
             put(1, {});
             continue;
@@ -245,5 +253,14 @@ void TyreSmoke::add_items(std::vector<render::DrawItem>& items, const render::Ve
     it.late = true;   // after the whole scene and the heat haze (presentation §L6)
     items.push_back(it);
 }
+
+struct TyreSmoke::State {
+    std::vector<Puff> puffs;
+    u32 rng = 0;
+};
+
+std::shared_ptr<const TyreSmoke::State> TyreSmoke::state() const { return std::make_shared<State>(State{puffs_, rng_}); }
+
+void TyreSmoke::set_state(const State& s) { puffs_ = s.puffs, rng_ = s.rng; }
 
 } // namespace gt3r::race

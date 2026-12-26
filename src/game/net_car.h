@@ -9,8 +9,8 @@
 //   every player can check the car.
 // - Mod car: its label plus the SHA-256 of its package (game/mod_package.h) and its donor
 //   car; a player who lacks the car, and has its donor, is offered the package from its
-//   owner. A mod car bought in GT Mode travels as a garage car that carries its package and
-//   donor too (online_car_is_mod).
+//   owner. Garage and arcade entries for a mod carry the same package and donor while
+//   keeping their own equipment (online_car_is_mod).
 // - Arcade car: a car of the arcade's class lists (database table 35): its label. It races
 //   as the arcade does: the base car with the variant's parts and arcade tyres.
 //
@@ -19,6 +19,7 @@
 // region's data) can tell.
 
 #include "base/bytes.h"
+#include "game/car_extra.h"
 #include "disc/region.h"
 #include "net/protocol.h"
 #include "sim/car_spec.h"
@@ -54,8 +55,7 @@ struct OnlineCar {
     sim::CarSettings settings;
     float engine_wear_m = 0, oil_m = 0; // CarCondition (engine output factor)
     std::string wheel;                  // fitted wheel (wheel/<label>), "" = stock
-    // Mod car (a garage mod car too). A garage car's package and every donor travel after the digest, only with it; older
-    // games' descriptors have none.
+    // Mod car. Garage and arcade packages and every donor travel after the digest, only with it.
     std::string package; // lower-case hex SHA-256 of the car's package
     u32 package_size = 0;
     std::string donor;   // the disc car under it (data::ModCar::donor); "" = not known
@@ -83,22 +83,10 @@ struct OnlineCar {
 
 constexpr size_t kMaxOnlineCarBytes = 1024;
 
-// What travels beside a car's descriptor in its own message (net::Msg::CarExtra; docs/dev/ONLINE.md "Mod wheels"),
-// which older games ignore: the car's mod wheel and its package (game/wheel_package.h), so a player who lacks the wheel
-// can download it. The wheel is the one the car wears (a garage car's fitted wheel, a mod car's own); none: no mod
-// wheel.
-struct OnlineCarExtra {
-    std::string wheel;         // the mod wheel's label (vfs/mod_wheels.h)
-    std::string wheel_package; // lower-case hex SHA-256 of its package
-    u32 wheel_package_size = 0;
-    bool operator==(const OnlineCarExtra&) const = default;
-};
-Bytes encode_online_car_extra(const OnlineCarExtra& e);
-std::optional<OnlineCarExtra> decode_online_car_extra(ByteSpan data); // nullopt on malformed input
-
-// A mod car another player can download: one from the lobby's car list, or a garage mod car with its package.
+// A mod car from the maker list, or a garage or arcade car carrying a mod package.
 inline bool online_car_is_mod(const OnlineCar& c) {
-    return c.kind == OnlineCar::Kind::Mod || (c.kind == OnlineCar::Kind::Garage && !c.package.empty());
+    return c.kind == OnlineCar::Kind::Mod ||
+           ((c.kind == OnlineCar::Kind::Garage || c.kind == OnlineCar::Kind::Arcade) && !c.package.empty());
 }
 // Whether this machine offers another player's mod car for download: a mod car with its package that is not installed
 // here, whose donor is a disc car of this database. One whose donor is not known (an older game's descriptor) is not
@@ -266,12 +254,14 @@ struct CarRules {
     int drive = 0;           // as GT3's events count it: 1 FF, 2 FR, 3 4WD, 4 MR, 5 RR
     int aspiration = 0;      // 1 NA, 2 turbo
     bool stock_settings = false; // every car on the stock settings its parts give (no settings changed)
+    // Only each player's favorite cars, garage cars always (each player's lobby checks its own; car_meets_rules does not).
+    bool favorites_only = false;
     u16 tires = kAllTires;   // the tire types allowed (bit n: type n, kTireTypes)
     bool dirt_course = false; // the course is dirt: the arcade's class page refuses the road
                               // classes there, and the rally class on road courses (and every car
                               // races on dirt tires there: the tire rule does not apply)
     bool any() const {
-        return allow_mods && !stock_only && !stock_settings && !max_ps && !car_class && !category && !drive && !aspiration &&
+        return allow_mods && !stock_only && !stock_settings && !favorites_only && !max_ps && !car_class && !category && !drive && !aspiration &&
                (tires & kAllTires) == kAllTires;
     }
 };

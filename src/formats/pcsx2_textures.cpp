@@ -223,10 +223,11 @@ void collect_pictures(const std::string& dir, int depth, std::vector<std::pair<s
     if (depth > 16) return;
 #if defined(SDL_PLATFORM_ANDROID)
     if (platform::is_document_tree_path(dir)) {
-        for (const auto& entry : host_dir_entries(dir)) {
-            const std::string path = dir + "/" + entry.name;
-            if (entry.dir) collect_pictures(path, depth + 1, out);
-            else if (auto name = pcsx2_lookup_name(entry.name)) out.emplace_back(std::move(*name), path);
+        // The whole folder in one call (a folder at a time costs a provider round trip each).
+        for (const auto& entry : platform::document_files(dir, 16 - depth)) {
+            const size_t slash = entry.name.find_last_of('/');
+            if (auto name = pcsx2_lookup_name(slash == std::string::npos ? entry.name : entry.name.substr(slash + 1)))
+                out.emplace_back(std::move(*name), dir + "/" + entry.name);
         }
         return;
     }
@@ -252,6 +253,58 @@ std::vector<std::pair<std::string, std::string>> pcsx2_pictures_in(const std::st
     std::vector<std::pair<std::string, std::string>> found;
     collect_pictures(dir, 0, found);
     return found;
+}
+
+// kPcsx2ListingFile: "gt3r-pcsx2-pictures 1", the pack folder, then "<name>\t<path below the folder>" a picture, and
+// "end <pictures>" (a file cut short has none).
+namespace {
+constexpr std::string_view kListingHeader = "gt3r-pcsx2-pictures 1";
+}
+
+std::optional<std::vector<std::pair<std::string, std::string>>> read_pcsx2_listing(const std::string& root,
+                                                                                    const std::string& dir) {
+    const std::optional<Bytes> data = read_host_file(root + "/" + kPcsx2ListingFile);
+    if (!data) return std::nullopt;
+    const std::string_view text(reinterpret_cast<const char*>(data->data()), data->size());
+    std::vector<std::pair<std::string, std::string>> out;
+    size_t at = 0, line_no = 0;
+    while (at < text.size()) {
+        size_t end = text.find('\n', at);
+        if (end == std::string_view::npos) return std::nullopt; // (cut short)
+        const std::string_view line = text.substr(at, end - at);
+        at = end + 1;
+        if (line_no++ == 0) {
+            if (line != kListingHeader) return std::nullopt;
+        } else if (line_no == 2) {
+            if (line != dir) return std::nullopt;
+        } else if (line.substr(0, 4) == "end ") {
+            const auto count = std::string(line.substr(4));
+            if (count != std::to_string(out.size()) || at != text.size()) return std::nullopt;
+            return out;
+        } else {
+            const size_t tab = line.find('\t');
+            if (tab == 0 || tab == std::string_view::npos || tab + 1 == line.size()) return std::nullopt;
+            out.emplace_back(std::string(line.substr(0, tab)), dir + "/" + std::string(line.substr(tab + 1)));
+        }
+    }
+    return std::nullopt;
+}
+
+bool write_pcsx2_listing(const std::string& root, const std::string& dir,
+                         const std::vector<std::pair<std::string, std::string>>& pictures) {
+    const std::string path = root + "/" + kPcsx2ListingFile;
+    if (pictures.empty()) return !host_path_exists(path) || host_remove(path);
+    if (dir.find('\n') != std::string::npos) return false;
+    std::string text = std::string(kListingHeader) + "\n" + dir + "\n";
+    const std::string prefix = dir + "/";
+    for (const auto& [name, picture] : pictures) {
+        if (picture.compare(0, prefix.size(), prefix) != 0 || name.find_first_of("\t\n") != std::string::npos ||
+            picture.find('\n') != std::string::npos)
+            return false;
+        text += name + "\t" + picture.substr(prefix.size()) + "\n";
+    }
+    text += "end " + std::to_string(pictures.size()) + "\n";
+    return write_host_file(path, ByteSpan(reinterpret_cast<const u8*>(text.data()), text.size()));
 }
 
 std::string register_pcsx2_pack(const std::string& mods, const std::string& picked, const std::string& serial,
@@ -343,7 +396,7 @@ std::shared_ptr<const Image> replacement_for_set(const Pack& pack, const Tex1& s
     if (alpha == 3) return native();
     const double sx = double(raw->width) / region.width, sy = double(raw->height) / region.height;
     const auto w = std::max(1l, std::lround(width * sx)), h = std::max(1l, std::lround(height * sy));
-    if (w > Pack::kMaxSide || h > Pack::kMaxSide) return native();
+    if (!Pack::fits_replacement(w, h)) return native();
     auto out = std::make_shared<Image>();
     out->width = u32(w), out->height = u32(h);
     const u32 ox = u32(std::lround(region.x * sx)), oy = u32(std::lround(region.y * sy));
@@ -551,7 +604,7 @@ Pcsx2Import import_pcsx2_pack(const std::string& pack, const Pcsx2Index& index, 
             }
             std::optional<Bytes> r = read_host_file(path);
             if (!r) throw FormatError("cannot read it");
-            pic = decode_png(*r, Pack::kMaxSide);
+            pic = decode_png(*r, Pack::kMaxReplacementSide, Pack::kMaxReplacementPixels);
         } catch (const std::exception& e) {
             out.failed.push_back(name + " (" + e.what() + ")");
             continue;
@@ -572,7 +625,7 @@ Pcsx2Import import_pcsx2_pack(const std::string& pack, const Pcsx2Index& index, 
             const scene::Texture& t = w->second;
             const double sx = double(pic.width) / m->part.width, sy = double(pic.height) / m->part.height;
             const u32 cw = u32(std::max(1.0, std::round(t.width * sx))), ch = u32(std::max(1.0, std::round(t.height * sy)));
-            if (cw > Pack::kMaxSide || ch > Pack::kMaxSide) {
+            if (!Pack::fits_replacement(cw, ch)) {
                 out.failed.push_back(name + " (too large for the whole texture)");
                 continue;
             }

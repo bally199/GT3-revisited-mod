@@ -26,6 +26,7 @@ class IniDocument;
 //   keyboard = on            ; the keyboard also drives the player
 //   phone_vibration = off    ; Android: rumble on the device's own motor (see below)
 //   rumble = auto            ; race rumble: auto | modern | gt3 (see gt3_rumble)
+//   rumble_strength = 1.00   ; race rumble strength: 0..2 (0: off; see scale_rumble)
 //
 //   race = modern            ; race controls layout: modern | gt3 (the original)
 //
@@ -55,6 +56,9 @@ float phone_vibration_strength(const PadRumble& r);
 // The rumble a DualSense is sent: it plays the small motor (the right grip) much lighter than the large one, so
 // the small motor's level is raised 1.75 times (at most full).
 PadRumble dualsense_rumble(const PadRumble& r);
+// Scales both motors by [playerN] rumble_strength (clamped to 0..kRumbleStrengthMax, not a number: 1; each
+// motor to 0..255).
+PadRumble scale_rumble(const PadRumble& r, float strength);
 
 // The race rumble ([playerN] rumble; race::RumbleModel): "gt3" GT3 original, "modern" ours, "auto"
 // (the default, or anything else) Modern on every controller.
@@ -80,8 +84,9 @@ int logitech_driver_axis(int axis);
 // joystick (flight sticks, but also odd HID devices such as some keyboards, mice and macro pads).
 enum class AutoRank : u8 { Wheel, LikelyWheel, Gamepad, VrControllers, Other };
 // An "auto" player's device among the ones no other player has, in connection order: the first
-// of the best rank. -1 = none.
-int pick_auto_device(const std::vector<AutoRank>& devices);
+// of the best rank, or `own` (the one the player had before; -1: none) when it has that rank too.
+// -1 = none.
+int pick_auto_device(const std::vector<AutoRank>& devices, int own = -1);
 // The kind of a player's device: none connected is the keyboard's; a gamepad SDL maps the pad's;
 // a wheel (is_wheel, or `named_wheel`: the device the player named was a 0.3 `preset = wheel`'s)
 // the wheel's; any other joystick has no default bindings.
@@ -142,10 +147,14 @@ public:
     static bool phone_vibration_available();
     bool phone_vibration() const { return phone_vibration_; }
     void set_phone_vibration(bool on);
-    // [playerN] rumble (auto | modern | gt3), whether the player's device is a DualSense (Modern's mix
-    // for it), and whether their race rumble is GT3 original (gt3_rumble).
+    // [playerN] rumble (auto | modern | gt3), [playerN] rumble_strength (0..2, applied in set_rumble
+    // to both motors after shaping, leaving triggers and wheel force feedback on at 0), whether the
+    // player's device is a DualSense (Modern's mix for it), and whether their race rumble is GT3 original.
+    static constexpr float kRumbleStrengthMax = 2.0f;
     const std::string& rumble_mode(int player) const { return players_[player].rumble_mode; }
     void set_rumble_mode(int player, std::string mode) { players_[player].rumble_mode = std::move(mode); }
+    float rumble_strength(int player) const { return players_[player].rumble_strength; }
+    void set_rumble_strength(int player, float strength);
     bool dualsense(int player) const;
     bool gt3_rumble(int player) const { return gt3r::gt3_rumble(players_[player].rumble_mode); }
     // Driving feedback for this frame (call every frame while driving):
@@ -236,6 +245,17 @@ public:
     static constexpr float kSteeringDeadzoneMax = 0.3f;
     float steering_deadzone(int player) const { return steering_deadzone(players_[player]); }
     void set_steering_deadzone(int player, float deadzone);
+    // Ours: [playerN] clutch_engaged / clutch_grip: where on the Clutch binding's travel the race's clutch takes up, as how
+    // far it is pressed in (0 released .. 1 all the way). Up to clutch_engaged the clutch is fully engaged; from clutch_grip
+    // fully open (it starts to grip there as the pedal comes out); between, it slips. At least kClutchGapMin apart: setting
+    // one past the other pushes the other along. Defaults 0 and 1: the whole travel.
+    static constexpr float kClutchGapMin = 0.05f;
+    float clutch_engaged(int player) const { return players_[player].clutch_engaged; }
+    float clutch_grip(int player) const { return players_[player].clutch_grip; }
+    void set_clutch_engaged(int player, float v);
+    void set_clutch_grip(int player, float v);
+    // How far the clutch is let out of engagement (0 engaged .. 1 open) with the pedal pressed in `pressed` (0..1).
+    static float clutch_travel(float pressed, float engaged, float grip);
     // Ours, computers only: [playerN] mouse_steering steers races with the mouse, as a wheel, by where
     // the cursor is across the game's window (its middle is straight ahead): `off` (the default),
     // `steer`, or `pedals` (steer, and the left button accelerates, the right one brakes). It adds to
@@ -344,13 +364,18 @@ private:
         std::string wheel_device; // [playerN] wheel_device: a named device that is a wheel (0.3 preset = wheel)
         bool keyboard = true;
         std::string rumble_mode = "auto"; // [playerN] rumble
+        float rumble_strength = 1.0f;     // [playerN] rumble_strength
         float steering_curve = 1.0f, wheel_steering_curve = 1.0f; // [playerN]
         float steering_deadzone = kStickDeadzone, wheel_steering_deadzone = 0.0f; // [playerN]
+        float clutch_engaged = 0.0f, clutch_grip = 1.0f;                          // [playerN]
         MouseSteering mouse_steering = MouseSteering::Off; // [playerN] mouse_steering
         float mouse_width = 0.5f;                          // [playerN] mouse_steering_width
         Profile mouse;                                     // its race bindings (refresh)
         std::vector<float> mouse_ramps;                    // parallel to them
         SDL_JoystickID device = 0; // 0 = none
+        // Auto's device as a tag: it is theirs again when it comes back after dropping out, also
+        // when another took its place meanwhile (assign_devices).
+        std::string auto_device;
         DeviceKind kind = DeviceKind::Keyboard; // of `device` (assign_devices)
         PlayerBindings bindings;
         Profile menu, race; // in use: both sets for `kind` together (refresh)

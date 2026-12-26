@@ -5,6 +5,7 @@
 #include "sim/exact/car_fields.h"
 
 #include <algorithm>
+#include <bit>
 #include <cstring>
 
 namespace gt3r::sim::exact {
@@ -155,11 +156,15 @@ StartEntry get_entry(Reader& r, u32 version) {
 }
 
 // A car's frames: per frame a mask of the fields that changed from the frame before (bit 0 flags, 1 kind, 2 shift, 3 steer,
-// 4 throttle, 5 brake, 6 back, 7 third) and those fields; a run of unchanged frames as mask 0 and its length.
+// 4 throttle, 5 brake, 6 back, 7 third) and those fields; a run of unchanged frames as mask 0 and its length. A frame whose
+// flags have kPadClutch (version 9) ends with its clutch pedal byte; one that changes only that writes its flags.
 bool same(const PadFrame& a, const PadFrame& b) {
     return a.flags == b.flags && a.kind == b.kind && a.shift == b.shift && a.steer == b.steer && a.throttle == b.throttle &&
-           a.brake == b.brake && a.back == b.back && a.third == b.third;
+           a.brake == b.brake && a.back == b.back && a.third == b.third && a.clutch == b.clutch;
 }
+
+// A frame with a clutch pedal (version 9): its pedal byte follows its other fields.
+bool clutch_frame(const PadFrame& f) { return (f.flags & kPadClutch) != 0; }
 
 Bytes encode_pads(const std::vector<PadFrame>& pads, u32 frames) {
     Writer w;
@@ -177,7 +182,8 @@ Bytes encode_pads(const std::vector<PadFrame>& pads, u32 frames) {
         flush();
         const u8 mask = u8((f.flags != prev.flags ? 1 : 0) | (f.kind != prev.kind ? 2 : 0) | (f.shift != prev.shift ? 4 : 0) |
                            (f.steer != prev.steer ? 8 : 0) | (f.throttle != prev.throttle ? 16 : 0) |
-                           (f.brake != prev.brake ? 32 : 0) | (f.back != prev.back ? 64 : 0) | (f.third != prev.third ? 128 : 0));
+                           (f.brake != prev.brake ? 32 : 0) | (f.back != prev.back ? 64 : 0) | (f.third != prev.third ? 128 : 0) |
+                           (f.clutch != prev.clutch ? 1 : 0)); // (only the clutch changed: the flags, which have kPadClutch)
         w.put<u8>(mask);
         if (mask & 1) w.put<u8>(f.flags);
         if (mask & 2) w.put<u8>(f.kind);
@@ -187,6 +193,7 @@ Bytes encode_pads(const std::vector<PadFrame>& pads, u32 frames) {
         if (mask & 32) w.put<u16>(f.brake);
         if (mask & 64) w.put<u16>(f.back);
         if (mask & 128) w.put<u16>(f.third);
+        if (clutch_frame(f)) w.put<u8>(f.clutch);
         prev = f;
     }
     flush();
@@ -214,6 +221,7 @@ std::vector<PadFrame> decode_pads(ByteSpan b, u32 frames) {
         if (mask & 32) f.brake = r.get<u16>();
         if (mask & 64) f.back = r.get<u16>();
         if (mask & 128) f.third = r.get<u16>();
+        f.clutch = clutch_frame(f) ? r.get<u8>() : 0;
         out.push_back(f);
     }
     if (!r.at_end()) throw FormatError("race record: frames past the end");
@@ -410,6 +418,7 @@ RaceSetup RaceRecord::setup(const ProgramData& d, const data::CarDatabase& db, s
     s.effects = effects;
     s.info = info, s.conductor = conductor, s.course_addr = course_addr, s.road_addr = road_addr;
     s.made_grid = made_grid;
+    s.section = section, s.section_start = section_start, s.section_finish = section_finish;
     s.recorders = recorders, s.ghost_car = ghost_car, s.external_ghost = external_ghost;
     s.sparks = sparks;
     return s;
@@ -436,6 +445,7 @@ RaceRecord RaceRecord::of(const RaceSetup& s, std::string course_label) {
     r.effects = s.effects;
     r.info = s.info, r.conductor = s.conductor, r.course_addr = s.course_addr, r.road_addr = s.road_addr;
     r.made_grid = s.made_grid;
+    r.section = s.section, r.section_start = s.section_start, r.section_finish = s.section_finish;
     r.entries = s.entries;
     r.pads.assign(s.entries.size(), {});
     r.recorders = s.recorders, r.ghost_car = s.ghost_car, r.external_ghost = s.external_ghost;
@@ -482,7 +492,7 @@ PadFrame RaceRecord::pad(int i, u32 t) const {
 Bytes RaceRecord::serialize() const {
     Writer w;
     w.bytes(ByteSpan(reinterpret_cast<const u8*>(kMagic), 4));
-    w.put<u32>(made_grid == MadeGrid::On ? kVersion : 7); // (an older game reads the others)
+    w.put<u32>(kVersion);
     w.put<u64>(program);
     w.put<u64>(data);
     w.put<u8>(u8(behaviour.rules));
@@ -530,6 +540,7 @@ Bytes RaceRecord::serialize() const {
         for (const PadFrame& f : n.pads) {
             w.put<u8>(f.flags), w.put<u8>(f.kind), w.put<s8>(f.shift), w.put<s16>(f.steer);
             w.put<u16>(f.throttle), w.put<u16>(f.brake), w.put<u16>(f.back), w.put<u16>(f.third);
+            if (clutch_frame(f)) w.put<u8>(f.clutch);
         }
     }
     w.put<u8>(recorders ? 1 : 0);
@@ -544,6 +555,8 @@ Bytes RaceRecord::serialize() const {
         for (const SparkPoint& p : e) w.put<u32>(p.x.bits), w.put<u32>(p.y.bits), w.put<u32>(p.z.bits);
     }
     w.put<u8>(u8(made_grid));
+    w.put<u8>(section ? 1 : 0);
+    if (section) w.put<u32>(std::bit_cast<u32>(section_start)), w.put<u32>(std::bit_cast<u32>(section_finish));
     w.put<u64>(final_hash);
     return std::move(w.out);
 }
@@ -620,6 +633,7 @@ RaceRecord RaceRecord::parse(ByteSpan data) {
             PadFrame f;
             f.flags = rd.get<u8>(), f.kind = rd.get<u8>(), f.shift = rd.get<s8>(), f.steer = rd.get<s16>();
             f.throttle = rd.get<u16>(), f.brake = rd.get<u16>(), f.back = rd.get<u16>(), f.third = rd.get<u16>();
+            if (clutch_frame(f)) f.clutch = rd.get<u8>();
             n.pads.push_back(f);
         }
         r.nested.push_back(std::move(n));
@@ -662,6 +676,12 @@ RaceRecord RaceRecord::parse(ByteSpan data) {
         const u8 made = rd.get<u8>();
         if (made > u8(version >= 8 ? MadeGrid::On : MadeGrid::V080)) throw FormatError("race record: unknown made grid");
         r.made_grid = MadeGrid(made);
+    }
+    if (version >= 10 && rd.get<u8>() != 0) {
+        r.section = true;
+        r.section_start = std::bit_cast<float>(rd.get<u32>()), r.section_finish = std::bit_cast<float>(rd.get<u32>());
+        if (!(r.section_start >= 0 && r.section_start <= 1 && r.section_finish >= 0 && r.section_finish <= 1))
+            throw FormatError("race record: bad section");
     }
     r.final_hash = rd.get<u64>();
     if (!rd.at_end()) throw FormatError("race record: bytes past the end");

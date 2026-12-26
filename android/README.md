@@ -20,10 +20,17 @@ checkout supplies both SDL's Java glue (`org.libsdl.app`) and the native
 library, so the two always match. The engine's root `CMakeLists.txt` builds
 `libmain.so`, which `GT3Activity` loads.
 
-It applies one change to SDL, `sdl-pipeline-cache.patch`: the Vulkan device
-keeps the pipelines it builds in a file in the user data folder
+Both the phone and Quest builds apply `sdl-vulkan-compute-sampling.patch` so
+Vulkan synchronizes texture sampling in compute shaders. Gradle supplies SDL
+directly to CMake, so `fetch-sdl.sh` applies the patch even for an existing checkout.
+
+The phone and tablet build also applies `sdl-pipeline-cache.patch`. The Vulkan
+device keeps the pipelines it builds in the user data folder
 (`vulkan_pipelines.cache`), so later starts skip building them again. A file
 from another GPU or driver version is not used.
+
+The APK carries the license, the third-party notices and the licenses for the fonts, glslang and SPIRV-Cross under
+`assets/licenses/` (`copyNotices` in `app/build.gradle`).
 
 ## Using it
 
@@ -47,12 +54,29 @@ or a controller without rumble).
 Phones and tablets start with dynamic resolution on and 2× MSAA
 (**Settings → Display**).
 
+**Limit to 60 fps** is on by default. Turn it off to ask for the display's fastest mode.
+**Thermal control** defaults to **Automatic**. If the phone warms up or a race or replay
+consistently misses frames, the game can step down to a rate it can keep. It tries faster
+rates again once the phone has cooled. On a screen running at 60 Hz there may be no lower
+step. Choose **Off** to leave the frame rate to the usual settings. Neither choice changes
+**Limit to 60 fps**.
+
+The performance benchmark, Film replays and video export keep their own timing.
+`gt3r.log` lists the available steps and records each change.
+
 Tested on the Pixel emulators (API 36, arm64): Vulkan renderer, boot →
 opening movie → title → Arcade → Time Trial → driving with touch controls
 and tilt, back button, home and resume (the race pauses), rotation,
 and the system file picker. On real devices: menus and races on a Galaxy A15
 5G (the low-end baseline) and other Android devices. Status and testing tips:
 [docs/dev/PLATFORMS.md](../docs/dev/PLATFORMS.md).
+
+To test the disc picker, cancel once, then pick an image and check that it opens again on
+the next launch. To test process recovery, leave Files in front, run
+`adb shell am kill org.gt3revisited.gt3r` and check that
+`adb shell pidof org.gt3revisited.gt3r` returns nothing. Choose an image in Files.
+The new process should log `Disc picker returned an image` once. A text file named
+`Test.iso` should show a disc error and let you choose again.
 
 ## Meta Quest (VR)
 

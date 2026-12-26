@@ -13,6 +13,7 @@
 #include "app/screen_registry.h"
 #include "app/screen_online.h"
 #include "app/screen_race.h"
+#include "app/video_export.h"
 #include "menu/flow/game_hooks.h"
 #include "menu/flow/options.h"
 #include "menu/flow/menu_sound.h"
@@ -27,11 +28,17 @@
 #include "game/gt_save.h"
 #include "sim/engine_condition.h"
 #include "game/data/car_database.h"
+#include "race/cinema_scene.h"
 #include "race/backend.h"
 #include "race/camera_rig.h"
 #include "race/controls.h"
+#include "race/h_shifter.h"
 #include "race/custom_paints.h"
 #include "race/field.h"
+#include "race/suspend_checkpoint.h"
+#include "race/suspend_gt_mode.h"
+#include "race/suspend_saves.h"
+#include "app/suspend_ux.h"
 #include "race/scenery_fade.h"
 #include "race/exact_field.h"
 #include "race/exact_setup.h"
@@ -42,6 +49,7 @@
 #include "formats/sound/crss.h"
 #include "race/demo_replay.h"
 #include "race/exact_demo.h"
+#include "render/detail_plan.h"
 #include "render/prize_view.h"
 #include "race/license.h"
 #include "race/machine_test.h"
@@ -52,6 +60,9 @@
 #include "race/race_panels.h"
 #include "race/sun_glare.h"
 #include "race/replay_post.h"
+#include "race/replay_scrub.h"
+#include "app/replay_scrubber.h"
+#include "app/replay_timeline.h"
 #include "race/sun_disc.h"
 #include "race/results.h"
 #include "race/pause_menu.h"
@@ -74,6 +85,9 @@
 #include "race/leaves.h"
 #include "race/sparks.h"
 #include "race/tyre_smoke.h"
+#include "race/volumetric_spray.h"
+#include "race/weather.h"
+#include "render/video_settings.h"
 #include "race/wet_road.h"
 #include "race/road_shade.h"
 #include "race/replay.h"
@@ -104,16 +118,6 @@
 namespace gt3r::race_screen {
 
 using namespace race;
-
-// GT3 keeps each player's last change-view choice for the next race (the options object,
-// written every frame by the camera manager); a new game starts in the in-car view. Ours: a
-// custom camera by its id (race/custom_cameras.h).
-struct LastView {
-    race::CameraMode mode = race::CameraMode::Bumper;
-    bool mirror = true;
-    int custom = 0;
-};
-extern LastView g_last_view[2];
 
 // The menus' logical keys from a pad (menus §2): confirm = Circle or Cross,
 // cancel = Triangle or Square, the left stick doubles the D-pad.
@@ -146,6 +150,10 @@ struct DebugPreset {
     double pause_at = 0, skip_at = 0; // screenshots: the pause window / a Next song at this race time (s)
     int pod_prompt = 0;               // screenshots: a pod race's stop prompt held on screen (16 or 17: messages 0x10 / 0x11)
     std::string replay; // file to watch ("last" = newest)
+    // Screenshots (scrub=<frame>:<action>/...): replay scrubbing at those display frames of the replay; actions pause,
+    // play, speed (the next speed), seek<step> (a seek to that step), touch (the timeline's touch layout).
+    std::string scrub;
+    bool export_video = false; // tests (export=1): a replay's video export recorded at once, with [video_export]'s choices
     std::string event;  // race against the event's opponents (e.g. AEAT0001)
     bool two_player = false; // 2P battle (split screen, pad 2)
     bool quick = false;      // after warp: open the post-race quick menu (if finished)
@@ -174,6 +182,9 @@ struct DebugPreset {
     int rcam = -1;           // replays (screenshots): this camera mode instead of the replay cameras (2: in-car)
     float lcursor = -1;      // the Analyzer (screenshots): its cursor at this distance (m); lpanel=1: EXPRESSION open
     float oyaw = 0.6f, opitch = 0.25f, odist = 7.0f;
+    // The device test's scene (section=1, app/device_test.cpp): after warp= the race runs on, its section measured and
+    // played again and again (RaceScreen::note_section_step).
+    bool section = false;
 };
 
 // The GT3R_RACE debug preset (have = false when the variable is not set).
@@ -222,6 +233,10 @@ struct BrakeLamps {
 struct MenuLaunch {
     menu::flow::GameRequest request;
 };
+struct SuspendedLaunch {
+    menu::flow::GameRequest request;
+    race::suspend::RestoredCheckpoint restored;
+};
 
 // The speedometer's top speed estimate for a car (presentation §D1; 0 without gears).
 float hud_top_speed_kmh(const CarSetup& c);
@@ -229,15 +244,18 @@ float hud_top_speed_kmh(const CarSetup& c);
 class RaceScreen : public Screen {
 public:
     RaceScreen() : preset_(read_preset()) {}
-    explicit RaceScreen(MenuLaunch l);
+    explicit RaceScreen(MenuLaunch l, bool debug_preset = true);
+    explicit RaceScreen(SuspendedLaunch l);
     // Online battle (docs/dev/ONLINE.md): the session's race; leaving returns to the lobby.
     explicit RaceScreen(const OnlineLaunch& l);
     // Settings -> Cameras: the camera editor over the request's race (screen_race_camera_editor.cpp).
     RaceScreen(MenuLaunch l, CustomCamera edit, bool is_new);
     ~RaceScreen() override;
+    void set_benchmark(BenchmarkSession* b) { benchmark_ = b; }
 
     void update(App& app, double dt) override;
     void on_event(App& app, const SDL_Event& e) override;
+    void video_settings_changed(App& app) override; // (the device test: car reflections and car detail)
     // Phones: driving touch controls while racing, menu controls otherwise.
     TouchLayout touch_layout() const override;
     TouchSwitches touch_switches() const override; // the ghost's button while the run has a ghost
@@ -248,6 +266,9 @@ public:
     void render(App& app, Ui& ui) override;
     bool clickable(float x, float y) const override { return editor_ && editor_->clickable(x, y); }
     bool presence(App& app, PresenceText& t) override; // screen_race_presence.cpp
+    // The kind of run for the Discord status and the recent events ("GT Mode race", "License test B-1", "Watching a
+    // replay"); empty for the title demo. `watching`: a run only watched. (screen_race_presence.cpp)
+    std::string run_label(bool* watching = nullptr) const;
 
 private:
     // ===== Types =====
@@ -276,11 +297,36 @@ private:
     // the "still loading" square after 3 s; black when no menu frame was handed over.
     void render_loading(App& app, Ui& ui);
     void toast(std::string s);
+    bool suspend_capture_eligible() const;
+    void suspend_race(App& app);
+    void keep_suspended();
+    void suspend_for_background(App& app);
+    struct SuspendWriteOutcome {
+        bool written = false;
+        std::string problem; // why not, for the player ("": no more to say)
+        size_t bytes = 0;
+        u64 generation = 0;
+        double encode_ms = 0;
+        double write_ms = 0;
+    };
+    // Shared by the pause menu's save and the quiet one as a phone puts the game in the background. The caller checks
+    // suspend_capture_eligible() first.
+    SuspendWriteOutcome write_suspend_checkpoint(App& app, race::suspend::SaveKind kind);
+    race::suspend::SuspendSaves suspend_saves() const;
+    void end_suspended_run();
+    u64 run_id_ = 0;              // this run in its suspended saves (0: it has none)
+    bool suspend_confirm_ = false; // the pause list asks before replacing another suspended race
+    bool suspend_from_window_ = false; // asked from GT3's window, not from the list
+    bool no_result_ = false;      // a resumed Quick race: no menu under it takes a result
+    bool suspend_writing_ = false;
+    suspend_ux::BackgroundSuspendEpisode bg_suspend_episode_;
     void log_perf(bool force);
 
     // Launching (screen_race_launch.cpp)
     void resolve_online();
     void resolve_launch();
+    void resolve_suspended_launch();
+    void restore_suspended_shell(const race::suspend::RestoredCheckpoint& box);
 
     // Run setup (screen_race_setup.cpp)
     void start(App& app, const Replay* replay = nullptr);
@@ -319,6 +365,12 @@ private:
         ByteSpan wheel_span() const { return wheel ? ByteSpan(*wheel) : ByteSpan{}; }
     };
     ShowroomFiles read_showroom(App& app, const std::string& model, const std::string& wheel) const;
+    // A mod car's own rear rim (CarBodyMod::wheel_rear, when it is not the front's): its wheel/<label> and, with
+    // showroom wheels, menu/wheel/<label>, into the body mod (rear_rim, rear_menu_rim).
+    void read_rear_rims(App& app, CarBodyMod& bm) const;
+    // The turning rims (CarBodyMod::rim_blur) of the mod wheels the body mod's axles wear (bm.wheel, bm.wheel_rear;
+    // the caller has put a fitted wheel there): their [wheel] race_blur files.
+    void read_turning_rims(App& app, CarBodyMod& bm) const;
     // A car model's spark points (GTCI +0x58 / +0x5C of read_car's model): ExactFieldOptions::spark_points. Kept by folder
     // and model (every restart builds the race again).
     std::vector<sim::exact::SparkPoint> car_spark_points(App& app, const std::string& model) const;
@@ -377,6 +429,7 @@ private:
     void update_dirt(double dt);
     void update_pylons(double dt);
     void update_smoke(double dt);
+    void update_weather_sound(App& app);
 
 #if GT3R_XR
     // VR headsets (screen_race_vr.cpp): while driving, the race in stereo from the head pose,
@@ -445,7 +498,6 @@ private:
     // The Analyzer's REPLAY: the logger display (Hud::draw_logger) over track A's car, and on Gran Turismo 3 track B's.
     void draw_logger_display(App& app, Ui& ui);
     float logger_pedals_[2][2] = {{-1, -1}, {-1, -1}}; // each track's car's throttle / brake a frame ago
-    float sun_visibility(const render::Vec3& eye, float fovy, float rect_h);
     bool split_horizontal(App& app) const;
     static sim::Vec3 cam_right(const CameraRig& c);
     static sim::Vec3 cam_forward(const CameraRig& c);
@@ -470,8 +522,15 @@ private:
     };
     GlowCars glow_cars(bool player, bool second, int hidden_opponent) const;
     bool has_glows() const { return lamps_.count() > 0 || car_lamps_.active(); }
+    // Whether a view needs its cars for the ray tests: the glows', the sun's.
+    bool needs_glow_cars() const { return has_glows() || sun_.params().enabled; }
+    // The ray tests' histories (OcclusionHistory): the flat views' (player 1, player 2) and the VR eyes'.
+    OcclusionHistory occlusion_[2], vr_occlusion_[2];
     // The glows' ray test: the course's scenery and the bodies of `cars`.
     bool glow_blocked(const GlowCars& cars, const render::Vec3& a, const render::Vec3& b) const;
+    // How much of the sun a view sees (SunParams::visibility): the course and the bodies of `cars`
+    // hide it, smoothed over the view's `hist` (begun this frame).
+    float sun_visibility(const render::Vec3& eye, float fovy, const GlowCars& cars, OcclusionHistory& hist) const;
     static sim::Vec3 to_sim(const render::Vec3& v) { return {v.x, v.y, v.z}; }
     FieldLap field_lap2() const { return field_ && field_->has_second() ? field_->second_laps() : FieldLap{}; }
 
@@ -612,78 +671,43 @@ private:
         race::PhotoSample sample;
     };
     PhotoRender photo_render();
-    // Video export (screen_race_export.cpp): first its setup menu (the replay paused), then the
-    // replay again from its start, a frame every ticks_per_frame ticks, each built from `samples`
-    // renders across the shutter angle, encoded to an MP4 (Windows, Android, macOS) or written as PNG streams.
-    struct ExportSettings {
-        bool mp4 = true;     // an MP4 (Mp4Writer::available), else PNG frames
-        int fps = 30;        // 30 or 60
-        int height = 1080;   // 480, 720, 1080 or 2160
-        bool wide = true;    // 16:9 (else 4:3)
-        int shutter = 180;   // degrees: 0, 45, 90, 180, 270 or 360
-        int samples = 16;    // renders a frame: 16, 32 or 64
-        int reflections = 4; // the car's reflection map built this many times a frame: 4, 8 or 16
-        bool sound = true;   // a sound track (the MP4's AAC, or audio.wav beside PNG frames)
-        bool music = true;   // the race music in it (else the effects alone)
-        bool use_mp4() const { return mp4 && Mp4Writer::available(); }
-        int width() const;   // the height at the aspect, even
+    // Video export (screen_race_export.cpp, the shared app/video_export.h): first its setup panel (the replay paused), then
+    // the replay again from its start, a tick at a time, each frame of the video built from its renders across the shutter.
+    std::unique_ptr<VideoExportSetup> export_setup_; // the setup panel open
+    // The game's side of the panel and the recording (VideoExportHost): the pause screen's song panel, the toasts, the config.
+    struct ExportHost final : VideoExportHost {
+        RaceScreen& r;
+        App& app;
+        ExportHost(RaceScreen& r, App& app) : r(r), app(app) {}
+        UiRect draw_song(Ui& ui, float y) override;
+        void skip_song(int dir) override { r.skip_song(app, dir); }
+        void notice(const std::string& text) override { r.toast(text); }
+        void settings_changed(const VideoExportSettings& s) override;
     };
-    ExportSettings export_settings_;
-    bool export_settings_loaded_ = false;
-    std::optional<int> export_setup_; // the setup menu open: its row
-    // Output, Frame rate, Size, Aspect, Shutter angle, Samples, Reflections, Sound, Music, Record,
-    // Back.
-    enum ExportRow : int {
-        kRowOutput, kRowFps, kRowSize, kRowAspect, kRowShutter, kRowSamples, kRowReflections, kRowSound, kRowMusic,
-        kRowRecord, kRowBack
-    };
-    static constexpr int kExportSetupRows = 11;
+    static VideoExportSettings export_defaults();
     void open_export_setup(App& app);
     void update_export_setup(App& app, double dt);
-    bool export_setup_pointer(App& app);
-    void step_export_setting(App& app, int row, int dir);
     void render_export_setup(Ui& ui);
-    struct VideoExport {
-        PngStreamWriter writer; // PNG frames into dir
-        Mp4Writer mp4;          // or an MP4 at file (mp4.path())
-        bool use_mp4 = false;
-        std::string dir;        // PNG frames' folder
-        u32 total = 0, done = 0; // frames: the replay's ticks over ticks_per_frame, and those written
-        double fps = 60;
-        int ticks_per_frame = 1;
-        float shutter_ticks = 0.5f; // how long the shutter is open, in ticks
-        int shutter_deg = 180;
-        int samples = 16;           // renders a frame (ExportSettings::samples)
-        int reflections = 4;        // reflection maps a frame (ExportSettings::reflections)
-        bool cube_ok = false;       // the reflection map built for this group of renders
-        bool sound = false, music = false;
-        WavWriter wav;              // the sound beside PNG frames
-        u64 ticks = 0;              // replay ticks stepped (each one's sound captured)
-        u64 start_ns = 0;
-        int width = 0, height = 0;  // the frames' size (ExportSettings)
-        bool advance = false; // the frame is built: the replay steps ticks_per_frame ticks before the next
-        int batch = 1;        // renders an app frame (export_batch)
-        u64 last_frame_ns = 0;
-        bool failed = false;
-        CameraRig::Pose prev, pose; // the camera at the last frame and at this one
-        sim::VehicleState state;    // the player's car as drawn (put back after each render)
+    struct ExportRun {
+        VideoExport run;
+        VideoExport::Render render;  // the render being drawn (begin_export_render .. end_export_render)
+        CameraRig::Pose prev, pose;  // the camera at the tick before the last one stepped and at that one
+        sim::VehicleState state;     // the player's car as drawn (put back after each render)
+        bool cube_ok = false;        // the reflection map built for this group of renders
     };
-    std::unique_ptr<VideoExport> export_;
+    std::unique_ptr<ExportRun> export_;
     void start_video_export(App& app);
-    void finish_video_export(App& app, bool cancelled);
-    bool update_export(App& app); // true: the replay steps ticks_per_frame ticks this frame
-    // One replay tick of the export (update() steps a frame's ticks one at a time) and its sound.
+    void finish_video_export(App& app, bool stopped);
+    bool update_export(App& app); // false: the export ended (or none)
+    // One replay tick of the export (update() steps its ticks one at a time).
     double export_tick_dt() const { return step_.step() * (1.0 + 1e-6); }
-    void export_tick_sound(App& app);
-    PhotoRender export_render();
-    // How many of the frame's renders this app frame draws: doubled while app frames take under
-    // kExportFrameMs, halved past twice that, from 1 to the samples.
-    static constexpr double kExportFrameMs = 40;
-    int export_batch();
+    // The export's next render this app frame (none: the frame's renders drawn; VideoExport::next), and after drawing it its
+    // bookkeeping: the frame's picture read back and written at its end, the GPU waited for every few renders.
+    std::optional<PhotoRender> export_render();
+    void export_drawn(App& app);
     void begin_export_render(const race::PhotoSample& sample);
-    // The car's reflection map for this render (render()): built at the first render of each of
-    // the frame's `reflections` groups, at the middle of the group's share of the shutter, and
-    // kept for the group's other renders. True with a map.
+    // The car's reflection map for this render (render()): built where the export's render asks (VideoExport::Render::env,
+    // at its env_t), else kept. True with a map.
     bool export_env_cube();
     // The replay's lens for an accumulation render (the video export's, Super Sampled PS2's).
     void apply_replay_lens(const race::PhotoSample& sample);
@@ -745,7 +769,7 @@ private:
     void end_ss_render();
     bool ss_env_cube();
     void end_export_render();
-    void render_export(Ui& ui);
+    void render_export(App& app, Ui& ui);
     // A photo render's time (PhotoHistory's ticks): the cars there and the camera by the mode;
     // end_photo_render puts the paused moment back.
     void begin_photo_render(const race::PhotoSample& sample);
@@ -767,6 +791,8 @@ private:
     // changed the menu (the caller's update stops there).
     bool menu_pointer(App& app);
     void online_pause_note(Ui& ui);
+    // An online race: the names over the cars in the view drawn into `rect`, and the list of the players.
+    void draw_online_field(Ui& ui, const SDL_FRect& rect);
     void render_pause(Ui& ui);
 
     // Results (screen_race_results.cpp)
@@ -828,6 +854,26 @@ private:
     // The followed car and its battle partner (presentation §G3): the pad (Up / Down, Cross; view
     // mode 1's cut buttons), TARGET, then the camera's aim (screen_race_replay.cpp).
     void replay_pad(const MenuInput& m);
+    // Replay scrubbing (screen_race_replay.cpp, race/replay_scrub.h): keyframes hold the race and this screen's per-step
+    // state; a seek puts the nearest back and runs tick() on to its target, a share each display frame.
+    struct ScrubState;
+    struct ReplayKeyframe {
+        std::shared_ptr<const race::ExactFieldSnapshot> field;
+        std::shared_ptr<const ScrubState> screen;
+    };
+    bool scrub_possible() const; // a replay that can be scrubbed (keyframes are kept)
+    bool scrub_allowed() const;  // ... and its controls work now
+    void capture_replay_keyframe();
+    void restore_replay_keyframe(App& app, const ReplayKeyframe& k);
+    std::shared_ptr<const ScrubState> scrub_state() const;
+    void set_scrub_state(const ScrubState& s);
+    u32 replay_frame() const;
+    void request_seek(u32 target_tick);
+    void land_seek(App& app);
+    void scrub_quiet(App& app);
+    // Returns true when the frame belongs to the scrubbing (paused, or a seek running): the race does not advance.
+    bool update_replay_scrub(App& app, const MenuInput& m, double dt);
+    void render_replay_scrub(Ui& ui);
     void begin_replay_focus();
     void update_replay_focus(double dt);
     void step_replay_focus();
@@ -858,12 +904,13 @@ private:
     void pause_exit();
     void exit_as_finish(double overlay_delay);
     // The race-exit transition over the frame on screen; `then` runs at its end.
-    enum class ExitThen { RunEnd, Menu };
+    enum class ExitThen { RunEnd, Menu, Suspend };
     void begin_exit_transition(ExitThen then);
     void after_run(App& app);        // the live run's transition is over
     void solo_run_ghost();           // the best run and the ghost after a live solo run
     void start_auto_replay(App& app); // the run's replay, by itself
     void return_to_menu(App& app);   // a replay's (or the quick menu's demonstration's) transition is over
+    void leave_after_suspend(App& app);
     // The quick menu's backdrop (race::menu_backdrop): the race in play mode 2, the licence
     // preview box, or nothing.
     void start_menu_backdrop(bool before_run);
@@ -931,6 +978,7 @@ private:
 
     DebugPreset preset_;
     MenuLaunch launch_;
+    BenchmarkSession* benchmark_ = nullptr;
     // The same car for the exact core (its equipment: the label with the parts and settings or tyres it came with), and
     // player 2's; unset: the car entry's label.
     std::optional<ExactCarSource> launch_source_, launch_source2_;
@@ -964,9 +1012,6 @@ private:
     void load_opponent_cars(App& app, const RaceField& f);
     void build_player_visual(App& app, const std::string& model, ByteSpan car_file);
     void load_player_engines(App& app, bool force = false);
-    // Photo mode's cars (screen_race_photo.cpp): every car at full detail while it is open, then
-    // the detail as set again.
-    void photo_car_models(bool on);
     // The rig's car: its bonnet-camera mounts (race/hood_camera.h) and its camera points (the
     // in-car eye, the chase point: CameraRig::set_car_mounts), from the car the camera is on:
     // bound when the car visual behind camera_ / camera2_ changes (player 2, a replay's or the
@@ -977,6 +1022,7 @@ private:
     bool exact_solo() const { return solo_field_ != nullptr; }
     RaceField* exact_field() const { return field_ ? field_.get() : solo_field_.get(); }
     std::string solo_event_;     // the solo run's event (the licence test's, the machine test's, the time attack's)
+    std::optional<race::suspend::RestoredCheckpoint> suspended_; // validated cold resume until installed once
     // The visit's session best (race info + 0x8AC: the sector times and the lap, ms), carried from run to run.
     std::array<u32, 5> exact_session_{0x157529FF, 0x157529FF, 0x157529FF, 0x157529FF, 0x157529FF};
     // The visit's free run recorders (its best lap and the ghost's playback), carried from run to run (ExactFieldOptions::free_run).
@@ -1047,6 +1093,13 @@ private:
     const WheelView* wheel_view_ = nullptr;
     mutable std::deque<WheelTrack> wheel_tracks_;
     WheelTrack ghost_wheel_track_;
+    // The device test's scene (DebugPreset::section): the race's steps since warp=, this frame's and their time, and the
+    // race and the picture as its section started.
+    int section_place_ = 0;
+    struct SectionStart;
+    std::shared_ptr<const SectionStart> section_start_;
+    void note_section_step();     // after each step: keeps the section's start
+    void back_to_section_start(); // the race and the picture as they were there
     bool env_cube_on_ = true; // [video] car_reflections
     // [video] car_reflections = half (the Xbox's default): half the map's six faces a frame,
     // alternately, the whole map when the car jumped (a new race, a replay's cut back). Saves
@@ -1056,7 +1109,17 @@ private:
     sim::Vec3 env_last_pos_{};
     bool env_have_last_ = false;
     bool shadows_on_ = true;  // [video] car_shadows
-    bool full_car_detail_ = false; // [video] full_car_detail (CarVisual::set_full_detail)
+    // The cars' models in the view being collected (plan_detail, collect_items): more than the game's by the frame rate, or
+    // every car's nearest one. A car's index in the plan is its car_look slot.
+    void plan_detail(const render::Vec3& eye, bool player, bool second, ItemsView view);
+    size_t own_slot(int seat) const;
+    void set_car_lod(CarLook& look, size_t slot, ItemsView view, int seat) const;
+    bool licence_view_ = false; // collect_items: the licence menu's box
+    bool menu_view_ = false;    // collect_items: the race behind a menu (the licence menu's box too)
+    render::CarDetail car_detail_ = render::CarDetail::Original; // [video] car_detail
+    bool per_pixel_reflections_ = false; // [video] car_reflection_method with the GPU's stencil (App::per_pixel_reflections)
+    bool all_nearest_ = false;
+    render::DetailPlan detail_plan_;
     bool showroom_wheels_ = false; // [video] showroom_wheels (read_showroom)
     bool view_logged_ = false;     // the race's 3D view size and display settings are in the log (render_drive)
     std::vector<render::DrawItem> env_items_;
@@ -1146,6 +1209,51 @@ private:
     bool replay_look_ = false;
     bool vignette_ = true;   // [video] replay_vignette = off (default on): no replay vignette
     bool trail_ = true;      // [video] replay_trail = off (default on): no trail in replay view mode 1
+    // The optional rendering passes (race/cinema_scene.h): the player's settings for them, read as the race starts.
+    // passes_frame_: what the main view draws with this frame (decided before its items, which it changes); none until
+    // the GPU has their pipelines (App::prepare_rendering_passes), and none in a split screen, a headset or a picture
+    // made of several renders (photo mode's shutter, the video export, Super Sampled PS2).
+    race::RenderingPasses passes_;
+    struct PassesFrame {
+        bool on = false;    // any tier
+        bool cars = false;  // the cars' items marked for the passes (tiers 2 to 4)
+        bool shadow_maps = false; // the car shadow maps stand in for the cars' thrown shadows
+        bool full = false;  // tiers 2 and 3 (lights, materials, shadows, ambient occlusion, motion blur)
+        bool spray = false; // tier4: the volumetric spray in place of the tyre smoke puffs
+        bool night = false; // race::night_course
+    } passes_frame_;
+    std::vector<render::Mat4> prev_body_; // each car's body frame when last drawn, by slot (CarLook::slot)
+    std::vector<u64> prev_body_frame_;    // ... and the frame it was (frame_serial_; 0: none)
+    VolumetricSpray vol_spray_;           // tier4's input, stepped with the tyre smoke (update_smoke)
+    bool vol_spray_active_ = false;
+    // A mod course's weather (race/weather.h): what [weather] asks for, at [video] weather_effects' level. weather_t_
+    // is the run's clock for it (its ticks from the run's start: the same in the replay), weather_heard_t_ where the
+    // thunder has been played to; the cameras' last places and velocities by seat, for the streaks' slant.
+    course::CourseWeather weather_;
+    render::WeatherEffects weather_level_ = render::WeatherEffects::Off;
+    race::LightningSchedule lightning_;
+    race::Rain rain_;
+    race::WeatherSound weather_sound_;
+    double weather_t_ = 0, weather_heard_t_ = 0;
+    struct WeatherEye {
+        render::Vec3 eye, velocity;
+        u64 frame = 0;
+    } weather_eye_[2];
+    bool weather_on() const { return weather_level_ != render::WeatherEffects::Off && weather_.any(); }
+    float weather_flash();
+    void add_rain(const render::Vec3& eye, const render::Vec3& right, const TyreSmoke::View& v, int seat);
+    render::CinemaFluidFrame fluid_frame_;
+    std::vector<render::CinemaLight> cinema_lights_; // tier3's lights this frame
+    std::vector<LampGlows::WorldLamp> world_lamps_;  // the course's lamps (collected on first use)
+    bool world_lamps_ready_ = false;
+    std::vector<std::pair<float, size_t>> near_lamps_;
+    // Decides passes_frame_ for the main view (render_drive), and after its items fills `o.cinema`.
+    void decide_passes(App& app, bool flat_view);
+    // `focus`: the followed car's position (the shadow maps' and the spray grid's centre). `own_car`: the player's car
+    // drawn; `hidden_opponent`: the opponent the camera rides (-1: none).
+    void apply_passes(render::DrawOptions& o, const render::Vec3& focus, bool on_board, bool own_car, int hidden_opponent);
+    // A car's items [first, end) on `slot` for the passes (race::mark_car_items), with its body frame the frame before.
+    void mark_car(size_t slot, size_t first, size_t end, const render::Mat4& body);
     LampGlows lamps_;
     // The passes between the 3D scene and the grade, and the replay vignette (presentation §L6):
     // the heat haze lenses (stepped every 60 Hz tick), and this frame's batches for View3D.
@@ -1177,6 +1285,10 @@ private:
     std::vector<u32> practice_best_;
     std::vector<int> practice_grid_;
     std::vector<u32> practice_entry_best_; // each entry's best lap so far (entry + 0x11D8), the next practice's start
+    // Ours (Expert mode > Shuffle grid): the attempt's drawn grid seed (race::FieldConfig::shuffle_seed) — one draw per
+    // attempt, shared by its field builds (the pre-race entry list shows the draw the race start uses); drawn at the
+    // attempt's first build, dropped where a new attempt begins (entering the race; a RETRY after a finished run).
+    std::optional<u32> shuffle_grid_seed_;
     static constexpr int kNoPoleCar = -100;
     // Gran Turismo Concept's pod races (concept §9.2): the event is one (its test kind is 5); the display's three
     // notes at the start of a live one-player run (once a run); a player's car's stop prompt now (player 0 / 1: 0 none,
@@ -1270,6 +1382,17 @@ private:
     render::Mat4 photo_shear_;               // the photo render's lens shear (race::PhotoLens), identity else
     bool photo_fast_ = false;         // L3's faster move
     bool photo_triangle_rolled_ = false; // Triangle held this time rolled (so its release is no back)
+    // Replay scrubbing (app/replay_scrubber.h: the transport, the scrub controls, the seek, the timeline; race/replay_scrub.h).
+    ReplayScrubber scrubber_;
+    race::KeyframeStore<ReplayKeyframe> keyframes_;
+    PointerInput scrub_pointer_;
+#if defined(SDL_PLATFORM_ANDROID) || defined(SDL_PLATFORM_IOS)
+    static constexpr size_t kReplayKeyframeBytes = size_t(64) << 20; // the keyframes' memory at most (phones)
+#else
+    static constexpr size_t kReplayKeyframeBytes = size_t(192) << 20; // the keyframes' memory at most
+#endif
+    bool seeking_ = false;     // tick() runs a seek's steps (no sounds)
+    bool scrub_muted_ = false; // the car sounds were stopped for the scrubbing (paused, seeking, not 1x)
     std::optional<float> photo_focus_; // the focus set at the crosshair (m)
     static constexpr double kFocusHold = 0.5;      // s Square / the crosshair is held before it focuses
     static constexpr int kFocusFlashes = 3;        // the focus point's red flashes once focused
@@ -1294,6 +1417,11 @@ private:
     std::vector<PaintEntry> drawn_paint_entries_;
     std::vector<int> drawn_paints_;
     u32 drawn_paint_seed_ = GameRandom::kBootSeed;
+    // The paints actually used for the current build's visuals, player first and then opponents. Unlike
+    // drawn_paints_, this is post custom-paint resolution and is what a suspend checkpoint's GPNT rows describe.
+    std::vector<int> visible_paints_;
+    // Validated GPNT rows of a cold-resumed checkpoint in the same screen order, before the first shell is built.
+    std::optional<std::vector<int>> restored_visible_paints_;
     SDL_FRect frame_rect_{0, 0, 0, 0}; // the 3D frame's rectangle last drawn (UI units)
 
     CarSetup car_;
@@ -1316,6 +1444,7 @@ private:
         std::vector<int> player;     // opponent index -> player id (a CPU car's: net::kCpuId + k)
         std::vector<int> paint;      // opponent index -> paint
         std::vector<std::string> names;
+        std::string my_name;         // ours in the session, kept when the connection goes
         std::vector<std::string> wheel; // opponent index -> the wheel its car wears (a garage car's fitted one), "" = its own
         // The host's CPU cars (docs/dev/ONLINE.md "CPU cars"), by opponent index: a CPU car, and one this machine runs (we
         // host it); our CPU cars' state ticks and whether their finishes went out.
@@ -1364,6 +1493,8 @@ private:
     double flying_go_t_ = -1;   // race_time_ of the flying start's signal (< 0: not yet)
     CarColors colors_;
     ControlMapper controls2_;
+    HShifter shifter2_;
+    PadState shifted2_; // player 2's race pad as the H-pattern shifter's gates change it (the race reads it in the step)
     CameraRig camera2_;
     RumbleModel rumble2_;
     EngineSound engine2_;
@@ -1383,20 +1514,25 @@ private:
     u16 pad2_prev_ = 0;
     std::string race_event_;
     std::vector<std::string> race_opponents_;
-    // Quick race's custom race (GameRequest::opponent_paints / opponent_skills / no_rubber_band / laps / player_slot); a
-    // replay's paints; a championship's field after its first round (its paints).
+    // Quick race's custom race (GameRequest::opponent_paints / opponent_skills / opponent_tires / no_rubber_band / laps /
+    // player_slot); a replay's paints; a championship's field after its first round (its paints).
     std::vector<int> race_opponent_paints_;
     std::vector<u32> race_opponent_color_ids_; // opponents drawn here from a pool: each entry's paint (race::pool_color_id)
     std::vector<std::string> race_opponent_skills_;
+    std::vector<int> race_opponent_tires_;
     bool race_no_rubber_band_ = false;
     bool race_grid_by_power_ = false; // GameRequest::grid_by_power
     bool race_listed_grid_ = false;   // GameRequest::listed_grid
+    // A mod event race's point-to-point section (data::ModEventRace::section; fractions of the lap), single races only.
+    bool race_section_ = false;
+    float race_section_start_ = 0, race_section_finish_ = 0;
     int race_chosen_laps_ = 0, race_player_slot_ = -1;
     bool race_big_field_ = false; // GameRequest::big_field
     // A field of ours (Quick race's custom race, a mod event: data::kModEventPrefix), as big as the player or the mod made it, up
     // to sim::exact::kMaxCars cars, the grid past the course's made (FieldConfig::made_grid).
     bool own_field() const { return race_big_field_ || (!race_event_.empty() && race_event_[0] == data::kModEventPrefix); }
     bool field_grid_by_power_ = false; // the field's rules (recorded in replays)
+    bool field_made_grid_ = false;     // the field's FieldConfig::made_grid, which its free practice runs with too
     ReplayBattle battle_; // 2P battle: the field's set-up (recorded in replays)
     int race_laps_ = 0;
     bool rolling_ = false;   // rolling start (GT endurance)
@@ -1446,6 +1582,7 @@ private:
     EventStart tt_start_;    // time trial / licence event start (flying start when initial speed > 0)
     double time_limit_ = 0;  // time-limited race (s), 0 = laps
     bool finished_ = false;
+    bool end_recorded_ = false; // the run's end is a recent event (base/flight_recorder.h) once
     int finish_position_ = 0;
     std::unique_ptr<CourseScene> course_scene_;
     // The course's animations (CourseScene: CLUT animations and moving nodes; the wet road's and
@@ -1484,6 +1621,7 @@ private:
     sim::VehicleState prev_, render_state_;
     sim::ControlInputs last_in_;
     ControlMapper controls_;
+    HShifter shifter_; // the H-pattern shifter's gates on the race pad (race/h_shifter.h)
     RumbleModel rumble_;
     CameraRig camera_;
     Hud hud_;
@@ -1501,7 +1639,7 @@ private:
     Replay replay_;
     ReplayPlayer player_;
     bool replaying_ = false;
-    CameraMode drive_camera_ = CameraMode::Bumper; // GT3 starts every race in the in-car view
+    CameraMode drive_camera_ = CameraMode::Bumper; // the driver's view to return to after a replay
     // The original's ghosts (presentation §G11). The whole-run ghost (licence tests, time trials, machine tests) is a
     // car of the race (ExactFieldOptions::ghost): its run's record and time; the session's best run (the last run that set
     // the session record; a free run: the run that drove its best lap): its time and recording (what SAVE GHOST writes),
@@ -1540,6 +1678,17 @@ private:
     double race_time_ = 0, clock_ = 0, frame_ms_ = 0;
     Uint64 last_counter_ = 0;
     Perf perf_;
+    // The frame's 3D picture by parts (ms, summed over the "Race perf" line's window): the cars'
+    // reflection map, the wet road's buffer, the glare and lamp glows (their rays).
+    struct PerfParts {
+        double env = 0, road = 0, glows = 0, clip = 0;
+        int frames = 0;
+    } perf_parts_;
+    // The wet road's buffer redrawn every other frame (the Xbox and the Switch; 64 x 128 texels, blurred),
+    // the last one kept while the camera moves on without a cut.
+    SDL_GPUTexture* wet_last_ = nullptr;
+    const void* wet_last_view_ = nullptr;
+    render::Vec3 wet_last_eye_{}, wet_last_fwd_{};
 };
 
 } // namespace gt3r::race_screen

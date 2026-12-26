@@ -422,6 +422,56 @@ TEST(touch_reverse_button) {
     CHECK(ini.get("touch", "drive.reverse") == std::optional<std::string>("hidden"));
 }
 
+// Look back: L1 held (race::look_back_held) on its own button in the top row, right of the camera (left of the song
+// buttons' places at the largest sizes), its touch area clear of every other control's (the song buttons, the ghost and
+// the racing line shown too). Player 1's race pad gets it in either race layout, and the race looks back while it is held.
+TEST(touch_look_back_button) {
+    TouchControls t = driving();
+    t.note_touch();
+    const Widget look = *find_widget(t, Widget::Kind::Button, PadButton::L1);
+    const Widget cam = *find_widget(t, Widget::Kind::Button, PadButton::R1);
+    CHECK(std::string_view(look.key) == "drive.look" && !look.hidden);
+    CHECK(look.y == cam.y && look.x - look.w * 1.2f > cam.x + cam.w * 1.2f);
+    for (float size : {0.6f, 1.0f, 1.4f, 1.6f}) { // inside the screen and clear of every other control's touch area
+        TouchConfig cfg;
+        cfg.size = size;
+        cfg.set_placement("drive.music", TouchPlacement::parse("shown"));
+        TouchControls z = driving(cfg);
+        z.set_switches({.ghost = true, .line = true});
+        const Widget lz = *find_widget(z, Widget::Kind::Button, PadButton::L1);
+        const float hr = lz.w * 1.2f;
+        CHECK(lz.y - lz.w >= 0 && lz.x + lz.w <= 640);
+        for (const Widget& w : z.widgets()) {
+            if (w.kind == Widget::Kind::Steering || w.button == PadButton::L1) continue;
+            if (w.shape == Widget::Shape::Circle) CHECK(std::hypot(w.x - lz.x, w.y - lz.y) > hr + w.w * 1.2f);
+            else CHECK(lz.y + hr < w.y || lz.x + hr < w.x || lz.x - hr > w.x + w.w);
+        }
+    }
+    CHECK(t.finger_down(1, look.x, look.y, 1.0f));
+    t.update(0.016, 0);
+    CHECK(t.pad().down(PadButton::L1) && t.pad().buttons == (1u << unsigned(PadButton::L1)));
+    for (const char* layout : {"modern", "gt3"}) {
+        InputManager input;
+        input.set_race_layout(0, layout);
+        input.set_overlay(0, t.pad());
+        input.update(0.016);
+        CHECK(race::look_back_held(input.race_pad(0), input.race_uses_menu_pad(0)));
+    }
+    t.finger_up(1);
+    t.update(0.016, 0);
+    CHECK(t.pad().buttons == 0);
+
+    // A layout key of its own: hidden in the editor, it takes no touches.
+    TouchConfig cfg = TouchConfig::load(IniDocument::parse("[touch]\ndrive.look = hidden\n"));
+    CHECK(cfg.hidden("drive.look"));
+    TouchControls h = driving(cfg);
+    h.note_touch();
+    CHECK(find_widget(h, Widget::Kind::Button, PadButton::L1)->hidden);
+    h.finger_down(2, look.x, look.y, 1.0f);
+    h.update(0.016, 0);
+    CHECK(!h.pad().down(PadButton::L1));
+}
+
 TEST(touch_drag_steering_and_multitouch) {
     TouchConfig cfg;
     cfg.steering = TouchConfig::Steering::Drag;
@@ -910,6 +960,8 @@ TEST(input_auto_prefers_a_wheel) {
     CHECK(pick_auto_device({R::Gamepad, R::Gamepad}) == 0);
     CHECK(pick_auto_device({R::Other}) == 0); // nothing better: still a controller
     CHECK(pick_auto_device({}) == -1);
+    CHECK(pick_auto_device({R::Gamepad, R::Gamepad}, 1) == 1); // the player's own pad, back after it dropped out
+    CHECK(pick_auto_device({R::Wheel, R::Gamepad}, 1) == 0); // a wheel still takes over
     CHECK(device_kind_preset(DeviceKind::Pad) == pad_preset() && device_kind_preset(DeviceKind::Wheel) == "wheel" &&
           device_kind_preset(DeviceKind::Keyboard) == "keyboard");
     // The kind: only a wheel SDL knows (or the 0.3 wheel the player named) gets the wheel layout;
@@ -1406,6 +1458,51 @@ TEST(input_wheel_adopts_joystick_sets) {
     set_up.load(IniDocument::parse(std::string(joystick) + "[player1.wheel.race]\nLX = joy.axis3\n"), "player1");
     set_up.adopt_joystick_sets();
     CHECK(line(set_up.set(DeviceKind::Wheel, true, BindingSet::Controller), "LX") == "joy.axis3");
+}
+
+// A controller that drops out and comes back (a bad USB connection) is its player's again under Auto,
+// though another gamepad (a second pad, a virtual one) took its place meanwhile.
+TEST(input_auto_returns_to_own_pad) {
+    if (!SDL_InitSubSystem(SDL_INIT_GAMEPAD)) SKIP("no SDL gamepad subsystem");
+    int real = 0;
+    SDL_free(SDL_GetJoysticks(&real));
+    if (real) {
+        SDL_QuitSubSystem(SDL_INIT_GAMEPAD);
+        SKIP("a real controller is connected");
+    }
+    auto attach = [](const char* name) {
+        SDL_VirtualJoystickDesc desc;
+        SDL_INIT_INTERFACE(&desc);
+        desc.type = SDL_JOYSTICK_TYPE_GAMEPAD;
+        desc.name = name;
+        desc.naxes = SDL_GAMEPAD_AXIS_COUNT;
+        desc.nbuttons = SDL_GAMEPAD_BUTTON_COUNT;
+        return SDL_AttachVirtualJoystick(&desc);
+    };
+    SDL_JoystickID own = attach("Own Pad");
+    const SDL_JoystickID other = attach("Other Pad");
+    CHECK(own && other);
+    {
+        InputManager in;
+        auto events = [&] {
+            SDL_UpdateJoysticks();
+            for (SDL_Event e; SDL_PollEvent(&e);) in.handle_event(e);
+        };
+        auto pad_of = [&](int player) { return in.gamepad(player) ? SDL_GetGamepadID(in.gamepad(player)) : 0; };
+        events();
+        CHECK(pad_of(0) == own && pad_of(1) == other);
+        for (int i = 0; i < 2; ++i) { // and again the next time
+            SDL_DetachVirtualJoystick(own);
+            events();
+            CHECK(pad_of(0) == other && pad_of(1) == 0);
+            own = attach("Own Pad");
+            events();
+            CHECK(pad_of(0) == own && pad_of(1) == other);
+        }
+    }
+    SDL_DetachVirtualJoystick(own);
+    SDL_DetachVirtualJoystick(other);
+    SDL_QuitSubSystem(SDL_INIT_GAMEPAD);
 }
 
 // The race's steering dead zone, on SDL's virtual joystick (a device with no type: read as a stick,

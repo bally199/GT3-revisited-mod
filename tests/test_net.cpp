@@ -3,6 +3,7 @@
 
 #include "test_framework.h"
 
+#include "net/discovery.h"
 #include "net/protocol.h"
 #include "base/file.h"
 #include "base/sha256.h"
@@ -128,8 +129,30 @@ u32 fbits(float v) {
 }
 } // namespace
 
+// The microsecond count has passed 2^32. The low bits still distinguish successive lobby searches.
+TEST(net_discovery_long_uptime) {
+    FakeClock time(4294967.5);
+    net::UdpSocket receiver;
+    if (!receiver.open_local(0)) SKIP("no loopback UDP socket");
+    net::DiscoveryWire wire;
+    wire.port = receiver.local_port();
+    for (u32 expected : {205u, 1205u}) {
+        net::Discovery search(wire);
+        CHECK(search.search(true));
+        search.poll();
+        net::Address from;
+        u8 data[64];
+        const size_t n = receiver.wait_readable(1000) ? receiver.recv_from(from, data, sizeof data) : 0;
+        CHECK(n == 10);
+        if (n != 10) return;
+        net::Reader r(ByteSpan(data + 6, 4)); // magic, version and query type precede the search number
+        CHECK(r.u32_() == expected);
+        FakeClock::advance(1.0);
+    }
+}
+
 TEST(net_wire_roundtrip) {
-    // An exact car state: the record's floats bit for bit, the fixed-unit fields, the entry and the pad frames.
+    // An exact car state: the record's floats bit for bit, the entry and the pad frames.
     net::CarSnapshot s;
     s.player = 3;
     s.tick = 12345;
@@ -139,9 +162,9 @@ TEST(net_wire_roundtrip) {
     m.vel = {fbits(55.55f), fbits(-20.04f), fbits(-1.2f)};
     m.heading = fbits(-1.25f), m.pitch = fbits(0.01f), m.roll = 0x80000000u, m.yaw_rate = fbits(-0.5f);
     m.omega = fbits(745.6f), m.steer_cmd = fbits(0.11f), m.axle_speed = {fbits(180.3f), fbits(181.0f)};
-    m.pitch_rate = -321, m.roll_rate = 77;
-    m.rim_speed = {7000, 7001, -12, 32767};
-    m.susp = {-6000, -6100, 200, -32768};
+    m.pitch_rate = fbits(-0.3135f), m.roll_rate = fbits(0.0752f);
+    m.rim_speed = {fbits(54.69f), fbits(54.7f), fbits(-0.094f), fbits(255.99f)};
+    m.susp = {fbits(-0.0916f), fbits(-0.0931f), fbits(0.00305f), fbits(-0.5f)};
     m.gear = 3, m.clutch = 2;
     s.entry = {1, 1, false, true, 1, 1};
     s.laps = 2;
@@ -153,7 +176,7 @@ TEST(net_wire_roundtrip) {
     net::Writer w;
     net::write_snapshot(w, s);
     std::printf("  state: %zu bytes with %d frames of history (one repeated)\n", w.data.size(), net::kInputHistory);
-    CHECK(w.data.size() <= 125);
+    CHECK(w.data.size() <= 145);
     net::Reader r(w.data);
     net::CarSnapshot t;
     CHECK(net::read_snapshot(r, t));
@@ -172,10 +195,16 @@ TEST(net_wire_roundtrip) {
     net::Writer wd;
     net::write_snapshot(wd, d);
     std::printf("  state while steering: %zu bytes\n", wd.data.size());
-    CHECK(wd.data.size() <= 118);
+    CHECK(wd.data.size() <= 138);
     // Truncated input fails cleanly.
     net::Reader cut(ByteSpan(w.data.data(), w.data.size() - 3));
     CHECK(!net::read_snapshot(cut, t));
+    // A car takes another machine's rates, rim speeds and suspension within their limits; those within them as sent.
+    net::CarMotion wild = s.motion;
+    wild.pitch_rate = fbits(-1e30f), wild.rim_speed[2] = fbits(3e9f), wild.susp[1] = fbits(1e20f), wild.susp[3] = fbits(-7.0f);
+    const net::CarMotion held = net::bounded(wild);
+    CHECK(held.pitch_rate == fbits(-32.0f) && held.rim_speed[2] == fbits(256.0f) && held.susp[1] == fbits(0.5f) && held.susp[3] == fbits(-0.5f));
+    CHECK(net::bounded(s.motion) == s.motion);
     // A float a peer sends as infinity or NaN is refused (the exact core would carry it; the host's floats would not).
     net::CarSnapshot bad = s;
     bad.motion.vel[1] = 0x7FC00000u;
@@ -577,6 +606,41 @@ TEST(net_mesh_relay_fallback) {
     CHECK(pump({&host, &c1, &c2}, [&] { return c2.remote(1) && c2.remote(1)->snap.tick == 10; }));
 }
 
+// Load and Go can beat the first successful ping, especially over the relay. Before the
+// first clock sample a raw host timestamp is meaningless on a client with a different clock.
+TEST(net_clock_sync_before_first_pong) {
+    FakeClock clock(50); // both clocks below the first 250 ms ping
+    net::Session host, client;
+    client.set_clock_skew(150);
+    if (!host.host(0, "Host", "a", 0)) SKIP("no UDP sockets here");
+    client.join("127.0.0.1:" + std::to_string(host.port()), "One", "b", 0);
+    auto poll = [&] { host.poll(), client.poll(); };
+    CHECK(settle([&] { poll(); return client.my_id() == 1; }));
+    host.load();
+    CHECK(settle([&] { poll(); return !client.in_lobby(); }));
+    host.loaded(), client.loaded();
+    CHECK(settle([&] { poll(); return host.all_loaded(); }));
+    drain(client);
+    host.go(1500);
+    host.set_car_info({42}); // a reliable message after Go, proving that Go arrived
+    CHECK(settle([&] { poll(); return client.car_info(0) && *client.car_info(0) == Bytes{42}; }));
+    CHECK(!has(drain(client), net::Event::Kind::Go));
+    CHECK(client.race_start_ms() == 0);
+    clock.advance(300);
+    CHECK(settle([&] { poll(); return client.clock_offset_ms() == -150; }));
+    CHECK(client.race_start_ms() == host.race_start_ms() + 150);
+    int starts = 0;
+    for (auto& e : drain(client))
+        if (e.kind == net::Event::Kind::Go) {
+            ++starts;
+            CHECK(e.start_at_ms == host.race_start_ms() + 150);
+        }
+    CHECK(starts == 1);
+    clock.advance(300);
+    CHECK(pump({&host, &client}, [&] { return FakeClock::read() >= 1000; }));
+    CHECK(!has(drain(client), net::Event::Kind::Go));
+}
+
 TEST(net_clock_sync) {
     // A client whose clock is 5 s ahead: the offset is measured, and the countdown starts at the
     // same real instant on both (within a few ms over loopback).
@@ -598,9 +662,8 @@ TEST(net_clock_sync) {
     CHECK(std::fabs(real_client - real_host) < 5);
 }
 
-TEST(net_old_protocol_told_to_update) {
-    // A game of the previous online protocol (3: another physics' states) joins: the host refuses it with a text that
-    // tells it to update (it shows the host's text as it is), instead of a race whose states it cannot read.
+// The old peer must see the reason for the refusal in a format it can read.
+static void check_old_protocol(u16 version, const char* build) {
     FakeClock clock;
     net::Session host;
     if (!host.host(0, "Host", "a", 0)) SKIP("no UDP sockets here");
@@ -608,14 +671,14 @@ TEST(net_old_protocol_told_to_update) {
     CHECK(net::resolve("127.0.0.1:" + std::to_string(host.port()), 0, ha));
     net::UdpSocket old;
     CHECK(old.open_for(ha));
-    // Its first datagram: "GT3N", protocol 3, ack 0, one reliable message (seq 0: Hello), no unreliable ones.
+    // One reliable Hello on the old protocol, sequence and acknowledgement both zero.
     net::Writer hello;
     hello.u8_(u8(net::Msg::Hello));
-    hello.u16_(3);
-    hello.str("Old"), hello.str("r34_gtr_v_99"), hello.u8_(0), hello.str("0.3.0"), hello.u8_(0);
+    hello.u16_(version);
+    hello.str("Old"), hello.str("r34_gtr_v_99"), hello.u8_(0), hello.str(build), hello.u8_(0);
     net::Writer w;
     w.bytes(ByteSpan(reinterpret_cast<const u8*>("GT3N"), 4));
-    w.u16_(3), w.u16_(0), w.u8_(1), w.u16_(0), w.u16_(u16(hello.data.size()));
+    w.u16_(version), w.u16_(0), w.u8_(1), w.u16_(0), w.u16_(u16(hello.data.size()));
     w.bytes(hello.data);
     w.u8_(0);
     CHECK(old.send_to(ha, w.data));
@@ -627,8 +690,13 @@ TEST(net_old_protocol_told_to_update) {
         return reply.find("update") != std::string::npos;
     }));
     CHECK(reply.find("update required: the host has a newer version of the game (online protocol " +
-                     std::to_string(net::kProtocolVersion) + ", yours 3)") != std::string::npos);
+                     std::to_string(net::kProtocolVersion) + ", yours " + std::to_string(version) + ")") != std::string::npos);
     CHECK(host.players().size() == 1); // not let in
+}
+
+TEST(net_old_protocol_told_to_update) {
+    check_old_protocol(3, "0.3.0");
+    check_old_protocol(6, "0.9.7"); // the last protocol with rounded car states
     // The other way round: a newer game is told the host must update.
     CHECK(net::protocol_mismatch(net::kProtocolVersion + 1).find("the host needs to update") != std::string::npos);
 }
@@ -933,6 +1001,26 @@ TEST(net_relay_fallback_through_server) {
     p.c1.set_ready(true);
     p.c2.set_ready(true);
     CHECK(pump_rv(p.srv, p.all(), [&] { return p.host.all_ready(); }));
+}
+
+TEST(net_relay_channel_let_go_when_player_leaves) {
+    // A player who came in through the relay and stayed past the host's two-minute hold on its join, then left: the host
+    // and the other player let go of its relay channels. (The host kept re-binding a departed player's channel once a
+    // second, refused each time, one more for every player who left, until its keepalives met the relay's rate limit.)
+    RvParty p;
+    if (!p.start(true)) SKIP("no UDP sockets here");
+    CHECK(p.c1.link(0).relay);
+    CHECK(pump_rv(p.srv, p.all(), [&] { return p.c1.link(2).relay && p.c2.link(1).relay; }));
+    CHECK(p.host.relay_channels() >= 1 && p.c2.relay_channels() >= 1);
+    for (int i = 0; i < 1300; ++i) { // 130 s
+        p.srv.step(0);
+        for (net::Session* x : p.all()) x->poll();
+        step_clock(100);
+    }
+    CHECK(p.host.players().size() == 3);
+    p.c1.close();
+    CHECK(pump_rv(p.srv, {&p.host, &p.c2}, [&] { return p.host.players().size() == 2 && p.c2.players().size() == 2; }));
+    CHECK(pump_rv(p.srv, {&p.host, &p.c2}, [&] { return p.host.relay_channels() == 0 && p.c2.relay_channels() == 0; }));
 }
 
 TEST(net_relay_unknown_code) {
@@ -1306,26 +1394,73 @@ TEST(net_online_car_extra_wire) {
     game::OnlineCarExtra e;
     std::optional<game::OnlineCarExtra> d = game::decode_online_car_extra(game::encode_online_car_extra(e));
     CHECK(d && *d == e);
-    e.wheel = "mesh_racer";
-    e.wheel_package = std::string(64, 'b');
-    e.wheel_package_size = 123456;
-    d = game::decode_online_car_extra(game::encode_online_car_extra(e));
-    CHECK(d && *d == e);
-    Bytes later = game::encode_online_car_extra(e);
-    later.push_back(42); // a later game's additions
-    CHECK(game::decode_online_car_extra(later).has_value());
-    // Malformed: truncated, another version, a bad label or hash, a package without a wheel or size.
+    CHECK(game::encode_online_car_extra(e) == (Bytes{1, 0, 0, 0, 0, 0, 0}));
+    // The literal v1 writer and reader see the same first wheel, even with a second offer.
+    const game::WheelOffer front{"mesh_racer", std::string(64, 'b'), 123456};
+    const game::WheelOffer rear{"wide_rim", std::string(64, 'c'), 654321};
+    net::Writer legacy;
+    legacy.u8_(1);
+    legacy.str(front.label);
+    legacy.str(front.hash);
+    legacy.u32_(front.size);
+    e.wheels.push_back(front);
+    CHECK(game::encode_online_car_extra(e) == legacy.data);
+    CHECK(game::decode_online_car_extra(legacy.data) == e);
+    e.wheels.push_back(rear);
     const Bytes b = game::encode_online_car_extra(e);
-    CHECK(!game::decode_online_car_extra(ByteSpan(b.data(), b.size() - 2)));
+    CHECK(b.size() <= 512 && game::decode_online_car_extra(b) == e);
+    net::Reader old(b);
+    CHECK(old.u8_() == 1 && old.str() == front.label && old.str() == front.hash && old.u32_() == front.size && old.ok());
+    CHECK(old.remaining() > 0);
+    Bytes later = legacy.data;
+    later.push_back(42);
+    CHECK(game::decode_online_car_extra(later).has_value());
+    for (size_t n = 0; n < b.size(); ++n)
+        if (n != legacy.data.size()) CHECK(!game::decode_online_car_extra(ByteSpan(b.data(), n)));
     Bytes v = b;
     v[0] = 2;
     CHECK(!game::decode_online_car_extra(v));
-    for (auto bad : {+[](game::OnlineCarExtra& x) { x.wheel = "../x"; }, +[](game::OnlineCarExtra& x) { x.wheel_package = "zz"; },
-                     +[](game::OnlineCarExtra& x) { x.wheel.clear(); }, +[](game::OnlineCarExtra& x) { x.wheel_package_size = 0; }}) {
-        game::OnlineCarExtra x = e;
-        bad(x);
-        CHECK(!game::decode_online_car_extra(game::encode_online_car_extra(x)));
+    for (size_t i : {0, 1}) {
+        for (auto bad : {+[](game::WheelOffer& x) { x.label = "../x"; }, +[](game::WheelOffer& x) { x.hash = "zz"; },
+                         +[](game::WheelOffer& x) { x.label.clear(); }, +[](game::WheelOffer& x) { x.size = 0; },
+                         +[](game::WheelOffer& x) { x.size = (32u << 20) + 1; }}) {
+            game::OnlineCarExtra x = e;
+            bad(x.wheels[i]);
+            CHECK(!game::decode_online_car_extra(game::encode_online_car_extra(x)));
+        }
     }
+    e.wheels[1].hash = front.hash;
+    CHECK(!game::decode_online_car_extra(game::encode_online_car_extra(e)));
+    e.wheels[1] = {front.label, rear.hash, rear.size};
+    CHECK(!game::decode_online_car_extra(game::encode_online_car_extra(e)));
+}
+
+TEST(net_car_extra_both_rims) {
+    FakeClock clock;
+    net::Session host, owner, guest;
+    if (!three(host, owner, guest)) SKIP("no UDP sockets here");
+    const Bytes front(1024, 7), rear(2048, 9);
+    const auto a = sha256_hex(front), b = sha256_hex(rear);
+    owner.offer_package(a, front);
+    owner.offer_package(b, rear);
+    game::OnlineCarExtra e{{{"front", a, u32(front.size())}, {"rear", b, u32(rear.size())}}};
+    owner.set_car_extra(game::encode_online_car_extra(e));
+    const bool offered = pump({&host, &owner, &guest}, [&] { return guest.car_extra(1) != nullptr; });
+    CHECK(offered);
+    if (!offered) return;
+    const auto received = game::decode_online_car_extra(*guest.car_extra(1));
+    CHECK(received == e);
+    if (!received) return;
+    for (const auto& w : received->wheels) guest.request_package(w.hash, 1);
+    // The host says yes during the relay for one wheel, after the relay for the other.
+    CHECK(pump({&host, &guest}, [&] { return host.download(a) != nullptr; }));
+    host.request_package(a, 1);
+    CHECK(pump({&host, &owner, &guest}, [&] {
+        return guest.download(a) && guest.download(a)->done && guest.download(b) && guest.download(b)->done;
+    }));
+    CHECK(guest.take_package(a) == front && guest.take_package(b) == rear);
+    host.request_package(b, 1);
+    CHECK(host.take_package(a) == front && host.take_package(b) == rear);
 }
 
 TEST(net_garage_car_spec_disc) {
@@ -1415,7 +1550,7 @@ TEST(net_mod_package_structure) {
     { game::ModPackage m = p; m.files[0].path = "cars/other_car.ini"; rejects(m, "definition for another label"); }
     { game::ModPackage m = p; m.files.erase(m.files.begin()); rejects(m, "no definition"); }
     { game::ModPackage m = p; m.files[1].data.assign((4u << 20) + 1, 0); rejects(m, "oversized png"); }
-    { game::ModPackage m = p; for (int i = 0; i < 9; ++i) m.files.push_back({"images/x" + std::to_string(i) + ".png", Bytes(4, 0)}); rejects(m, "too many files"); }
+    { game::ModPackage m = p; for (size_t i = 0; i < game::kMaxPackageFiles; ++i) m.files.push_back({"images/x" + std::to_string(i) + ".png", Bytes(4, 0)}); rejects(m, "too many files"); }
     Bytes trailing = blob;
     trailing.push_back(0);
     CHECK(!game::parse_mod_package(trailing));
@@ -1446,8 +1581,9 @@ TEST(net_package_transfer) {
     CHECK(got && *got == blob);
     // The host kept it: the host itself can now be served without asking c1.
     c1.close();
-    host.request_package(hash, 1); // already offered -> no-op
-    CHECK(!host.download(hash));
+    host.request_package(hash, 1);
+    CHECK(has(drain(host), net::Event::Kind::PackageDone));
+    CHECK(host.take_package(hash) == blob);
     // A forged package (the bytes do not hash to the advertised value).
     net::Session h2, a, b;
     if (!three(h2, a, b)) SKIP("no UDP sockets here");
@@ -1577,6 +1713,19 @@ TEST(net_mod_package_validation_disc) {
         CHECK(ok);
         p.files.push_back({"models/body.glb", tiny_glb()});
         refuses(p, "online_test_ev", "body no scene draws");
+    }
+    // A tire picture ([model] tire) goes with the car, as a PNG like the dealer's pictures.
+    {
+        game::ModPackage p = ev_package("[model]\ntire = models/tire.png\n");
+        p.files.push_back({"models/tire.png", encode_png(64, 32, std::vector<u32>(64 * 32, 0xFF00FFFFu))});
+        ok = game::validate_mod_package(p, db, "online_test_ev", &err);
+        if (!ok) std::printf("  tire package refused: %s\n", err.c_str());
+        CHECK(ok);
+        p.files.pop_back();
+        refuses(p, "online_test_ev", "tire picture missing");
+        p = ev_package("[model]\ntire = models/tire.glb\n");
+        p.files.push_back({"models/tire.glb", tiny_glb()});
+        refuses(p, "online_test_ev", "tire picture not a PNG");
     }
     // Install: the files land in mods/dl-<hash>/ and nowhere else.
     std::string dir = test::temp_path("mods").string();
@@ -1847,9 +1996,10 @@ TEST(net_settings_carry_rules) {
     st.tires = 0x0083;
     st.tire_wear = true;
     st.stock_settings = true;
+    st.favorites_only = true;
     host.set_settings(st);
     CHECK(pump({&host, &c1}, [&] { return c1.settings().max_ps == 350; }));
-    CHECK(c1.settings().tires == 0x0083 && c1.settings().tire_wear && c1.settings().stock_settings);
+    CHECK(c1.settings().tires == 0x0083 && c1.settings().tire_wear && c1.settings().stock_settings && c1.settings().favorites_only);
     CHECK(c1.settings().stock_only && !c1.settings().allow_mods && c1.settings().ghost_ping_ms == 0);
     CHECK(c1.settings().car_class == 2 && c1.settings().category == 1 && c1.settings().drive == 4 &&
           c1.settings().aspiration == 2);
@@ -1866,7 +2016,7 @@ TEST(net_hello_caps) {
     c2.join(addr, "Two", "c", 0);
     CHECK(pump({&host, &c1, &c2}, [&] { return host.player(1) && host.player(2); }));
     CHECK(host.player(0) && (host.player(0)->caps & net::kCapTireWear));
-    CHECK(host.player(1) && host.player(1)->caps == net::kCaps);
+    CHECK(host.player(1) && host.player(1)->caps == net::kCaps && (net::kCaps & net::kCapFavorites));
     CHECK(host.player(2) && host.player(2)->caps == 0);
 }
 
@@ -2023,6 +2173,41 @@ TEST(net_relay_rebind_after_nonce_expiry) {
     CHECK(!bind(other)); // a stranger with the (now stale) nonce is not
 }
 
+TEST(net_relay_expired_session_restored) {
+    // A host whose keepalives stopped for over a minute (its network dropped them) lost its session: players were told
+    // "no session with that code" until the host made a new lobby. Its next keepalive brings the session back, same code.
+    FakeClock clock;
+    net::RelayServer srv;
+    net::RelayServer::Limits lim;
+    lim.session_timeout_ms = 1000;
+    lim.restore_ms = 5000;
+    srv.set_limits(lim);
+    if (!srv.open(0)) SKIP("no UDP sockets here");
+    RvProbe hs(srv), cs(srv), other(srv);
+    std::string code = hs.reg(777), code2 = other.reg(888);
+    CHECK(!code.empty() && !code2.empty());
+    auto keepalive = [&](RvProbe& p, const std::string& c, u64 token) {
+        p.send(net::Rv::Keepalive, [&](net::Writer& w) { w.str(c), net::put_u64(w, token); });
+        p.recv(200); // (the server reads it; a keepalive has no answer)
+    };
+    FakeClock::advance(1500); // silent hosts: both expire
+    srv.step(0);
+    CHECK(srv.stats().sessions == 0);
+    CHECK(cs.lookup(code) && cs.type == net::Rv::Error && cs.error_code() == u8(net::RvError::NotFound));
+    keepalive(other, code, 888); // not its token: nothing
+    CHECK(srv.stats().sessions == 0);
+    keepalive(hs, code, 777); // the host is back
+    CHECK(srv.stats().sessions == 1);
+    CHECK(cs.lookup(code) && cs.type == net::Rv::HostInfo);
+    CHECK(hs.recv() && hs.type == net::Rv::Incoming); // the host hears the join as before
+    keepalive(hs, code, 777); // an ordinary keepalive again
+    CHECK(srv.stats().sessions == 1);
+    FakeClock::advance(6000); // past restore_ms: the other's is gone for good
+    srv.step(0);
+    keepalive(other, code2, 888);
+    CHECK(srv.stats().sessions == 0);
+}
+
 TEST(net_relay_cookie_rollover) {
     // Cookies go stale every window: the game answers each Challenge and resends (register,
     // lookup, binds, keepalives) without the player noticing.
@@ -2107,8 +2292,8 @@ net::CarSnapshot race_state(u32 tick, int player) {
     m.heading = fbits(t * 0.1f), m.pitch = fbits(0.01f * std::sin(t)), m.roll = fbits(0.02f * std::cos(t));
     m.yaw_rate = fbits(0.1f), m.omega = fbits(600 + 50 * std::sin(t)), m.steer_cmd = fbits(0.1f * std::sin(t));
     m.axle_speed = {fbits(90), fbits(91)};
-    m.pitch_rate = s16(100 * std::sin(t)), m.roll_rate = s16(50 * std::cos(t));
-    for (size_t w = 0; w < 4; ++w) m.rim_speed[w] = s16(3840 + w), m.susp[w] = s16(-6000 + 100 * std::sin(t));
+    m.pitch_rate = fbits(float(0.1 * std::sin(t))), m.roll_rate = fbits(float(0.05 * std::cos(t)));
+    for (size_t w = 0; w < 4; ++w) m.rim_speed[w] = fbits(30.0f + float(w) / 128), m.susp[w] = fbits(float(-0.0916 + 0.0015 * std::sin(t)));
     m.gear = 4, m.clutch = 1;
     s.laps = 1;
     s.input_count = net::kInputHistory;
@@ -2357,6 +2542,237 @@ TEST(net_relay_slots_grant_release) {
     CHECK(srv.stats().relayed_datagrams == 31);
 }
 
+TEST(net_relay_restored_session_races) {
+    // The host's keepalives are lost while its relayed player's traffic goes on: the session expires and comes back.
+    // Its next race takes slots for the channel that stayed open, and the race's traffic holds them.
+    net::RelayServer srv;
+    net::RelayServer::Limits lim;
+    srv.set_limits(lim);
+    use_mailboxes(srv);
+    double t = 1e6;
+    SlotHost c(srv), player(srv);
+    CHECK(c.reg(21, t));
+    player.send(net::Rv::Lookup, t, [&](net::Writer& w) {
+        w.str(c.code);
+        w.u16_(net::kProtocolVersion);
+        net::put_endpoints(w, {});
+    });
+    Bytes hi;
+    CHECK(player.reply(net::Rv::HostInfo, &hi));
+    net::Rv type;
+    net::Reader r(hi);
+    net::rv_parse(hi, type, r);
+    u64 nonce = net::get_u64(r);
+    for (SlotHost* end : {&c, &player})
+        end->send(net::Rv::Bind, t, [&](net::Writer& w) { fill_bind(w, nonce, c.code, 0, 0, 0); });
+    net::Writer d;
+    d.bytes(ByteSpan(reinterpret_cast<const u8*>(net::kRelayMagic), 4));
+    net::put_u64(d, nonce);
+    d.bytes(ByteSpan(reinterpret_cast<const u8*>("GT3N"), 4));
+    d.data.resize(120, 0);
+    for (int s = 0; s < 70; ++s) {
+        t += 1000;
+        srv.receive(player.addr, d.data, t);
+        srv.tick(t);
+    }
+    CHECK(srv.stats().sessions == 0 && srv.stats().channels == 1);
+    c.keepalive(t);
+    CHECK(srv.stats().sessions == 1);
+    CHECK(c.reserve(1, t) && c.state == net::RvSlot::Granted);
+    for (int s = 0; s < 30; ++s) {
+        t += 1000;
+        srv.receive(player.addr, d.data, t);
+        c.keepalive(t);
+        srv.tick(t);
+    }
+    CHECK(srv.links_of(c.code) == 1);
+}
+
+// --- players and strangers who would take over, block or use up what is not theirs ---
+
+namespace {
+SlotHost slot_host_at(net::RelayServer& srv, const std::string& address) {
+    SlotHost h(srv);
+    net::resolve(address, 0, h.addr);
+    return h;
+}
+bool slot_join(SlotHost& p, const std::string& code, double now, const std::vector<std::string>& eps = {}) {
+    p.send(net::Rv::Lookup, now, [&](net::Writer& w) {
+        w.str(code);
+        w.u16_(net::kProtocolVersion);
+        net::put_endpoints(w, eps);
+    });
+    return p.reply(net::Rv::HostInfo);
+}
+} // namespace
+
+TEST(net_relay_only_the_host_speaks_for_a_session) {
+    // Every player in a lobby knows its token (their relay channels are made with it): from another address it neither
+    // takes the host's place nor closes the lobby, nor takes or frees its slots.
+    net::RelayServer srv;
+    use_mailboxes(srv);
+    double t = 1e6;
+    SlotHost host = slot_host_at(srv, "10.1.0.1:5"), guest = slot_host_at(srv, "10.2.0.1:5"), joiner = slot_host_at(srv, "10.3.0.1:5");
+    CHECK(host.reg(77, t));
+    guest.code = host.code, guest.token = host.token;
+    guest.keepalive(t);
+    CHECK(!guest.reg(77, t) || guest.code.empty()); // Register with the token: no answer
+    guest.code = host.code;
+    CHECK(slot_join(joiner, host.code, t) && host.reply(net::Rv::Incoming) && !guest.reply(net::Rv::Incoming));
+    CHECK(host.reserve(2, t) && host.state == net::RvSlot::Granted);
+    guest.release(t);
+    CHECK(!guest.reserve(1, t) && srv.links_of(host.code) == 2);
+    guest.send(net::Rv::Unregister, t, [&](net::Writer& w) { w.str(guest.code), net::put_u64(w, guest.token); });
+    CHECK(srv.stats().sessions == 1);
+    // Unregister and Release need the cookie too: the host's address alone can be forged.
+    net::Writer forged = net::rv_request(net::Rv::Unregister, 0);
+    forged.str(host.code), net::put_u64(forged, host.token), net::rv_pad(forged);
+    srv.receive(host.addr, forged.data, t);
+    CHECK(srv.stats().sessions == 1);
+    // The host's own address changed (its NAT mapping moved): heard again once the old one has been silent.
+    SlotHost moved = slot_host_at(srv, "10.1.0.9:6");
+    moved.code = host.code, moved.token = host.token;
+    for (int i = 0; i < 4; ++i) moved.keepalive(t += 5000);
+    SlotHost late = slot_host_at(srv, "10.4.0.1:5");
+    CHECK(slot_join(late, host.code, t) && moved.reply(net::Rv::Incoming));
+}
+
+TEST(net_relay_session_cap_follows_moves) {
+    // Moving sessions to another address does not get it past its own cap.
+    net::RelayServer srv;
+    use_mailboxes(srv);
+    double t = 1e6;
+    u64 token = 1;
+    std::vector<SlotHost> made;
+    for (int round = 0; round < 4; ++round) {
+        for (int i = 0; i < 8; ++i) {
+            SlotHost h = slot_host_at(srv, "10.1.0.1:" + std::to_string(100 + i));
+            if (h.reg(token++, t += 500)) made.push_back(h);
+        }
+        t += 20000;
+        for (SlotHost& h : made) {
+            net::resolve("10.2.0.1:7", 0, h.addr);
+            h.keepalive(t += 200);
+        }
+    }
+    CHECK(srv.stats().sessions <= 16);
+}
+
+TEST(net_relay_slots_not_hoarded) {
+    net::RelayServer srv;
+    use_mailboxes(srv);
+    double t = 1e6;
+    // One address's lobbies hold a full lobby's slots at most, together.
+    SlotHost a = slot_host_at(srv, "10.1.0.1:1"), b = slot_host_at(srv, "10.1.0.1:2"), real = slot_host_at(srv, "10.2.0.1:1");
+    CHECK(a.reg(1, t) && b.reg(2, t) && real.reg(3, t));
+    CHECK(a.reserve(net::kMaxLinks, t) && a.state == net::RvSlot::Granted);
+    CHECK(b.reserve(1, t) && b.state == net::RvSlot::Refused);
+    CHECK(real.reserve(1, t) && real.state == net::RvSlot::Granted);
+    // A race keeps the slots its channels use. The others go back after a minute, and return when they carry traffic.
+    SlotHost peer = slot_host_at(srv, "10.1.0.1:3");
+    auto channel = [&](u8 x, u8 y) {
+        const u64 key = net::pair_key(a.token, x, y);
+        for (SlotHost* end : {&a, &peer})
+            end->send(net::Rv::Bind, t, [&](net::Writer& w) { fill_bind(w, key, a.code, a.token, x, y); });
+        net::Writer d;
+        d.bytes(ByteSpan(reinterpret_cast<const u8*>(net::kRelayMagic), 4));
+        net::put_u64(d, key);
+        d.bytes(ByteSpan(reinterpret_cast<const u8*>("GT3N"), 4));
+        return d.data;
+    };
+    const Bytes first = channel(0, 1);
+    for (int s = 0; s < 70; ++s) {
+        t += 1000;
+        srv.receive(peer.addr, first, t);
+        if (s % 5 == 0) a.keepalive(t);
+        srv.tick(t);
+    }
+    CHECK(srv.links_of(a.code) == 1);
+    const Bytes second = channel(0, 2);
+    srv.receive(peer.addr, second, t);
+    CHECK(srv.links_of(a.code) == 2 && srv.stats().links_used == 2); // (the real lobby's went idle)
+    a.release(t);
+    CHECK(srv.stats().links_used == 0);
+}
+
+TEST(net_relay_forged_floods_spare_real_hosts) {
+    // Datagrams with forged sources have no valid cookie: neither many sources nor the host's own address, forged, use up
+    // what real hosts' requests need.
+    for (bool own_address : {false, true}) {
+        net::RelayServer srv;
+        use_mailboxes(srv);
+        double t = 1e6;
+        SlotHost host = slot_host_at(srv, "10.1.0.1:5");
+        CHECK(host.reg(5, t));
+        u64 cookie = srv.cookie_for(host.addr, t); // the real one's: only what the server sends it
+        const Bytes junk{'G', 'T', '3', 'S', 3, 0, 3};
+        net::Address forged;
+        net::resolve("10.1.0.1:999", 0, forged);
+        for (int ms = 1; ms <= 120000; ++ms) {
+            const double now = t + ms;
+            for (int i = 0; i < (own_address ? (ms % 10 == 0) : 25); ++i) {
+                if (!own_address) {
+                    const u32 ip = u32(ms * 25 + i) * 2654435761u;
+                    std::memcpy(forged.storage + 4, &ip, 4);
+                }
+                srv.receive(forged, junk, now);
+            }
+            if (ms % 5000 == 0) { // a keepalive as the game sends it
+                net::Writer w = net::rv_request(net::Rv::Keepalive, cookie);
+                w.str(host.code), net::put_u64(w, host.token), net::rv_pad(w);
+                g_mail.clear();
+                srv.receive(host.addr, w.data, now);
+                if (Bytes c; host.reply(net::Rv::Challenge, &c)) {
+                    net::Reader r(c);
+                    r.bytes(net::kRvHeader + 1);
+                    cookie = net::get_u64(r);
+                }
+            }
+            if (ms % 1000 == 0) srv.tick(now);
+        }
+        CHECK(srv.stats().sessions == 1 && srv.stats().limited > 1000);
+    }
+}
+
+TEST(net_relay_one_address_cannot_block_joins) {
+    net::RelayServer srv;
+    use_mailboxes(srv);
+    double t = 1e6;
+    SlotHost host = slot_host_at(srv, "10.1.0.1:5"), p = slot_host_at(srv, "10.2.0.1:5"), q = slot_host_at(srv, "10.3.0.1:5");
+    CHECK(host.reg(5, t));
+    // A player who keeps trying is let in each time; only its own oldest tries go.
+    for (int i = 0; i < 40; ++i) CHECK(slot_join(p, host.code, t += 5000));
+    CHECK(srv.stats().pending == 8);
+    // Trying as fast as it can, it still leaves joins for the others.
+    for (int i = 0; i < 600; ++i) slot_join(p, host.code, t += 100);
+    CHECK(srv.stats().pending == 8);
+    for (int round = 0; round < 4; ++round) {
+        CHECK(slot_join(q, host.code, t));
+        for (int i = 0; i < 25; ++i) slot_join(p, host.code, t += 100);
+    }
+}
+
+TEST(net_relay_passes_on_local_addresses_only) {
+    // What a joining player's game reports as its own addresses reaches the host's game: numbers on a local network only.
+    net::RelayServer srv;
+    use_mailboxes(srv);
+    double t = 1e6;
+    SlotHost host = slot_host_at(srv, "10.1.0.1:5"), p = slot_host_at(srv, "8.8.4.4:5");
+    CHECK(host.reg(5, t));
+    CHECK(slot_join(p, host.code, t, {"192.168.1.4:47630", "example.org:80", "9.9.9.9:53", "8.8.4.4:47630"}));
+    Bytes b;
+    CHECK(host.reply(net::Rv::Incoming, &b));
+    net::Rv type;
+    net::Reader r(b);
+    CHECK(net::rv_parse(b, type, r));
+    net::get_u64(r);
+    const std::vector<std::string> want{"8.8.4.4:5", "192.168.1.4:47630", "8.8.4.4:47630"};
+    CHECK(net::get_endpoints(r) == want);
+    net::Address a;
+    CHECK(!net::parse_address("localhost:5", 1, a) && !net::parse_address("example.org", 1, a));
+    CHECK(net::parse_address("1.2.3.4", 7, a) && a.to_string() == "1.2.3.4:7" && net::parse_address("[::1]:5", 1, a));
+}
+
 TEST(net_relay_queue_order_and_skip) {
     // FIFO, but a smaller lobby may start ahead of the head when the head still starts within
     // a minute (estimated from the running races' expected ends).
@@ -2364,7 +2780,7 @@ TEST(net_relay_queue_order_and_skip) {
     net::RelayServer::Limits lim;
     lim.relay_links = 10;
     lim.race_estimate_ms = 240000;
-    lim.reservation_idle_ms = 1e9; // no channels in this test
+    lim.reservation_idle_ms = lim.slot_trim_ms = 1e9; // no channels in this test
     srv.set_limits(lim);
     use_mailboxes(srv); // never opened: driven by receive / tick with the test clock `t`
     double t0 = 1e6, t = t0;
@@ -3538,7 +3954,8 @@ TEST(net_release_asset_per_platform) {
     CHECK(net::release_asset(P::MacOS, A::X64).empty()); // no Intel package
     CHECK(net::release_asset(P::MacOS, A::Other).empty());
     CHECK(net::release_asset(P::Linux, A::X64) == "gt3r-linux-x86_64.tar.gz");
-    CHECK(net::release_asset(P::Linux, A::Arm64).empty());
+    CHECK(net::release_asset(P::Linux, A::Arm64).empty()); // no flat arm64 package
+    CHECK(net::release_asset(P::Linux, A::Arm64, true) == "gt3r-linux-arm64-vr.AppImage"); // the VR build (flat too)
     CHECK(net::release_asset(P::Linux, A::Other).empty());
     CHECK(net::release_asset(P::Android, A::Arm64) == "gt3r-android.apk");
     CHECK(net::release_asset(P::Android, A::X64) == "gt3r-android.apk"); // one APK for both ABIs
@@ -3557,6 +3974,8 @@ TEST(net_release_asset_per_platform) {
 #endif
 #elif defined(__linux__) && !defined(__ANDROID__) && defined(__x86_64__)
     CHECK(net::this_release_asset() == "gt3r-linux-x86_64.tar.gz");
+#elif defined(__linux__) && !defined(__ANDROID__) && defined(__aarch64__) && GT3R_XR
+    CHECK(net::this_release_asset() == "gt3r-linux-arm64-vr.AppImage");
 #endif
 }
 

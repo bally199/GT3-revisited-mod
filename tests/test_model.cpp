@@ -5,6 +5,7 @@
 #include "disc/disc.h"
 #include "formats/course/course_model.h"
 #include "formats/model/car_model.h"
+#include "formats/model/gltf_export.h"
 #include "formats/model/gtm1.h"
 #include "formats/model/tyre_model.h"
 #include "formats/model/wheel_model.h"
@@ -203,6 +204,105 @@ TEST(gtm1_car_morph_draws_synthetic) {
     CHECK(m.meshes.size() == 2 && x1(m.meshes[0]) == 1 && none.empty());
 }
 
+// Weighted reflection over a write-masked glass pass (`frame_alpha_reflection == false`, OpenGL ES):
+// a corner grazing an adjoining horizontal reflection panel (like the RX-8 LM's windshield meeting
+// the dashboard) must not turn alternate strip triangles full-alpha, while a genuine parallel
+// reflection shell 5 mm behind still takes full alpha (as on the Celica GT-FOUR's rear glass).
+TEST(gtm1_weighted_reflection_shell_ignores_adjoining_seam) {
+    auto quad_pkt = [](const float pos[4][3], bool env, u8 alpha) {
+        Bytes b;
+        put32(b, 0x6801C0C0); // UNPACK V3-32 num=1 @0xC0 (GIF tag: NLOOP 4, PRE, PRIM 0x7C ABE=1)
+        put32(b, 0x00008004), put32(b, 0x303E4000), put32(b, 0x00001412);
+        put32(b, 0x6804C000); // positions
+        for (int i = 0; i < 4; ++i) putf(b, pos[i][0]), putf(b, pos[i][1]), putf(b, pos[i][2]);
+        put32(b, 0x6202C040); // S-8 num=2 @0x40: 1 strip of 4 verts
+        b.push_back(1), b.push_back(6);
+        pad4(b);
+        put32(b, 0x6E04C080); // V4-8 @0x80: vertex colours
+        for (int i = 0; i < 4; ++i) {
+            const u8 rgb = env ? 0x40 : 0x80;
+            b.push_back(rgb), b.push_back(rgb), b.push_back(rgb), b.push_back(alpha);
+        }
+        if (env) {
+            put32(b, 0x7804C040); // masked V3-32 @0x40: env normals
+            for (int i = 0; i < 4; ++i) putf(b, 0), putf(b, 1), putf(b, 0);
+        }
+        while (b.size() % 16) put32(b, 0);
+        return b;
+    };
+    // 0: horizontal cowl reflection at y=0.74 (z=-0.95..-0.70)
+    const float cowl[4][3] = {{-0.5f, 0.74f, -0.95f}, {0.5f, 0.74f, -0.95f}, {-0.5f, 0.74f, -0.70f}, {0.5f, 0.74f, -0.70f}};
+    // 1/2: sloped windshield meeting the cowl along its lower edge (tri 0 has 2 bottom verts, tri 1 has 2 top verts)
+    const float ws[4][3] = {{-0.4f, 0.96f, -0.45f}, {-0.4f, 0.69f, -0.91f}, {0.4f, 0.69f, -0.91f}, {0.4f, 0.96f, -0.45f}};
+    // 3: outer parallel reflection shell at z=1.50; 4/5: inner glass + reflection 5 mm inside (z=1.495)
+    const float outer[4][3] = {{-0.4f, 0.70f, 1.50f}, {0.4f, 0.70f, 1.50f}, {-0.4f, 1.00f, 1.50f}, {0.4f, 1.00f, 1.50f}};
+    const float inner[4][3] = {{-0.4f, 0.70f, 1.495f}, {0.4f, 0.70f, 1.495f}, {-0.4f, 1.00f, 1.495f}, {0.4f, 1.00f, 1.495f}};
+    const std::vector<std::pair<Bytes, u8>> chunks = {
+        {quad_pkt(cowl, true, 0x80), 2},
+        {quad_pkt(ws, false, 0x6E), 0},
+        {quad_pkt(ws, true, 0x80), 2},
+        {quad_pkt(outer, true, 0x80), 2},
+        {quad_pkt(inner, false, 0x6E), 0},
+        {quad_pkt(inner, true, 0x80), 2},
+    };
+    const Bytes prog = {
+        0x20, 0x58, 0x00, 0x04, 0, // ALPHA 0x58, draw cowl reflection (chunk 0)
+        0x20, 0x44, 0x00, 0x24, 0x00, 0x00, 0x00, 0xFF, 0x04, 1, // FBMSK alpha-masked, draw windshield glass (chunk 1)
+        0x20, 0x58, 0x00, 0x24, 0x00, 0x00, 0x00, 0x00, 0x04, 2, // draw windshield reflection (chunk 2)
+        0x04, 3, // draw outer parallel reflection shell (chunk 3)
+        0x20, 0x44, 0x00, 0x24, 0x00, 0x00, 0x00, 0xFF, 0x04, 4, // FBMSK alpha-masked, draw inner shell glass (chunk 4)
+        0x20, 0x58, 0x00, 0x24, 0x00, 0x00, 0x00, 0x00, 0x04, 5, // draw inner shell reflection (chunk 5)
+        0x00,
+    };
+    Bytes g(0x40, 0);
+    std::memcpy(g.data(), "GTM1", 4);
+    auto set32 = [&](size_t o, u32 v) { for (int i = 0; i < 4; ++i) g[o + i] = u8(v >> (8 * i)); };
+    g[0x10] = 1, g[0x12] = u8(chunks.size());
+    set32(0x20, 0x40);
+    set32(0x24, 0x44);
+    g.resize(0x44 + 4 * chunks.size(), 0);
+    while (g.size() % 16) g.push_back(0);
+    set32(0x40, u32(g.size()));
+    g.insert(g.end(), prog.begin(), prog.end());
+    for (size_t i = 0; i < chunks.size(); ++i) {
+        while (g.size() % 16) g.push_back(0);
+        set32(0x44 + 4 * i, u32(g.size()));
+        Bytes h(0x20, 0);
+        h[8] = chunks[i].second, h[10] = 1, h[12] = 4, h[14] = 2;
+        h[16] = 0x20, h[20] = u8(chunks[i].first.size() / 16);
+        g.insert(g.end(), h.begin(), h.end());
+        g.insert(g.end(), chunks[i].first.begin(), chunks[i].first.end());
+    }
+    gtm1::Options o;
+    o.weighted_reflection = true;
+    o.frame_alpha_reflection = false;
+    const scene::Model m = gtm1::decode_gtm1(g, o);
+    CHECK(m.meshes.size() == 1);
+    const scene::Mesh& mesh = m.meshes[0];
+    int ws_tris = 0, shell_tris = 0;
+    for (const scene::Primitive& p : mesh.primitives) {
+        if (!(p.flags & scene::kEnvironmentMap)) continue;
+        for (u32 i = p.first_index; i + 2 < p.first_index + p.index_count; i += 3) {
+            const float my = (mesh.vertices[mesh.indices[i]].pos[1] + mesh.vertices[mesh.indices[i + 1]].pos[1] +
+                              mesh.vertices[mesh.indices[i + 2]].pos[1]) / 3.0f;
+            const float mz = (mesh.vertices[mesh.indices[i]].pos[2] + mesh.vertices[mesh.indices[i + 1]].pos[2] +
+                              mesh.vertices[mesh.indices[i + 2]].pos[2]) / 3.0f;
+            const u32 a0 = mesh.vertices[mesh.indices[i]].color >> 24;
+            const u32 a1 = mesh.vertices[mesh.indices[i + 1]].color >> 24;
+            const u32 a2 = mesh.vertices[mesh.indices[i + 2]].color >> 24;
+            if (mz < -0.5f && my > 0.75f) { // sloped windshield reflection: uniform glass alpha (219), never 255
+                ++ws_tris;
+                CHECK(a0 == 219 && a1 == 219 && a2 == 219);
+            } else if (mz > 1.49f && mz < 1.498f) { // inner parallel shell: full alpha (255) from outer shell
+                ++shell_tris;
+                CHECK(a0 == 255 && a1 == 255 && a2 == 255);
+            }
+        }
+    }
+    CHECK(ws_tris == 2);
+    CHECK(shell_tris == 2);
+}
+
 TEST(gtm1_animated_nodes_synthetic) {
     Bytes data = make_animated_gtm1();
     gtm1::Gtm1 g = gtm1::Gtm1::parse(data);
@@ -271,12 +371,12 @@ TEST(vif_signed_8bit) {
 
 // The quad with vertex colours (V4-8 at 0x80: RGB 0x80, 0xFF, 0x40, alpha 0x80) and the GIF
 // tag's PRIM word `prim` (0x7C textured, 0x2C untextured).
-Bytes make_coloured_packet(u32 prim, u8 green = 0x60) {
+Bytes make_coloured_packet(u32 prim, u8 green = 0x60, u8 alpha = 0x80) {
     Bytes b = make_packet();
     const u32 tag1 = 0x30004000u | (prim << 15); // NREG 3, PRE, PRIM
     for (int i = 0; i < 4; ++i) b[8 + size_t(i)] = u8(tag1 >> (8 * i));
     put32(b, 0x6E04C080); // after the padding (VIF no-ops): V4-8 num=4 @0x80, colours
-    for (int i = 0; i < 4; ++i) b.push_back(0x80), b.push_back(green), b.push_back(0x40), b.push_back(0x80);
+    for (int i = 0; i < 4; ++i) b.push_back(0x80), b.push_back(green), b.push_back(0x40), b.push_back(alpha);
     while (b.size() % 16) put32(b, 0);
     return b;
 }
@@ -317,6 +417,28 @@ TEST(gtm1_colour_factors_past_0x80) {
     check(decode(0x2C, 0), false); // pre-lit, untextured: shown as it is
 }
 
+// The default alpha test (GREATER 0x20) on an opaque pre-lit packet without a texture, by its vertex
+// alpha: at 0x20 or less the GS draws nothing of it.
+TEST(gtm1_untextured_alpha_test) {
+    gtm1::Options o;
+    o.gs_state = true;
+    auto tested = [&](u32 prim, u8 alpha) {
+        const scene::Model m = gtm1::decode_gtm1(make_gtm1(make_coloured_packet(prim, 0x60, alpha), 0), o);
+        CHECK(m.meshes.size() == 1 && m.meshes[0].primitives.size() == 1);
+        if (m.meshes.empty() || m.meshes[0].primitives.empty()) return false;
+        const scene::Primitive& p = m.meshes[0].primitives[0];
+        if (!(p.flags & scene::kAlphaTest)) return false;
+        const float a = float(m.meshes[0].vertices[0].color >> 24) / 255.0f;
+        CHECK(a <= p.alpha_ref); // (the renderer discards it)
+        return true;
+    };
+    CHECK(tested(0x2C, 0));
+    CHECK(tested(0x2C, 0x20));
+    CHECK(!tested(0x2C, 0x21)); // solid: nothing can fail
+    CHECK(!tested(0x2C, 0x80));
+    CHECK(!tested(0x6C, 0)); // blended (ABE): as before
+}
+
 TEST(gtm1_synthetic_model) {
     Bytes g = make_gtm1();
     scene::Model m = gtm1::decode_gtm1(g);
@@ -333,6 +455,32 @@ TEST(gtm1_synthetic_model) {
     float cross_z = (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0]);
     CHECK(cross_z > 0);
     CHECK(m.bounds_max[0] == 1.0f && m.bounds_max[1] == 1.0f);
+}
+
+// A draw mirrored by its matrix (op 0x12, x scaled by -1, as some cars draw their right side's parts from the left's):
+// its triangles in the other order, so that they still face as their normals; scaled by -1 twice, as written.
+TEST(gtm1_mirrored_draw_winding) {
+    auto facing = [](float sx, float sy) {
+        Bytes g = make_gtm1();
+        // node 0: 12 sx sy 1 | 04 00 | 00 (exactly the 16 bytes before the chunk)
+        g[0x50] = 0x12;
+        const float s[3] = {sx, sy, 1};
+        std::memcpy(&g[0x51], s, 12);
+        g[0x5D] = 0x04, g[0x5E] = 0x00, g[0x5F] = 0x00;
+        const scene::Model m = gtm1::decode_gtm1(g);
+        int with = 0, against = 0;
+        for (const scene::Mesh& mesh : m.meshes)
+            for (size_t i = 0; i + 2 < mesh.indices.size(); i += 3) {
+                const scene::Vertex &a = mesh.vertices[mesh.indices[i]], &b = mesh.vertices[mesh.indices[i + 1]],
+                                    &c = mesh.vertices[mesh.indices[i + 2]];
+                const float cross_z = (b.pos[0] - a.pos[0]) * (c.pos[1] - a.pos[1]) - (b.pos[1] - a.pos[1]) * (c.pos[0] - a.pos[0]);
+                (cross_z * a.normal[2] > 0 ? with : against) += 1;
+            }
+        return std::make_pair(with, against);
+    };
+    CHECK(facing(1, 1) == std::make_pair(2, 0));
+    CHECK(facing(-1, 1) == std::make_pair(2, 0));
+    CHECK(facing(-1, -1) == std::make_pair(2, 0));
 }
 
 // A texture set whose data is not a Tex1 (zeros: courses/EU/L_apricot1's slot 23) is a set without
@@ -888,6 +1036,15 @@ TEST(inside_uvs_clamp_their_axis) {
     CHECK((region(within) == std::array<float, 4>{0, 0, 0, 0}));
     CHECK((region(off_edge) == std::array<float, 4>{0, 0, 0, 0}));
     CHECK((region(whole) == std::array<float, 4>{0, 0, 0, 0}));
+    // An edge within a float step of the texture's border is stored exactly on it (0 or 1), where
+    // region_uv never insets: 5e-5 inside the left edge, 5e-5 past or inside the bottom one.
+    scene::Mesh slack;
+    std::swap(mesh, slack);
+    const size_t near_border = prim({{5e-5f, 0}, {0.75f, 0}, {0.75f, 1.00005f}});
+    const size_t near_inside = prim({{5e-5f, 0.5f}, {0.75f, 0.5f}, {0.75f, 0.99995f}}); // lower half
+    gtm1::mark_inside_uvs(mesh, nullptr, &textures);
+    CHECK((region(near_border) == std::array<float, 4>{0, 0, 0.75f, 0}));
+    CHECK((region(near_inside) == std::array<float, 4>{0, 0.5f, 0.75f, 1}));
 }
 
 // Midfield's pines share a repeating texture with other pictures and start their UVs 1.5 texels
@@ -1503,6 +1660,172 @@ TEST(showroom_wheels_in_race_disc) {
     CHECK(verts(no_menu_model, "wheel_fl_tyre", 0) == verts(menu, "wheel_fl_tyre", 0));
 }
 
+namespace {
+
+// A GTTW wheel of make_gtm1()'s model, and a car file around a wheel (that model for a body, a GTTR without a tyre set).
+Bytes synthetic_wheel() {
+    const Bytes model = make_gtm1();
+    Bytes gttw(0x20, 0);
+    std::memcpy(gttw.data(), "GTTW", 4);
+    wr32(gttw, 0x1C, u32(gttw.size()));
+    gttw.insert(gttw.end(), model.begin(), model.end());
+    wr32(gttw, 0x0C, u32(gttw.size()));
+    return gttw;
+}
+
+Bytes synthetic_car(ByteSpan wheel) {
+    const Bytes model = make_gtm1();
+    Bytes car(0x20, 0);
+    wr32(car, 4, u32(car.size()));
+    car.insert(car.end(), {'G', 'T', 'C', 'I'});
+    wr32(car, 8, u32(car.size()));
+    car.insert(car.end(), model.begin(), model.end());
+    wr32(car, 12, u32(car.size()));
+    car.insert(car.end(), {'G', 'T', 'T', 'R'});
+    wr32(car, 16, u32(car.size()));
+    car.insert(car.end(), wheel.begin(), wheel.end());
+    return car;
+}
+
+} // namespace
+
+// Race spin effects follow the rim that drew, including a substitution across formats.
+TEST(wheel_stand_in_rim_format) {
+    const Bytes model = make_gtm1();
+    Bytes gttw(0x20, 0);
+    std::memcpy(gttw.data(), "GTTW", 4);
+    wr32(gttw, 0x1C, u32(gttw.size()));
+    gttw.insert(gttw.end(), model.begin(), model.end());
+    wr32(gttw, 0x0C, u32(gttw.size()));
+    Bytes empty = gttw;
+    empty[0x20 + 0x50] = 0; // end node 0 without drawing
+    const Bytes glb = export_glb(load_wheel_model(gttw)), empty_glb = export_glb(scene::Model{});
+    const Bytes shaped = wrap_shaped_rim(glb, RimShape{1.5f, 0, 1});
+
+    Bytes car(0x20, 0);
+    wr32(car, 4, u32(car.size()));
+    car.insert(car.end(), {'G', 'T', 'C', 'I'});
+    wr32(car, 8, u32(car.size()));
+    car.insert(car.end(), model.begin(), model.end());
+    wr32(car, 12, u32(car.size()));
+    car.insert(car.end(), {'G', 'T', 'T', 'R'});
+    wr32(car, 16, u32(car.size()));
+    car.insert(car.end(), empty.begin(), empty.end());
+
+    CarModelOptions opt;
+    opt.wheel_spec = WheelSpec{};
+    opt.body = false;
+    opt.even_menu_rim_light = true;
+    int reads = 0;
+    opt.stand_in_rim = [&] { ++reads; return shaped; };
+    auto drawn = [&](int lod) {
+        Bytes file;
+        CarModelOptions o = opt;
+        o.lod = lod;
+        Bytes rear;
+        o.on_race_rim = [&](int level, int axle, ByteSpan rim) {
+            Bytes& got = axle ? rear : file;
+            CHECK(level == lod && got.empty());
+            got.assign(rim.begin(), rim.end());
+        };
+        const scene::Model m = load_car_model(car, o);
+        CHECK(std::any_of(m.meshes.begin(), m.meshes.end(), [](const scene::Mesh& x) { return x.name == "wheel_fl"; }));
+        CHECK(rear == file); // (one rim for all four)
+        return file;
+    };
+    CHECK(drawn(0) == glb && reads == 1);
+    opt.wheel_override = empty_glb;
+    opt.stand_in_rim = [&] { ++reads; return gttw; };
+    CHECK(drawn(0) == gttw && reads == 2);
+
+    // Showroom LOD 0 uses geometry copies. At LOD 1 the menu file can stand in directly.
+    opt.showroom_car = car;
+    opt.showroom_wheel = shaped;
+    opt.wheel_override = empty;
+    CHECK(drawn(0).empty() && drawn(1) == glb && reads == 2);
+    opt.wheel_override = gttw;
+    CHECK(drawn(1) == gttw && reads == 2);
+}
+
+// A mod car's own rear rim (CarBodyMod::wheel_rear): the rear wheels wear it, the front ones `wheel`'s, each axle's
+// race rim reported for the spin effects; an empty rear label is the car file's own rim; a fitted wheel goes on all four.
+TEST(mod_car_rim_per_axle) {
+    const Bytes gttw = synthetic_wheel();
+    const Bytes car = synthetic_car(gttw);
+    const Bytes glb = export_glb(load_wheel_model(gttw));
+    const Bytes deep = wrap_shaped_rim(glb, RimShape{2.0f, 0, 1});
+    CarModelOptions opt;
+    opt.wheel_spec = WheelSpec{};
+    opt.body = false;
+    std::array<Bytes, 2> files;
+    opt.on_race_rim = [&](int, int axle, ByteSpan rim) { files[size_t(axle)].assign(rim.begin(), rim.end()); };
+    // The rim of a wheel in its hub frame (the vertices less the hub's place).
+    const auto hub_rim = [](const scene::Model& m, const char* name, int axle) {
+        const WheelSpec ws;
+        std::vector<std::array<float, 3>> out;
+        for (const scene::Mesh& mesh : m.meshes)
+            if (mesh.name == name)
+                for (const scene::Vertex& v : mesh.vertices)
+                    out.push_back({v.pos[0] + 0.5f * ws.track[axle], v.pos[1] - ws.radius[axle],
+                                   v.pos[2] - (axle ? 0.5f : -0.5f) * ws.wheelbase});
+        return out;
+    };
+    for (int lod : {0, 1}) {
+        opt.lod = lod;
+        files = {};
+        opt.wheel_override = glb;
+        opt.body_mod.wheel = opt.body_mod.wheel_rear = "front_rim"; // (one rim for all four)
+        const scene::Model same = load_car_model(car, opt);
+        CHECK(files[0] == glb && files[1] == glb);
+        CHECK(hub_rim(same, "wheel_fl", 0) == hub_rim(same, "wheel_rl", 1));
+
+        files = {};
+        opt.body_mod.wheel_rear = "rear_rim";
+        opt.body_mod.rear_rim = std::make_shared<const Bytes>(deep);
+        const scene::Model own = load_car_model(car, opt);
+        CHECK(files[0] == glb && files[1] == glb); // (the rim inside the shaped one)
+        CHECK(hub_rim(own, "wheel_fl", 0) == hub_rim(same, "wheel_fl", 0));
+        CHECK(!hub_rim(own, "wheel_rl", 1).empty() && hub_rim(own, "wheel_rl", 1) != hub_rim(same, "wheel_rl", 1));
+        CHECK(hub_rim(own, "wheel_rr", 1).size() == hub_rim(own, "wheel_rl", 1).size());
+
+        // No rear rim of its own: the car file's.
+        files = {};
+        opt.body_mod.wheel_rear.clear(), opt.body_mod.rear_rim.reset();
+        const scene::Model donor_rear = load_car_model(car, opt);
+        CHECK(files[0] == glb && files[1] == gttw);
+
+        // A rear rim of its own that cannot be read (a truncated glTF, bytes of no format): the car file's rim there,
+        // the rest of the car as it is.
+        for (const Bytes& bad : {Bytes(glb.begin(), glb.begin() + 40), Bytes(64, 0x5A)}) {
+            files = {};
+            opt.body_mod.wheel_rear = "broken_rim";
+            opt.body_mod.rear_rim = std::make_shared<const Bytes>(bad);
+            scene::Model fell;
+            bool threw = false;
+            try {
+                fell = load_car_model(car, opt);
+            } catch (const std::exception&) {
+                threw = true;
+            }
+            CHECK(!threw && files[0] == glb && files[1] == gttw);
+            CHECK(hub_rim(fell, "wheel_fl", 0) == hub_rim(same, "wheel_fl", 0));
+            CHECK(hub_rim(fell, "wheel_rl", 1) == hub_rim(donor_rear, "wheel_rl", 1));
+            CHECK(hub_rim(fell, "wheel_rr", 1) == hub_rim(donor_rear, "wheel_rr", 1));
+        }
+        opt.body_mod.wheel_rear.clear(), opt.body_mod.rear_rim.reset();
+
+        // A fitted wheel: on all four.
+        files = {};
+        opt.body_mod.wheel_rear = "rear_rim";
+        opt.body_mod.rear_rim = std::make_shared<const Bytes>(deep);
+        opt.body_mod.fit_wheel("fitted");
+        CHECK(!opt.body_mod.own_rear_wheel() && !opt.body_mod.rear_rim);
+        load_car_model(car, opt);
+        CHECK(files[0] == glb && files[1] == glb);
+        opt.body_mod = {};
+    }
+}
+
 // A rim with nothing to draw (a modified game's wheels that one kind of model lacks): in races the menus' rim stands in at
 // every LOD whatever the showroom wheels setting (a fitted wheel's own menu rim; none for a fitted wheel without one); in
 // the menus the race's (stand_in_rim, race_rim). An unknown opcode at every node's start makes a rim draw nothing.
@@ -1564,3 +1887,52 @@ TEST(wheel_stand_ins_disc) {
     CHECK(rim_verts(load_car_model(menu_file, ms, "mb0007"), 0) == rim_verts(menu, 0) && !asked);
 }
 
+// A mod car's tire pictures per axle (CarBodyMod::tire_front, tire_rear, else tire): the front tires wear the front's,
+// the rear ones the rear's, sampled as tires; one picture for both axles is one texture.
+TEST(mod_car_tire_picture_per_axle_model) {
+    const Bytes car = synthetic_car(synthetic_wheel());
+    // The pixels of the textures a mesh's primitives draw with (one entry per textured primitive).
+    const auto mesh_textures = [](const scene::Model& m, const std::string& name) {
+        std::vector<std::vector<u32>> out;
+        for (const scene::Mesh& mesh : m.meshes)
+            if (mesh.name == name)
+                for (const scene::Primitive& p : mesh.primitives)
+                    if (p.texture >= 0) out.push_back(m.textures.at(size_t(p.texture)).rgba);
+        return out;
+    };
+    const auto picture = [](u32 colour) {
+        scene::Texture t;
+        t.width = 8, t.height = 2;
+        t.rgba = std::vector<u32>(16, colour);
+        return std::make_shared<const scene::Texture>(std::move(t));
+    };
+    const auto all = picture(0xFF808080), front = picture(0xFF0000FF), rear = picture(0xFF00FF00);
+    CarModelOptions opt;
+    opt.wheel_spec = WheelSpec{};
+    opt.body = false;
+    for (int lod : {0, 1}) {
+        opt.lod = lod;
+        opt.body_mod.tire = all;
+        opt.body_mod.tire_front = front, opt.body_mod.tire_rear = rear;
+        scene::Model m = load_car_model(car, opt);
+        for (const char* w : {"wheel_fl_tyre", "wheel_fr_tyre", "wheel_rl_tyre", "wheel_rr_tyre"}) {
+            const auto seen = mesh_textures(m, w);
+            CHECK(!seen.empty());
+            for (const auto& px : seen) CHECK(px == (w[6] == 'f' ? front : rear)->rgba);
+        }
+        for (const scene::Texture& t : m.textures)
+            if (t.rgba == front->rgba || t.rgba == rear->rgba) CHECK(!t.clamp_u && t.clamp_v && t.no_mips);
+        // `tire` alone: every tire, one texture.
+        opt.body_mod.tire_front.reset(), opt.body_mod.tire_rear.reset();
+        m = load_car_model(car, opt);
+        CHECK(std::count_if(m.textures.begin(), m.textures.end(), [&](const scene::Texture& t) { return t.rgba == all->rgba; }) == 1);
+        for (const char* w : {"wheel_fl_tyre", "wheel_rr_tyre"})
+            for (const auto& px : mesh_textures(m, w)) CHECK(px == all->rgba);
+        // One axle's own: the other axle keeps `tire`.
+        opt.body_mod.tire_rear = rear;
+        m = load_car_model(car, opt);
+        for (const auto& px : mesh_textures(m, "wheel_fr_tyre")) CHECK(px == all->rgba);
+        for (const auto& px : mesh_textures(m, "wheel_rl_tyre")) CHECK(px == rear->rgba);
+        opt.body_mod = {};
+    }
+}

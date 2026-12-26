@@ -9,17 +9,24 @@ using namespace gt3r;
 TEST(video_settings_described_at_defaults) {
     const IniDocument none;
     CHECK(render::describe_video_settings(none, false) ==
-          "fullscreen off, vsync on, limit_60fps off, msaa 4, anisotropy 4, render_scale auto, dynamic_resolution off, "
-          "aspect 16:9, gamma 1.00, full_car_detail on, showroom_wheels on, sharp_menu_models on, car_reflections on, "
+          "fullscreen off, vsync on, limit_60fps off, msaa 4, anisotropy 4, texture_compression off, render_scale auto, dynamic_resolution off, "
+          "aspect 16:9, gamma 1.00, car_detail full, generate_mod_lods off, showroom_wheels on, sharp_menu_models on, car_reflections on, car_reflection_method auto, scenery_sort auto, "
           "car_shadows on, heat_haze off, replay_vignette on, replay_trail on, depth_of_field high, super_sampled_ps2 off, "
-          "original_res off, original_filter nearest, gpu auto, gpu_debug off");
-    // A phone's or tablet's defaults: always full screen, 2x MSAA, dynamic resolution, GT3's own
+          "original_res off, original_filter nearest, gpu auto, gpu_debug off, lighting_shading original, tire_spray original, weather_effects auto");
+    // A phone's or tablet's defaults: always full screen, 60 fps, 2x MSAA, dynamic resolution, GT3's own
     // car models and wheels far off, no depth of field.
     CHECK(render::describe_video_settings(none, true) ==
-          "fullscreen on, vsync on, limit_60fps off, msaa 2, anisotropy 4, render_scale auto, dynamic_resolution on, "
-          "aspect 16:9, gamma 1.00, full_car_detail off, showroom_wheels off, sharp_menu_models on, car_reflections on, "
+          "fullscreen on, vsync on, limit_60fps on, msaa 2, anisotropy 4, texture_compression off, render_scale auto, dynamic_resolution on, "
+          "aspect 16:9, gamma 1.00, car_detail high, generate_mod_lods off, showroom_wheels off, sharp_menu_models on, car_reflections on, car_reflection_method auto, scenery_sort auto, "
           "car_shadows on, heat_haze off, replay_vignette on, replay_trail on, depth_of_field off, super_sampled_ps2 off, "
-          "original_res off, original_filter nearest, gpu auto, gpu_debug off");
+          "original_res off, original_filter nearest, gpu auto, gpu_debug off, lighting_shading original, tire_spray original, weather_effects auto");
+}
+
+TEST(video_settings_limit_60fps_default) {
+    const IniDocument none, off = IniDocument::parse("[video]\nlimit_60fps = off\n");
+    CHECK(render::limit_60fps_setting(none, true));
+    CHECK(!render::limit_60fps_setting(none, false));
+    CHECK(!render::limit_60fps_setting(off, true)); // the player's choice
 }
 
 TEST(video_settings_described_as_read) {
@@ -29,14 +36,18 @@ TEST(video_settings_described_as_read) {
                                              "limit_60fps = on\n"
                                              "msaa = 8\n"
                                              "anisotropy = 16\n"
+                                             "texture_compression = on\n"
                                              "render_scale = 0.75\n"
                                              "dynamic_resolution = on\n"
                                              "aspect = fill\n"
                                              "gamma = 1.2\n"
-                                             "full_car_detail = off\n"
+                                             "car_detail = High\n"
+                                             "generate_mod_lods = on\n"
                                              "showroom_wheels = off\n"
                                              "sharp_menu_models = off\n"
                                              "car_reflections = off\n"
+                                             "scenery_sort = Off\n"
+                                             "car_reflection_method = Triangle\n"
                                              "car_shadows = off\n"
                                              "heat_haze = on\n"
                                              "replay_vignette = off\n"
@@ -47,13 +58,14 @@ TEST(video_settings_described_as_read) {
                                              "original_filter = bilinear\n"
                                              "gpu = gles\n"
                                              "gpu_debug = 1\n"
+                                             "weather_effects = Reduced\n"
                                              "show_fps = on\n"
                                              "dynamic_start = 0.85\n");
     CHECK(render::describe_video_settings(c, false) ==
-          "fullscreen on, vsync off, limit_60fps on, msaa 8, anisotropy 16, render_scale 0.75, dynamic_resolution on, "
-          "aspect fill, gamma 1.20, full_car_detail off, showroom_wheels off, sharp_menu_models off, car_reflections off, "
+          "fullscreen on, vsync off, limit_60fps on, msaa 8, anisotropy 16, texture_compression on, render_scale 0.75, dynamic_resolution on, "
+          "aspect fill, gamma 1.20, car_detail high, generate_mod_lods on, showroom_wheels off, sharp_menu_models off, car_reflections off, car_reflection_method triangle, scenery_sort off, "
           "car_shadows off, heat_haze on, replay_vignette off, replay_trail off, depth_of_field standard, super_sampled_ps2 4k, "
-          "original_res on, original_filter bilinear, gpu gles, gpu_debug on");
+          "original_res on, original_filter bilinear, gpu gles, gpu_debug on, lighting_shading original, tire_spray original, weather_effects reduced");
     // Values the game reads as another: an unknown depth of field is high, a 3D resolution past
     // the range is clamped, an unknown one is auto; the 3D renderer turned off reads "0".
     const IniDocument odd =
@@ -66,9 +78,98 @@ TEST(video_settings_described_as_read) {
           std::string::npos);
 }
 
+TEST(video_settings_snapshot_complete_workload_keys) {
+    const render::VideoSettings v = render::video_settings_snapshot(
+        IniDocument::parse("[video]\nlighting_shading = full\ntire_spray = volumetric\nrender_scale = 1.25\n"), false);
+    CHECK(v.lighting_shading == "full" && v.tire_spray == "volumetric");
+    CHECK(!v.render_scale_auto && v.render_scale == 1.25f);
+    const render::VideoSettings d = render::video_settings_snapshot(IniDocument{}, false);
+    CHECK(d.lighting_shading == "original" && d.tire_spray == "original");
+}
+
 TEST(video_settings_display_described) {
     CHECK(render::describe_display(2560, 1440, true, 120, 1.0f, true) ==
           "window 2560x1440 pixels (full screen), 120 Hz, 3D at 100% of it (dynamic)");
     CHECK(render::describe_display(1280, 720, false, 59.94, 0.75f, false) == "window 1280x720 pixels, 60 Hz, 3D at 75% of it");
     CHECK(render::describe_display(800, 600, false, 0, 0, false) == "window 800x600 pixels, refresh rate unknown, 3D none");
+}
+
+// [video] car_detail, and the key it replaced (full_car_detail = on drew every car in full detail).
+TEST(video_settings_car_detail) {
+    using render::CarDetail;
+    const auto read = [](const char* text, bool mobile) { return render::car_detail_setting(IniDocument::parse(text), mobile); };
+    CHECK(read("", false) == CarDetail::Full && read("", true) == CarDetail::High);
+    CHECK(read("[video]\ncar_detail = high\n", true) == CarDetail::High);
+    CHECK(read("[video]\nfull_car_detail = on\n", true) == CarDetail::Full);
+    CHECK(read("[video]\nfull_car_detail = off\n", false) == CarDetail::Original);
+    CHECK(read("[video]\nfull_car_detail = on\ncar_detail = original\n", false) == CarDetail::Original);
+    CHECK(read("[video]\ncar_detail = ultra\nfull_car_detail = off\n", false) == CarDetail::Original); // (unknown: the old key)
+}
+
+// "auto" is the same as a missing key for the settings the performance benchmark chooses, also over car_detail's older key.
+TEST(video_settings_automatic_words) {
+    for (const bool mobile : {false, true})
+        for (const char* key : {"msaa", "car_detail", "car_reflections", "lighting_shading", "ray_tracing"}) {
+            const IniDocument c = IniDocument::parse(std::string("[video]\n") + key + " = Auto\n");
+            CHECK(render::describe_video_settings(c, mobile) == render::describe_video_settings(IniDocument{}, mobile));
+        }
+    CHECK(render::msaa_setting(IniDocument::parse("[video]\nmsaa = auto\n"), true) == 2);
+    CHECK(render::msaa_setting(IniDocument::parse("[video]\nmsaa = 1\n"), false) == 1);
+    CHECK(render::car_detail_setting(IniDocument::parse("[video]\nfull_car_detail = off\ncar_detail = auto\n"), false) == render::CarDetail::Full);
+}
+
+TEST(video_settings_texture_compression) {
+    CHECK(!render::texture_compression_setting(IniDocument{}));
+    CHECK(render::texture_compression_setting(IniDocument::parse("[video]\ntexture_compression = ON\n")));
+    CHECK(!render::texture_compression_setting(IniDocument::parse("[video]\ntexture_compression = off\n")));
+}
+
+TEST(video_settings_generate_mod_lods) {
+    CHECK(!render::generate_mod_lods_setting(IniDocument{}));
+    CHECK(render::generate_mod_lods_setting(IniDocument::parse("[video]\ngenerate_mod_lods = ON\n")));
+    CHECK(!render::generate_mod_lods_setting(IniDocument::parse("[video]\ngenerate_mod_lods = off\n")));
+}
+
+// [video] car_reflection_method (render/car_reflections.h): per pixel where a computer's GPU has a stencil, else per triangle.
+TEST(video_settings_car_reflections) {
+    using render::CarReflections;
+    using render::ReflectionsNow;
+    CHECK(render::car_reflections_setting(IniDocument()) == CarReflections::Automatic);
+    CHECK(render::car_reflections_setting(IniDocument::parse("[video]\ncar_reflection_method = PIXEL \n")) == CarReflections::PerPixel);
+    CHECK(render::car_reflections_setting(IniDocument::parse("[video]\ncar_reflection_method = triangle\n")) == CarReflections::PerTriangle);
+    CHECK(render::car_reflections_setting(IniDocument::parse("[video]\ncar_reflection_method = shiny\n")) == CarReflections::Automatic);
+    for (CarReflections r : {CarReflections::Automatic, CarReflections::PerPixel, CarReflections::PerTriangle})
+        CHECK(render::parse_car_reflections(render::car_reflections_word(r)) == r);
+    // The stencil is asked for on a computer, and on a phone only for per pixel.
+    CHECK(render::wants_per_pixel(CarReflections::Automatic, false));
+    CHECK(!render::wants_per_pixel(CarReflections::Automatic, true));
+    CHECK(render::wants_per_pixel(CarReflections::PerPixel, true));
+    CHECK(!render::wants_per_pixel(CarReflections::PerTriangle, false));
+    CHECK(!render::per_pixel_reflections(CarReflections::PerPixel, false, false));
+    CHECK(render::per_pixel_reflections(CarReflections::Automatic, false, true));
+    // What each draws: without a stencil per triangle, or per pixel after a restart where the device has one.
+    CHECK(render::reflections_now(CarReflections::PerPixel, false, false, false) == ReflectionsNow::PerTriangle);
+    CHECK(render::reflections_now(CarReflections::PerPixel, false, false, true) == ReflectionsNow::PerPixelAfterRestart);
+    CHECK(render::reflections_now(CarReflections::Automatic, true, true, true) == ReflectionsNow::PerTriangle);
+    CHECK(render::car_reflections_choices(false, true, true)[0] == "Automatic (per pixel)");
+    CHECK(render::car_reflections_choices(true, true, true)[0] == "Automatic (per triangle)");
+    CHECK(render::car_reflections_choices(false, false, false)[0] == "Automatic (per triangle)");
+    CHECK(render::car_reflections_choices(false, false, true)[0] == "Automatic (per pixel after a restart)");
+    CHECK(render::car_reflections_note(CarReflections::PerPixel, false, false, false) == "drawn per triangle: this GPU has no stencil");
+    CHECK(render::car_reflections_note(CarReflections::PerPixel, false, true, true).empty());
+    CHECK(render::car_reflections_note(CarReflections::PerTriangle, false, false, false).empty());
+}
+
+TEST(video_settings_scenery_sort) {
+    using render::ScenerySort;
+    CHECK(render::scenery_sort_setting(IniDocument{}) == ScenerySort::Automatic);
+    CHECK(render::scenery_sort_setting(IniDocument::parse("[video]\nscenery_sort = on\n")) == ScenerySort::On);
+    CHECK(render::scenery_sort_setting(IniDocument::parse("[video]\nscenery_sort = OFF\n")) == ScenerySort::Off);
+    CHECK(render::scenery_sort_setting(IniDocument::parse("[video]\nscenery_sort = sideways\n")) == ScenerySort::Automatic);
+    // Automatic: grouped on phones and tablets only; a chosen value on every device.
+    CHECK(render::scenery_sort_on(ScenerySort::Automatic, true));
+    CHECK(!render::scenery_sort_on(ScenerySort::Automatic, false));
+    CHECK(render::scenery_sort_on(ScenerySort::On, false));
+    CHECK(!render::scenery_sort_on(ScenerySort::Off, true));
+    CHECK(std::string(render::scenery_sort_word(ScenerySort::Automatic)) == "auto");
 }

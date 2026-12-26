@@ -20,14 +20,52 @@
 // (Race screen code map: docs/dev/RACE.md.)
 
 #include "app/screen_race_impl.h"
+#include "game/data/mod_event_def.h"
+#include "base/flight_recorder.h"
 #include "base/frame_clock.h"
 #include "game/gt_catalog.h"
 #include "game/language_rules.h"
 #include "platform/render_scale.h"
+#include "formats/db/gt_db.h"
+
+#include <algorithm>
 
 namespace gt3r::race_screen {
 
-LastView g_last_view[2];
+namespace {
+
+// Benchmark replay music: one deterministic disc song in an in-memory playlist.
+// Even with replay BGM off, the same silent song supplies the same markers to
+// the camera director instead of inheriting playlist position.
+std::optional<u64> benchmark_fixed_song(App& app, BenchmarkSession* benchmark) {
+    if (!benchmark) return std::nullopt;
+    const benchmark::MusicMode mode = benchmark->config().music_mode;
+    if (mode == benchmark::MusicMode::Inherit) return std::nullopt;
+    benchmark::MusicFacts music;
+    music.mode = benchmark::music_mode_name(mode);
+    music.pinned_playlist = true;
+    music.write_suppressed = true;
+    music.music_source = "original";
+    music.music_mix = "shuffle";
+    std::vector<std::string> files = app.audio().bgm().files(*app.vfs(), bgm::kRace);
+    std::sort(files.begin(), files.end());
+    if (files.empty()) {
+        music.mode = "off";
+        music.pinned_playlist = false;
+        benchmark->note_music_selection(music);
+        app.config().set("options", "replay_bgm", "off");
+        return std::nullopt;
+    }
+    const std::string& file = files.front();
+    const u64 id = db::id_hash(file);
+    music.file = "bgm/" + file;
+    music.id = benchmark::hex64(id);
+    music.source = app.vfs()->source_of(music.file);
+    benchmark->note_music_selection(music);
+    return id;
+}
+
+} // namespace
 
 // The menus' logical keys from a pad (menus §2): confirm = Circle or Cross,
 // cancel = Triangle or Square, the left stick doubles the D-pad.
@@ -50,7 +88,7 @@ u16 menu_keys(const PadState& pad) {
     return k;
 }
 
-RaceScreen::RaceScreen(MenuLaunch l) : preset_(read_preset()), launch_(std::move(l)) {
+RaceScreen::RaceScreen(MenuLaunch l, bool debug_preset) : preset_(debug_preset ? read_preset() : DebugPreset{}), launch_(std::move(l)) {
     from_menu_ = true;
     loading_ = menu::flow::race_loading_picture(); // what the menu left on screen (menus §6)
     scripted_ = preset_.have; // GT3R_RACE given (screenshots / tests)
@@ -78,6 +116,14 @@ RaceScreen::RaceScreen(MenuLaunch l) : preset_(read_preset()), launch_(std::move
             rq.practice = true; // nothing goes into the GT Mode save
         }
     }
+}
+
+RaceScreen::RaceScreen(SuspendedLaunch l) : RaceScreen(MenuLaunch{l.request}, false) {
+    suspended_ = std::move(l.restored);
+    no_result_ = l.request.practice; // (Quick race's screen, which takes it, is not under a resumed race)
+    // Scripted runs: the steps of GT3R_RACE that apply to a race already going.
+    const DebugPreset script = read_preset();
+    preset_.pause_at = script.pause_at, preset_.exit_laps = script.exit_laps, preset_.leave = script.leave;
 }
 
 // Online battle (docs/dev/ONLINE.md): the session's race; leaving returns to the lobby.
@@ -113,10 +159,20 @@ RaceScreen::~RaceScreen() {
     ambience_.reset(app_->audio().voices());
 }
 
+void RaceScreen::video_settings_changed(App& app) {
+    env_cube_on_ = app.car_reflections_on();
+    car_detail_ = app.car_detail();
+    passes_ = app.rendering_passes(); // (lighting and ray tracing: the device test's trial)
+}
+
 void RaceScreen::update(App& app, double dt) {
     // (the scenery's fades, collect_items; a video exporting: its frame's replay time once, below, not the
     // time the renders take)
     frame_dt_ = export_ ? 0.0 : dt, ++frame_serial_;
+    if (benchmark_ && stage_ == Stage::Drive && replaying_) {
+        step_.reset();
+        dt = frame_dt_ = export_tick_dt();
+    }
     if (ss_ || ss_drawing_) ss_sync(app);
     // Launched from the menus or online: the loading picture is drawn before each blocking
     // part of the load, the set-up and then the course and cars (menus §6).
@@ -127,6 +183,16 @@ void RaceScreen::update(App& app, double dt) {
     } else if (begin_pending_) {
         begin_pending_ = false;
         begin(app);
+        return;
+    }
+    // The run's end (a finish, a licence result, a failed run), once a run: a recent event.
+    if (finished_ && !end_recorded_ && !replaying_) {
+        end_recorded_ = true;
+        flight_recorder::record("race", "end, place %d", finish_position_);
+    }
+    if (benchmark_ && !benchmark_->playback_started() && !error_.empty()) benchmark_->fail(error_);
+    if (benchmark_ && benchmark_->complete()) {
+        app.quit();
         return;
     }
     if (launch_failed_) { // the message, then back to the menus with any button or a tap
@@ -142,22 +208,22 @@ void RaceScreen::update(App& app, double dt) {
             }
         return;
     }
-    // A video exporting: the replay waits while each frame is built, then steps exactly its
-    // frame's ticks, one update a tick, each tick's sound captured after it
-    // (screen_race_export.cpp).
+    // A video exporting: the replay steps a tick at a time, one update a tick, once that tick's renders are drawn (while
+    // they are not, it waits), each tick's sound captured after it (screen_race_export.cpp, app/video_export.h).
     bool exported = false;
-    if (export_ && stage_ != Stage::Drive) finish_video_export(app, true); // (the replay left: as a cancel)
+    if (export_ && stage_ != Stage::Drive) finish_video_export(app, true); // (the replay left: as a stop)
     if (export_ && stage_ == Stage::Drive) {
         if (!update_export(app)) return;
         exported = true;
-        const int k = export_->ticks_per_frame;
-        for (int i = 0; i < k && export_ && stage_ == Stage::Drive; ++i) {
+        int ticks = 0;
+        for (; ticks < 8 && export_ && stage_ == Stage::Drive && export_->run.want_step(); ++ticks) {
+            export_->prev = camera_.pose(); // (the renders of the tick run from it to the tick's own placement)
             step_.reset();
             dt = frame_dt_ = export_tick_dt();
             update_drive(app, dt);
-            if (export_) export_tick_sound(app);
+            if (export_) export_->run.stepped(app.audio(), player_.done());
         }
-        frame_dt_ = export_tick_dt() * k; // (the scenery's fades: the frame's ticks, once)
+        frame_dt_ = export_tick_dt() * ticks; // (the scenery's fades: the ticks stepped, once)
     }
     if (exported) {
     } else if (stage_ == Stage::Select) update_select(app);
@@ -204,8 +270,25 @@ void RaceScreen::on_event(App& app, const SDL_Event& e) {
     if (stage_ == Stage::Select) xr_list_.event(e);
     if (quick_ || paused_) menu_pointer_.event(e); // (none while driving)
     else menu_pointer_.clear();
-    // Mobile: going to the background pauses the race, like the console.
-    if (e.type == SDL_EVENT_DID_ENTER_BACKGROUND && stage_ == Stage::Drive && !paused_) open_pause(app);
+    if (stage_ == Stage::Drive && !quick_ && !paused_ && scrub_allowed() && scrubber_.timeline().shown())
+        scrub_pointer_.event(e);
+    else scrub_pointer_.clear();
+    // Mobile: going to the background pauses the race, like the console, and saves it once, as well as it can,
+    // in the background save (race/suspend_saves.h): the system may close the app there. The game being closed
+    // (a computer's window, App::event) saves it the same way. SDL dispatches
+    // lifecycle events synchronously inside event processing, never mid exact-race tick; on Android WILL/DID
+    // arrive back-to-back in one call stack, after which the process blocks and can be killed with no further
+    // frames, so the capture runs here, whichever of the two events arrives first.
+    if (e.type == SDL_EVENT_WILL_ENTER_BACKGROUND || e.type == SDL_EVENT_DID_ENTER_BACKGROUND || e.type == SDL_EVENT_QUIT) {
+        if (stage_ == Stage::Drive && !paused_) open_pause(app);
+        suspend_ux::BackgroundCaptureFacts facts;
+        facts.eligible = suspend_capture_eligible();
+        facts.exit_transition = exit_transition_ >= 0;
+        facts.writing = suspend_writing_;
+        if (bg_suspend_episode_.take_capture(facts)) suspend_for_background(app);
+    }
+    if (e.type == SDL_EVENT_WILL_ENTER_FOREGROUND || e.type == SDL_EVENT_DID_ENTER_FOREGROUND)
+        bg_suspend_episode_.foreground();
     // Ours, computers: another window in front (race::focus_loss). Only while the player drives (replays,
     // demonstrations and the menus over the race play no rumble); the pause stays on when the window is back.
     if (e.type == SDL_EVENT_WINDOW_FOCUS_GAINED) focus_quiet_ = false;
@@ -355,7 +438,8 @@ void RaceScreen::init(App& app) {
             if (cars_[i].label == l || cars_[i].model == l) return int(i);
         return -1;
     };
-    if (from_menu_) resolve_launch();
+    if (suspended_) resolve_suspended_launch();
+    else if (from_menu_) resolve_launch();
     if (online_) resolve_online();
     if (!preset_.tt_event.empty())
         if (const data::Event* te = db_.event(preset_.tt_event)) { // the event's own layout (licence sections)
@@ -402,9 +486,24 @@ void RaceScreen::init(App& app) {
     // The quick menus' music follows the Menu BGM switch (music §3.3).
     menu_music_on_ = preset_.music && menu::flow::option_value(&app.config(), "menu_bgm") != "off";
     // The race playlist (the options' music list, music §2.3), kept in [options].
-    music_.load_playlist(app.audio(), *app.vfs(), app.config().get("options", "music_playlist"));
+    // Benchmarks pin one song in memory unless explicitly inheriting the profile.
+    std::optional<u64> fixed_song;
+    if (benchmark_ && benchmark_->config().music_mode == benchmark::MusicMode::Inherit) {
+        benchmark::MusicFacts music;
+        music.mode = "inherit";
+        music.write_suppressed = true;
+        music.music_source = app.config().get("options", "music_source").value_or("original");
+        music.music_mix = app.config().get("options", "music_mix").value_or("shuffle");
+        benchmark_->note_music_selection(music);
+    } else if (benchmark_)
+        fixed_song = benchmark_fixed_song(app, benchmark_);
+    if (fixed_song) music_.load_fixed_playlist(app.audio(), *app.vfs(), *fixed_song);
+    else music_.load_playlist(app.audio(), *app.vfs(), app.config().get("options", "music_playlist"));
     // Ours: the player's own songs, from the Options music list's Original / Custom / Both.
-    music_.set_custom(&app.music_library(), race::parse_music_source(app.config().get("options", "music_source").value_or("")),
+    const bool inherit_music = !benchmark_ || benchmark_->config().music_mode == benchmark::MusicMode::Inherit;
+    music_.set_custom(&app.music_library(),
+                      inherit_music ? race::parse_music_source(app.config().get("options", "music_source").value_or(""))
+                                    : race::MusicSource::Original,
                       app.config().get("options", "music_mix").value_or("shuffle") != "order");
     // Ours, [music] next_race = same: the run starts with the song the last one ended on, from
     // its start; otherwise a new song, as GT3 takes one every run (music §2.1).
@@ -423,6 +522,11 @@ void RaceScreen::init(App& app) {
     ghost_on_ = menu::flow::option_value(&app.config(), "ghost") != "off";
     wide_mode_ = menu::flow::option_value(&app.config(), "wide_mode") == "on";
     if (!preset_.event.empty()) race_event_ = preset_.event;
+    // (A preset's mod event race: its point-to-point section, as a launch from the menus finds it.)
+    if (!preset_.event.empty() && !online_ && !preset_.two_player)
+        if (const data::ModEvent* me = db_.mod_event(race_event_))
+            if (const data::ModEventRace* mr = me->race_of(race_event_); mr && mr->section && mr->section_start != mr->section_finish)
+                race_section_ = true, race_section_start_ = mr->section_start, race_section_finish_ = mr->section_finish;
     // The preset's event= runs its pool's entries as the field; a pool smaller than the race's field (Concept's pod race:
     // one entry, six cars) is drawn from as the menus' Single Race draws it.
     if (!from_menu_ && !online_ && !preset_.two_player && race_opponents_.empty())
@@ -443,8 +547,8 @@ void RaceScreen::init(App& app) {
         camera_.set_custom_cameras(cams);
         camera2_.set_custom_cameras(std::move(cams));
     }
-    camera_.set_view(g_last_view[0].mode, g_last_view[0].mirror, g_last_view[0].custom);
-    camera2_.set_view(g_last_view[1].mode, g_last_view[1].mirror, g_last_view[1].custom);
+    camera_.load_view(app.config(), 0);
+    camera2_.load_view(app.config(), 1);
     drive_camera_ = camera_.mode();
     if (preset_.cam >= 0) camera_.set_mode(CameraMode(std::clamp(preset_.cam, 0, int(CameraMode::Count) - 1)));
     if (from_menu_ || online_) begin_pending_ = true; // the course and cars on the next frame
@@ -453,6 +557,16 @@ void RaceScreen::init(App& app) {
 
 void RaceScreen::begin(App& app) {
     if (!preset_.replay.empty()) {
+        if (host_path_exists(preset_.replay)) {
+            const size_t slash = preset_.replay.find_last_of("/\\");
+            load_replay_file(app, {preset_.replay, slash == std::string::npos ? preset_.replay : preset_.replay.substr(slash + 1)});
+            if (logger_mode_ && stage_ == Stage::Drive) setup_logger(app);
+            return;
+        }
+        if (benchmark_) { // --benchmark names an input artifact, never a same-named library entry
+            error_ = "benchmark replay not found: " + preset_.replay;
+            return;
+        }
         std::vector<ReplayFile> files = list_replays(replay_dir(app));
         for (const ReplayFile& f : files)
             if (preset_.replay == "last" || f.name == preset_.replay || f.path == preset_.replay) {
@@ -483,10 +597,14 @@ void RaceScreen::log_perf(bool force) {
     if (!perf_.roll()) return;
     const render::DrawStats& ds = view_ ? view_->stats() : render::DrawStats{};
     LOG_INFO("Race perf [%s]: frame %.2f ms avg (%.0f fps), worst %.2f ms; scene draw (CPU) %.2f ms; "
-             "%d meshes drawn, %d culled, %d draw calls, %zu triangles; %d voices",
+             "%d meshes drawn, %d culled, %d draw calls, %zu triangles; %d voices; of the draw: reflections %.2f ms, wet road "
+             "%.2f ms, glare and lamps %.2f ms, clipping %.2f ms; GPU %.2f ms",
              course_name_.c_str(), perf_.avg_frame, 1000.0 / std::max(perf_.avg_frame, 0.01), perf_.peak_frame,
              perf_.avg_draw, ds.meshes_drawn, ds.meshes_culled, ds.draw_calls, ds.triangles,
-             app_ ? app_->audio().voices().active_voices() : 0);
+             app_ ? app_->audio().voices().active_voices() : 0, perf_parts_.env / std::max(perf_parts_.frames, 1),
+             perf_parts_.road / std::max(perf_parts_.frames, 1), perf_parts_.glows / std::max(perf_parts_.frames, 1),
+             perf_parts_.clip / std::max(perf_parts_.frames, 1), app_ && app_->gpu() ? app_->gpu()->gpu_frame_ms() : -1.0);
+    perf_parts_ = {};
 }
 
 } // namespace gt3r::race_screen
@@ -522,6 +640,17 @@ std::unique_ptr<Screen> make_online_race_screen(const OnlineLaunch& l) { return 
 
 std::unique_ptr<Screen> make_menu_race_screen(const menu::flow::GameRequest& r) {
     return std::make_unique<RaceScreen>(MenuLaunch{r});
+}
+
+std::unique_ptr<Screen> make_suspended_race_screen(const menu::flow::GameRequest& request,
+                                                   race::suspend::RestoredCheckpoint restored) {
+    return std::make_unique<RaceScreen>(race_screen::SuspendedLaunch{request, std::move(restored)});
+}
+
+std::unique_ptr<Screen> make_benchmark_race_screen(const menu::flow::GameRequest& r, BenchmarkSession* benchmark) {
+    auto s = std::make_unique<RaceScreen>(MenuLaunch{r}, false); // benchmark input is the file alone, never GT3R_RACE
+    s->set_benchmark(benchmark);
+    return s;
 }
 
 GT3R_REGISTER_PLAYER_SCREEN(race, "race", "Time trial", "Any car on any course, nothing to unlock; saved replays too.", 8,

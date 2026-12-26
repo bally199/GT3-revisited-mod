@@ -633,7 +633,7 @@ muffler, ASCC, TCSC; the propeller shaft unless drivetrain +0x14 is 1, 3
 or 4; the intercooler only when the turbine kit's +0x11 is set. The
 settings words are never read. Any flag → the race is
 refused: `00cmn/license_violation` when the license flag is set, else
-`00cmn/regulation_violation`. There are **no power or weight limits**. No
+`00cmn/regulation_violation`. There are **no power, weight, length, model-year or country limits**, and no tire rule but dirt tires. No
 ride car → `00cmn/ride_car`. Free run on a dirt course needs owned dirt
 tires (`hm/need_dirt_tire`).
 
@@ -1789,7 +1789,7 @@ the paint colours:
   (`0x176FD0`) fills every entry still at 0xFFFFFFFF, in entry order: in the attract demo and
   the Preview (no player car) entry 0, the followed car, as well (H: the loop starts at entry 0
   and tests only +0x08). No GT-mode or arcade event
-  sets one on the US, PAL, NTSC-J or GT3 Concept mod data; 31 licence tests and the course / F1
+  sets one on the US, PAL or NTSC-J data; 31 licence tests and the course / F1
   attract demos do (US: demo_tm, demo_stl, demo_ss11 with one entry unset, demo_f1_monac,
   demo_f1_stl).
 - With region-locked entries and more cars than free entries the original

@@ -14,10 +14,14 @@
 #include "formats/text/charset.h"
 #include "formats/texture_pack.h"
 #include "game/data/car_database.h"
+#include "game/data/mod_events.h"
+#include "game/gt_mode_mods.h"
+#include "platform/file_window.h"
 #include "platform/ios_files.h"
 #include "platform/windowless.h"
 #include "platform/music_folder.h"
 #include "platform/user_files.h"
+#include "render/mod_shaders.h"
 #include "vfs/mod_archive.h"
 
 #include <algorithm>
@@ -50,17 +54,6 @@ struct PickSlot {
     std::string path;  // empty: cancelled
     std::string error; // the dialog could not open
 };
-
-void SDLCALL on_pick(void* user, const char* const* files, int) {
-    auto* slot = static_cast<std::shared_ptr<PickSlot>*>(user);
-    {
-        std::lock_guard lock((*slot)->mutex);
-        if (!files) (*slot)->error = SDL_GetError();
-        else if (files[0]) (*slot)->path = files[0];
-        (*slot)->answered = true;
-    }
-    delete slot;
-}
 
 // Reading an archive and unpacking it, off the main thread: a big archive, or one the system
 // must fetch first, takes seconds.
@@ -267,6 +260,7 @@ public:
         layout(ui);
         const UiRect& S = ui.safe();
         const bool touch = ui.touch();
+        app.vfs()->list_textures(); // (the ones that are off: their count on this page; listed once)
         const auto& mods = app.vfs()->mods();
         sel_ = std::clamp(sel_, 0, std::max(0, int(mods.size()) - 1));
 
@@ -432,8 +426,15 @@ private:
                                                slot->answered = true;
                                            }))
             return;
-        SDL_ShowOpenFileDialog(on_pick, new std::shared_ptr<PickSlot>(pick_), app.window(), kZipFilters,
-                               SDL_arraysize(kZipFilters), nullptr, false);
+        platform::FileWindowRequest request; // SDL's window, or the game's own browser (platform/file_window.h)
+        request.extensions = platform::filter_extensions(kZipFilters, int(SDL_arraysize(kZipFilters)));
+        request.title = "Choose a mod (.zip)";
+        platform::show_file_window(app.window(), request, kZipFilters, int(SDL_arraysize(kZipFilters)),
+                                   [slot = pick_](std::string path, std::string error) {
+                                       std::lock_guard lock(slot->mutex);
+                                       slot->path = std::move(path), slot->error = std::move(error);
+                                       slot->answered = true;
+                                   });
     }
 
     void poll_pick(App& app) {
@@ -722,6 +723,8 @@ private:
                 right = std::to_string(mod.wheels.size()) + (mod.wheels.size() == 1 ? " wheel" : " wheels");
             else if (mod.texture_count() != 0)
                 right = std::to_string(mod.texture_count()) + (mod.texture_count() == 1 ? " texture" : " textures");
+            else if (!mod.shaders.empty())
+                right = std::to_string(mod.shaders.size()) + (mod.shaders.size() == 1 ? " shader pass" : " shader passes");
             const float rw = right.empty() ? 0 : Ui::text_width(right) + 10;
             ui.text(x, std::floor(cy - 10), Ui::clip(with_version(mod.name, mod.version), r.right() - x - 8 - rw),
                     s ? colors::kAccent : mod.active() ? colors::kText : colors::kDim);
@@ -765,8 +768,10 @@ private:
         count(mod.cars.size(), " car", " cars");
         count(mod.makers.size(), " maker", " makers");
         count(mod.wheels.size(), " wheel", " wheels");
+        count(mod.events.size(), " event", " events");
         count(mod.texture_count(), " texture", " textures");
         count(mod.liveries.size(), " paint or livery", " paints and liveries");
+        count(mod.shaders.size(), " shader pass", " shader passes");
         line((what.empty() ? std::string("Nothing to load") : what) + "   priority " + std::to_string(mod.priority) +
                  (!mod.for_disc ? "" : mod.enabled ? "" : "   (off on this disc)"),
              colors::kDim);
@@ -774,6 +779,15 @@ private:
                                : "For " + discs_text(mod) + (mod.for_disc ? "" : " (not this disc)"),
              mod.for_disc ? colors::kDim : colors::kBad);
         line("Folder: mods/" + mod.id, colors::kDim);
+        // Its shader passes that are not drawn, each with the first of the compiler's messages (all of them in the log).
+        if (render::ModShaders* shaders = app.gpu() ? app.gpu()->mod_shaders() : nullptr; shaders && mod.active())
+            for (const render::ModShaders::Error& e : shaders->errors()) {
+                if (std::find(mod.shaders.begin(), mod.shaders.end(), e.path) == mod.shaders.end()) continue;
+                const size_t slash = e.path.find_last_of("/\\");
+                const std::string file = slash == std::string::npos ? e.path : e.path.substr(slash + 1);
+                line(file + " is not drawn:", colors::kBad);
+                line(e.message.substr(0, e.message.find('\n')), colors::kBad);
+            }
         if (!mod.cars.empty()) {
             y += 5;
             render_cars(app, ui, mod, x, w, y, bottom);
@@ -782,7 +796,52 @@ private:
             y += 5;
             render_wheels(app, ui, mod, x, w, y, bottom);
         }
+        if (!mod.events.empty()) {
+            y += 5;
+            render_events(app, ui, mod, x, w, y, bottom);
+        }
         ui.button(lay_.remove, "Remove", false, pressed(Target::Remove));
+    }
+
+    // The mod's GT Mode events (mods/<id>/events/*.ini): each with its races, or why it is not in the game, and under it what
+    // of its file this game leaves out or changes.
+    void render_events(App& app, Ui& ui, const ModInfo& mod, float x, float w, float& y, float bottom) {
+        if (!cars_loaded_) {
+            cars_loaded_ = true;
+            db_ok_ = db_.load(*app.vfs());
+        }
+        if (y + Ui::kChar > bottom) return;
+        ui.text(x, y, mod.active() ? "Events" : "Events (the mod is off)", colors::kText);
+        y += 12;
+        for (const std::string& file : mod.events) {
+            if (y + Ui::kChar > bottom) break;
+            const std::string base = file.substr(file.find_last_of('/') + 1);
+            std::string err;
+            for (const std::string& e : db_.mod_car_errors())
+                if (e.rfind(file + ": ", 0) == 0) err = e.substr(file.size() + 2);
+            const data::ModEvent* ev = nullptr;
+            for (const data::ModEvent& e : db_.mod_events())
+                if (e.def.file == file) ev = &e;
+            std::string text = base;
+            Color c = colors::kDim;
+            if (db_ok_ && ev) {
+                const size_t n = ev->races.size();
+                text = data::mod_event_title(ev->def, app.language()) + ": " + (ev->def.championship ? "championship, " : "") + std::to_string(n) + (n == 1 ? " race" : " races");
+                c = colors::kGood;
+            } else if (db_ok_ && !err.empty()) {
+                text = base + ": " + err, c = colors::kBad;
+            } else if (db_ok_ && mod.active()) {
+                text = base + ": replaced by another mod";
+            }
+            ui.text(x + 8, y, Ui::clip(text, w - 8), c);
+            y += 11;
+            if (db_ok_)
+                for (const std::string& wn : db_.mod_car_warnings()) {
+                    if (wn.rfind(file + ": ", 0) != 0 || y + Ui::kChar > bottom) continue;
+                    ui.text(x + 16, y, Ui::clip(wn.substr(file.size() + 2), w - 16), colors::kAccent);
+                    y += 11;
+                }
+        }
     }
 
     // The mod's cars (mods/<id>/cars/*.ini): what loaded, and why the others did not. The
@@ -791,6 +850,13 @@ private:
         if (!cars_loaded_) {
             cars_loaded_ = true;
             db_ok_ = db_.load(*app.vfs());
+            dealer_warnings_.clear();
+            if (db_ok_ && !db_.mod_cars().empty())
+                if (std::optional<Bytes> mb = app.vfs()->read("menu/gt_mode.mbl")) try {
+                        dealer_warnings_ = game::mod_car_dealer_warnings(db_, menu::MblFile::parse(*mb));
+                    } catch (const std::exception& e) {
+                        LOG_INFO("mods: menu/gt_mode.mbl: %s", e.what());
+                    }
         }
         if (y + Ui::kChar > bottom) return;
         ui.text(x, y, mod.active() ? "Cars" : "Cars (the mod is off)", colors::kText);
@@ -824,12 +890,18 @@ private:
             }
             ui.text(x + 8, y, Ui::clip(text, w - 8), c);
             y += 11;
-            if (db_ok_ && car) // (body textures it draws white)
+            if (db_ok_ && car) { // (body textures it draws white; where it is sold)
                 for (const std::string& wn : db_.mod_car_warnings()) {
                     if (wn.rfind(file + ": ", 0) != 0 || y + Ui::kChar > bottom) continue;
                     ui.text(x + 16, y, Ui::clip(wn.substr(file.size() + 2), w - 16), colors::kAccent);
                     y += 11;
                 }
+                for (const auto& [label, wn] : dealer_warnings_) {
+                    if (label != car->label || y + Ui::kChar > bottom) continue;
+                    ui.text(x + 16, y, Ui::clip(wn, w - 16), colors::kAccent);
+                    y += 11;
+                }
+            }
         }
     }
 
@@ -947,6 +1019,7 @@ private:
     bool message_bad_ = false;
 
     data::CarDatabase db_;
+    std::vector<std::pair<std::string, std::string>> dealer_warnings_; // (game::mod_car_dealer_warnings)
     bool cars_loaded_ = false, db_ok_ = false;
 };
 

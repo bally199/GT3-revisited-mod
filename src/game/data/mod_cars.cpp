@@ -1,4 +1,5 @@
 #include "game/data/mod_cars.h"
+#include "game/data/mod_car_dealer.h"
 #include "game/data/weight_class.h"
 
 #include "base/config.h"
@@ -12,6 +13,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdlib>
+#include <filesystem>
 #include <cstring>
 #include <map>
 #include <set>
@@ -86,7 +88,8 @@ std::vector<std::string> words(std::string_view s) {
 // A path in a definition file: relative to the mod folder (the parent of cars/ or
 // makers/), else to the file's own folder; absolute paths as they are.
 std::string mod_path(const std::string& def_file, const std::string& p) {
-    if (p.empty() || p[0] == '/') return p;
+    // (C:/... on Windows; the text as UTF-8 on every platform, not the system's code page)
+    if (p.empty() || p[0] == '/' || std::filesystem::path(std::u8string(p.begin(), p.end())).is_absolute()) return p;
     std::string dir = def_file.substr(0, def_file.find_last_of('/') + 1);
     for (const char* sub : {"/cars/", "/makers/"}) {
         size_t n = std::strlen(sub);
@@ -389,10 +392,30 @@ std::optional<ModCarDef> parse_mod_car(std::string_view text, std::string* error
                 else if (key == "eve") d.model_time[1] = v;
                 else if (key == "night") d.model_time[2] = v;
                 else if (key == "wheel") d.wheel = v;
+                else if (key == "wheel_front") d.wheel_front = v;
+                else if (key == "wheel_rear") d.wheel_rear = v;
+                else if (key == "tire") d.tire = v;
+                else if (key == "tire_front") d.tire_front = v;
+                else if (key == "tire_rear") d.tire_rear = v;
                 else if (key == "lower_mm") {
                     if (auto n = num()) d.model_lower_mm = float(*n);
                 }
                 else known = false;
+            } else if (sn.rfind("material.", 0) == 0) {
+                // [material.<name>]: the settings of the body's materials whose names contain <name>
+                const std::string name = sec.name.substr(9);
+                if (name.empty()) return fail("[" + sec.name + "]: give a material name ([material.paint])");
+                auto it = std::find_if(d.materials.begin(), d.materials.end(),
+                                       [&](const GlbMaterialSettings& m) { return to_lower(m.name) == to_lower(name); });
+                if (it == d.materials.end()) {
+                    GlbMaterialSettings m;
+                    m.name = name;
+                    it = d.materials.insert(d.materials.end(), m);
+                }
+                std::string e;
+                const int r = parse_glb_material_key(*it, key, v, &e);
+                if (r < 0) return fail("[" + sec.name + "] " + e);
+                known = r > 0;
             } else if (sn == "lamps") {
                 std::string e;
                 const int r = race::parse_lamps_key(d.lamps, key, v, &e);
@@ -568,6 +591,17 @@ std::optional<CarRecordFile> parse_car_records(ByteSpan d, std::string* error) {
 
 namespace {
 
+// The maker and brand numbers (+0xE0, +0xE2) most of the disc's own cars named `maker` (+0x104, game text: "NISMO",
+// "Spoon", "TOYOTA") have (mod_car_dealer.h); none when no car of the disc has that maker's name.
+std::optional<MakerIds> disc_maker_ids(const CarDatabase& db, const std::string& maker) {
+    const std::string want = maker_match_key(maker);
+    if (want.empty()) return std::nullopt;
+    std::vector<MakerIds> of;
+    for (const Car& c : db.cars())
+        if (!db.mod_car(c.label) && maker_match_key(c.maker) == want) of.push_back({c.maker_id, c.brand_id, -1});
+    return usual_ids(of);
+}
+
 // A car exported from a disc (ModCarDef::records): its own records go in as they are; the shared records they refer to
 // (steering, aids, tyre sizes and compounds) are the disc's when this disc holds the same record, else added under a
 // label of the car's own. The names, maker, price and the mod's extras come from the definition, as for any mod car.
@@ -659,17 +693,15 @@ bool add_exported_car(CarDatabase& db, const ModCarDef& def, std::string* error,
     for (int slot : {3, 5, 6, 13, 18})
         if (!stock(slot)) return fail(def.records + ": no stock chassis, body, engine, drivetrain and gearbox of its own");
 
-    // The car record: its maker by name when this disc has it, the names in every language.
-    std::string maker = game(def.maker);
-    u16 maker_id = 0xFFFF;
-    for (const Car& c : db.cars())
-        if (!db.mod_car(c.label) && to_lower(c.maker) == to_lower(maker)) {
-            maker_id = c.maker_id;
-            break;
-        }
-    if (maker_id == 0xFFFF) maker_id = 0; // (no dealer of its maker here: listed with the makerless cars)
-    put16(car, 0xE0, maker_id);
-    put16(car, 0xE2, maker_id);
+    // The car record: its maker and brand by name when this disc has cars of that name, the names in every language. The
+    // record's own numbers stay when the file names its own maker (an exported NISMO car keeps NISMO's brand), names none,
+    // or names one the disc has no cars of.
+    std::string own_maker;
+    for (const CarRecordFile::Text& t : car_rec->texts)
+        if (t.offset == 0x104 && t.kind == CarRecordFile::Text::Unistring) own_maker = t.text;
+    std::string maker = def.maker.empty() ? own_maker : game(def.maker);
+    if (maker_match_key(maker) != maker_match_key(own_maker))
+        if (const std::optional<MakerIds> ids = disc_maker_ids(db, maker)) put16(car, 0xE0, u16(ids->maker)), put16(car, 0xE2, u16(ids->brand));
     const u16 name = db.add_unistring(game(def.name)), second = db.add_unistring(" ");
     for (size_t o : {0xE4, 0xF2, 0x100}) put16(car, o, name);
     for (size_t o : {0xE6, 0xF4, 0x102}) put16(car, o, second);
@@ -716,11 +748,15 @@ bool add_exported_car(CarDatabase& db, const ModCarDef& def, std::string* error,
     if (auto e = db.engine(engine_id)) ps = e->curve_peak_ps() * float(e->torque_scale_pct) / 100.0f;
     choose_arcade_class(def, float(weight), ps, m);
     m.driver_side = def.driver_side;
-    m.wheel = def.wheel;
+    m.wheel = def.wheel_front.empty() ? def.wheel : def.wheel_front;
+    m.wheel_rear = def.wheel_rear.empty() ? def.wheel : def.wheel_rear;
+    m.tire = tire_used(def) ? mod_path(def.file, def.tire) : std::string(); // (unused beside both axles' own)
+    m.tire_front = mod_path(def.file, def.tire_front);
+    m.tire_rear = mod_path(def.file, def.tire_rear);
     m.picture = mod_path(def.file, def.picture);
     m.thumb = mod_path(def.file, def.thumb);
     m.logo = mod_path(def.file, def.logo);
-    db.add_mod_car(std::move(m));
+    db.add_mod_car(std::move(m), {def.tire, def.tire_front, def.tire_rear});
     return true;
 }
 
@@ -1049,15 +1085,14 @@ bool add_mod_car(CarDatabase& db, const ModCarDef& def, std::string* error, cons
     Bytes car(donor->bytes.begin(), donor->bytes.end());
     put64(car, 0, car_code);
     for (size_t i = 0; i < parts.size(); ++i) put64(car, 8 + i * 8, parts[i]);
-    u16 maker_id = donor->maker_id;
+    // Its maker and brand (+0xE0, +0xE2): those of the disc's cars of the maker's name (`maker = NISMO`: NISSAN's maker
+    // and NISMO's brand), else the donor's.
     std::string maker = def.maker.empty() ? donor->maker : game(def.maker); // ("Citroën" finds the disc's)
-    for (const Car& c : db.cars())
-        if (!db.mod_car(c.label) && to_lower(c.maker) == to_lower(maker)) {
-            maker_id = c.maker_id;
-            break;
-        }
-    put16(car, 0xE0, maker_id);
-    put16(car, 0xE2, maker_id);
+    MakerIds ids{donor->maker_id, donor->brand_id, -1};
+    if (maker_match_key(maker) != maker_match_key(donor->maker))
+        if (const std::optional<MakerIds> named = disc_maker_ids(db, maker)) ids = *named;
+    put16(car, 0xE0, u16(ids.maker));
+    put16(car, 0xE2, u16(ids.brand));
     // Each language's name and second name (car_name_fields). The second ("SUZUKI SPORTS
     // LIMITED(J)" after "ALTO WORKS") is blank, as on most disc cars: the results and records
     // show the two together.
@@ -1122,10 +1157,15 @@ bool add_mod_car(CarDatabase& db, const ModCarDef& def, std::string* error, cons
         // Power: the curve's peak with the hidden output factor.
         choose_arcade_class(def, float(weight), peak_kw * 1.35962f * float(output_pct) / 100.0f, m);
     }
-    m.wheel = def.wheel;
+    m.wheel = def.wheel_front.empty() ? def.wheel : def.wheel_front;
+    m.wheel_rear = def.wheel_rear.empty() ? def.wheel : def.wheel_rear;
+    m.tire = tire_used(def) ? mod_path(def.file, def.tire) : std::string(); // (unused beside both axles' own)
+    m.tire_front = mod_path(def.file, def.tire_front);
+    m.tire_rear = mod_path(def.file, def.tire_rear);
     m.driver_side = def.driver_side;
     m.model_lower = def.model_lower_mm * 0.001f;
     if (def.lamps.any()) m.lamps = std::make_shared<const race::ModLamps>(def.lamps);
+    if (!def.materials.empty()) m.materials = std::make_shared<const std::vector<GlbMaterialSettings>>(def.materials);
     {
         const std::array<std::string, kCarScenes> files = resolve_model_files(def);
         for (size_t i = 0; i < kCarScenes; ++i) m.model_files[i] = mod_path(def.file, files[i]);
@@ -1158,7 +1198,7 @@ bool add_mod_car(CarDatabase& db, const ModCarDef& def, std::string* error, cons
     if (def.fit_body && def.model.empty()) { // also used for the shadows under a glTF body
         m.fit = {float(d_len), float(d_wb), float(d_width), float(d_height), float(len), float(wb), float(width), float(height)};
     }
-    db.add_mod_car(std::move(m));
+    db.add_mod_car(std::move(m), {def.tire, def.tire_front, def.tire_rear});
     return true;
 }
 
@@ -1195,6 +1235,30 @@ void load_mod_car_files(CarDatabase& db, const std::vector<std::string>& files, 
         any = true;
     }
     if (any) db.rebuild();
+}
+
+void settle_mod_car_makers(CarDatabase& db) {
+    auto disc_name = [&](const std::string& key) {
+        for (const Car& c : db.cars())
+            if (!db.mod_car(c.label) && maker_match_key(c.maker) == key) return true;
+        return false;
+    };
+    bool changed = false;
+    for (const ModCar& m : db.mod_cars()) {
+        const Car* c = db.car(m.label);
+        const Car* donor = m.donor.empty() ? nullptr : db.car(m.donor);
+        if (!c || !donor) continue; // (an exported car keeps its own maker)
+        const std::string key = maker_match_key(c->maker);
+        bool known = key.empty() || disc_name(key);
+        for (const ModMaker& mk : db.mod_makers()) known = known || maker_match_key(mk.name) == key;
+        if (known) continue;
+        db.add_mod_car_warning(m.file + ": " + not_a_maker_warning(text::game_text_to_utf8(c->maker, nullptr)));
+        Bytes car(c->bytes.begin(), c->bytes.end());
+        put16(car, 0x104, db.add_unistring(donor->maker));
+        db.put_record(TableId::Car, std::move(car));
+        changed = true;
+    }
+    if (changed) db.rebuild();
 }
 
 void load_mod_maker_file(CarDatabase& db, const std::string& file, const std::string& mod, const text::JisTable* jis) {

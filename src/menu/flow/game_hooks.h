@@ -48,6 +48,10 @@ struct GameRequest {
     std::string car;        // car id chosen in the menus (pmb element name without a leading '_'; empty = default)
     std::string car_class;  // arcade class chosen ("class_c", ...)
     std::string page;       // menu page the request came from
+    // Where the menus open again after the race (GameFlow fills it in): kept with a suspended race, whose resume comes back
+    // there.
+    std::string menu_return_set, menu_return_page;
+    int menu_return_focus = -1;
     int time_limit_s = 0;   // attract_demo: the demo's time limit in seconds (0 = none)
 
     // GT mode (filled by game/gt_mode_actions.cpp; empty / null elsewhere):
@@ -103,10 +107,11 @@ struct GameRequest {
     // own made along its main line (race::FieldConfig::made_grid). GT3's races: off.
     bool big_field = false;
     // GT mode's Expert mode rules for this race (ours: game::ExpertRules, as game::active_expert_rules gives them when
-    // the race is entered; the defaults outside GT mode or with Expert mode off): race length, tire wear, opponents and
-    // catch-up. The race applies each where its scope rules (game::career_race_laps and the rest).
+    // the race is entered; the defaults outside GT mode or with Expert mode off): race length, tire wear, opponents,
+    // catch-up and the shuffled grid. The race applies each where its scope rules (game::career_race_laps and the rest).
     int expert_laps_x = 1, expert_wear_x = 0, expert_opponents = 0;
     bool expert_catch_up = true;
+    bool expert_shuffle_grid = false;
     // Championship round (GT mode): 1-based round and round count, 0 = not a championship.
     int champ_round = 0;
     int champ_rounds = 0;
@@ -120,6 +125,10 @@ struct GameRequest {
     // tests) run as the game runs them, but nothing goes into the GT Mode save (no medals,
     // records, prizes) and the GT Mode garage settings / records menus are not offered.
     bool practice = false;
+    // Quick race: the tyre stage chosen for the player's car and for each opponent in `opponents` (race::fit_chosen_tires);
+    // -1 or past the list: the car's own tyres.
+    int tires = -1;
+    std::vector<int> opponent_tires;
     // Replay Theater / Analyzer: replay files ("" = none) and the Analyzer's view
     // (0 REPLAY, 1 GRAPH).
     std::string replay_file, replay_file2;

@@ -55,6 +55,10 @@ std::string arcade_entry_car(const std::string& entry) {
     return gt.db().car(entry) ? entry : std::string();
 }
 
+void save_arcade_records() {
+    if (GtModeSession* s = S(); s && saving_enabled()) s->save();
+}
+
 int add_time_trial_record(const std::string& code, double seconds) {
     GtModeSession* s = S();
     const int i = GtMode::time_trial_index(code);
@@ -291,6 +295,7 @@ void arcade_prepare(GameRequest& r) {
         const ExpertRules x = active_expert_rules(gt.state());
         r.expert_laps_x = x.laps_x, r.expert_wear_x = x.wear_x, r.expert_opponents = x.opponents;
         r.expert_catch_up = x.catch_up;
+        r.expert_shuffle_grid = x.shuffle_grid;
     }
     if (g1) fill_car(r, gt, g1);
     fill_condition(r, gt, g1); // single race / free run: the garage car's engine, or a fresh one
@@ -368,12 +373,12 @@ void arcade_entries(const std::string& page, const std::string& game, const std:
             for (size_t i = 0; i < g->state().garage.size(); ++i)
                 entries.push_back((car_class == "home_garage" ? "hg" : "gg") + std::to_string(i));
     } else if (page == "ar/select_car" && starts(car_class, "class_")) {
-        std::vector<std::string> imgs;
-        for (const GtData::ArcadeCar* c : gt.arcade_cars(car_class)) imgs.push_back(c->image());
-        keep_in_order(imgs);
-        // Mod cars have no picture on the page (the showroom draws them): listed by label.
+        // Every open car of the class, whether or not the page has a picture of it (mod cars, and some of
+        // a modified game's): the showroom draws the car itself.
+        entries.clear();
         for (const GtData::ArcadeCar* c : gt.arcade_cars(car_class))
-            if (gt.db().mod_car(c->label)) entries.push_back(c->label);
+            if (const std::string image = c->image(); std::find(entries.begin(), entries.end(), image) == entries.end())
+                entries.push_back(image);
     }
     // (ar/select_car_2p: each player's class row asks for that class's cars as
     // "ar/select_car", GameFlow::two_player_step.)

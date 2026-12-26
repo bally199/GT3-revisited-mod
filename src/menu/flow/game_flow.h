@@ -144,7 +144,14 @@ public:
     bool switch_due() const { return switch_frames_ == 1; }
     // Gameplay started by a request has returned: reopen the menu.
     void game_finished();
+    // A suspended race resumed over this menu, as if it had just started it: when the race ends, its result is taken and
+    // the menu opens where that race's request would have (GameRequest::menu_return_*).
+    void arm_suspended_game(const GameRequest& r);
     bool waiting_for_game() const { return waiting_game_; }
+    // Ours: asked when the title's GT Mode item is chosen. True: the caller has something to ask the player first; the title
+    // stays up, and enter_gt_mode() goes on.
+    std::function<bool()> hold_gt_mode;
+    void enter_gt_mode();
     // Messages for actions this reimplementation does not support yet
     // (memory card, replays, movies...). Unknown actions are logged too.
     std::vector<std::string> take_log();
@@ -310,6 +317,8 @@ private:
     void animate_carousel(int move, int prev = -1);
     int carousel_icon_at(float x, float y) const; // the strip icon under a point, or -1
     // The strip's window when its icons are wider than it (they scroll and are cut at its ends), else false.
+    // The strip's first icon, which sets its spacing (an entry may have none: a car without a picture).
+    const Element* first_strip_icon(const Layer* hidden) const;
     bool carousel_strip_window(SDL_FRect& window) const;
     // A strip entry's icon: "<image>_mini"; Concept's course page outside Single Race has the small "<image>_mini1"
     // (no place badge), as the original's Free Run and 2P Battle.

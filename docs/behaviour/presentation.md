@@ -825,6 +825,35 @@ What a quick menu shows behind its layout depends on the mode
   Back from an item that keeps the menu (save, load ghost, a dialog), it starts
   again from the start.
 
+### §C6 Suspending a race
+
+Ours; the game has no such thing. SUSPEND & EXIT in the pause window's "Exit race?" (§E3), or
+"Suspend & exit" in the longer list (§E4), saves the race as it stands and leaves it. The title screen (Select; a "Resume race" button
+on touch screens) and Home ("Resume race") offer it until it is finished, also after the game was closed. A resumed race
+opens paused and goes on exactly as it would have, opponents, tires and laps
+included, and its finish counts like any other: the prize, the mileage and the
+records.
+
+- Suspending does not count the race as left. Leaving or restarting a race that was
+  resumed gives up its save.
+- One race is kept per disc. Suspending a second asks before it replaces
+  the first.
+- The race is also saved when the game is closed while it runs (the window's close button,
+  or quitting), and on a phone when the game goes to the background, so a race the system
+  closed is not lost. That save is kept apart from the player's own.
+- A GT Mode race goes with the saved game it was started from. Once that game has
+  moved on (a race, a purchase, a changed car), the race can no longer be resumed.
+  So opening GT Mode asks first: "Resume race", "Open GT Mode" or "Back". Only looking
+  around in GT Mode does no harm.
+- Arcade races do not affect it, except one in the same garage car, which asks in the
+  same way ("Start new race").
+- In a time trial or license test the best time, the best run and the ghost of the
+  earlier runs come back with the race, for the runs after it and for Save Ghost.
+- Online and 2-player races, machine tests in GT Mode, demonstrations and
+  previews cannot be suspended.
+
+(`src/race/suspend_saves.h`, `src/app/screen_suspended.cpp`; docs/dev/RACE.md "Suspend and resume")
+
 ---
 
 ## §D HUD
@@ -1230,6 +1259,10 @@ whatever the items say. Each part is drawn only while its item is on:
 | tires | the tire gauge (§D7) | the same |
 | accel / brake | two gauges standing on y 435: brake (`brake_gage`) at x 68, accel (`accel_gage`) at x 88, pushed left | the same |
 
+- **Outside replay meter.** The speed, unit, gear, panel and pedal gauges move
+  left together by 106 whole frame units in 16:9 (§K3 of the presentation spec).
+  At 4:3 they stay at the table positions. Fill screen uses the same whole-unit
+  rounding for the extra width.
 - **Steering monitor.** A light gray tick from 24 to 43 units above the pivot, and
   the `steering` mark on the circle of radius 43 about the pivot, moved round it
   and turned with the steering input, up to 90 degrees either side.
@@ -1283,9 +1316,16 @@ centered in the top quarter push its top down, the others its left or right
 side. While the controls are hidden nothing moves. Distances here are in units
 of the 640 x 360 UI.
 
-- **Meters.** The cluster moves into the area's bottom-right corner. When the
-  area is narrow it is also scaled by clamp(width / 560, 0.7, 1) about its
-  bottom-right corner.
+- **Meters.** In-car, the gear panel between the two dials stays centered on
+  the picture. The dials move together just far enough to clear the controls,
+  including room for the boost gauge on turbo cars. If the cluster is wider
+  than the gap at minimum size, it straddles the gap evenly
+  (test `hud_incar_meters_beside_touch_controls`). The outside driving view
+  keeps its meter at the bottom right of the uncovered area. Both layouts
+  scale by the area's width divided by the smaller of 560 and the screen
+  width minus 80, clamped to 0.7–1. In outside replay views,
+  the speed and gear stay at their normal size beside the pedal gauges (§D9)
+  as the touch buttons appear and fade (test `hud_replay_meter_beside_pedals`).
 - **Tire gauge.** It moves up to the area's bottom; it does not move sideways.
 - **Laps / times, rank, mini-map** (`Hud::draw`, `HudData::touch_controls`,
   the controls' drawn boxes from `TouchControls::control_bounds`; test
@@ -1359,6 +1399,10 @@ past the 4:3 frame on wide screens) and darkens its band (`bg`).
   (`RaceScreen::pause_exit`). The free practice before a GT race goes back to its
   pre-race menu after the transition. The attract demo and online races leave
   straight away instead.
+  Ours: when the race can be suspended (§C6), the buttons are SUSPEND & EXIT, EXIT and
+  CANCEL, so that each says what it does (EXIT is the disc's button, and does what OK does;
+  the first is ours, in its style); with the cursor on SUSPEND & EXIT the question reads "Exit now and resume later?". With another race suspended already, the
+  longer list asks whether to replace it, and Back returns to the question.
 - **EXIT in a replay** leaves at once. The automatic replay (§C4) and a replay
   opened from a quick menu end with the §C1 transition over their frame, then
   that menu; otherwise the player drives again. In the Replay Theater it goes
@@ -1386,7 +1430,8 @@ past the 4:3 frame on wide screens) and darkens its band (`bg`).
 
 Select in the pause window opens a plain list with more options:
 
-- in a race: Resume, Restart, Watch replay, Save replay, Camera, Gearbox, Exit;
+- in a race: Resume, Restart, Watch replay, Save replay, Camera, Suspend & exit,
+  Photo mode, Gearbox, Exit;
 - in a replay: Resume replay, Restart replay, Camera, Save replay,
   Stop replay (drive), Exit;
 - online: Resume, Camera, Gearbox, Retire (back to lobby).
@@ -2354,9 +2399,11 @@ the view does not judder.
     seat. Body roll sets how much of the car's roll the view rolls with (following
     the car: none). Shown, the player's car fades out (0.25 s) while the camera is on
     or in the body looking back across it, and back in after.
-  - A new session starts in-car with the mirror. Each player's last choice (in-car,
-    chase, far chase or one of their own cameras, with the mirror state) carries
-    over to the next race; ours keeps it for the session only.
+  - Each player starts in-car with the mirror until they choose another view.
+    The camera button, pause menu and quick menu save the driving choice across
+    races and app restarts. A deleted or disabled custom camera falls back to
+    in-car with the mirror. Replay and Analyzer camera changes leave the saved
+    choice alone (test `race_camera_remember_view`).
 - **L1 held looks back.**
   - Chase: heading + π, pitch negated.
   - In-car: the forward axis reversed and the eye's z mirrored.
@@ -2860,11 +2907,24 @@ k = 0, so no glare is drawn.
   courses, §I3), the headlamp pool (node 5), node 6, then the body and wheels,
   which cover them.
 - **Level of detail.** The body, wheels and moving parts are drawn at one of the
-  model's levels of detail. GT3 picks the level from the projected size of a 3 m
-  sphere around the car; ours approximates it by the distance from the camera:
-  full detail under 30 m, the second level under 80 m, the third beyond.
-  `[video] full_car_detail = on` (the default except on phones and tablets) draws
-  every car in full detail at any distance.
+  model's levels of detail, picked by the size on screen of a 3 m sphere around
+  the car against a limit the course sets (docs/specs/presentation.md §U). At the
+  chase camera's lens a car has full detail up to 7.6 m and the second level up
+  to 22.9 m on most courses, and the third beyond. The view's own car (the
+  player's, a split-screen half's player's, a replay's followed car) keeps each
+  level twice as far, 15.1 m and 45.8 m. Special Stage Route 5 (wet) and the
+  skid pads of the license tests have half these distances. A longer lens
+  carries them farther in proportion, so a distant car a trackside camera zooms
+  in on is drawn as finely as a near one of that size; a split-screen half, whose
+  picture is smaller, brings them nearer. The rear-view mirror and the wet road's
+  reflections always have the third level, the license menu's box and the car
+  pictures full detail. Ours: a headset's view goes by the distance at the chase
+  camera's lens.
+  Ours: `[video] car_detail` (Settings → Display → Car detail in races): `original`
+  is that rule; `high` (the default on phones and tablets) draws more cars in full
+  detail than that while the game keeps 60 frames a second; `full` (the default
+  elsewhere) draws every car in full detail in every view. Photo mode and exported
+  videos draw every car in full detail on any device.
 - **Wheels.** GT3's races draw the race wheels (`wheel/`): flat rims with the
   spokes painted on and cut out, and simpler tyres; only the menus load the
   modelled rims and finer tyres (`menu/cars`, `menu/wheel`). Ours draws the
@@ -2880,8 +2940,8 @@ k = 0, so no glare is drawn.
   it (a standing rim looks a little flatter than in the menus).
 - Ours: `DrawItem::in_order` draws an item whole at its place (its opaque
   meshes, then its blended ones in model order) before later items' opaque
-  meshes: the course scenery, the wet-road frame passes and each car shadow.
-  Billboards and tire smoke stay in the depth-sorted blended pass.
+  meshes: the course scenery, its billboards, the wet-road frame passes and each
+  car shadow. Tire smoke stays in the depth-sorted blended pass.
   `DrawItem::nodes` limits an item to the meshes of a visibility list's nodes,
   in the list's order (the scenery, its billboards, the reflection map's
   scenery, the wet road's models). Where GT3 switches a view's list at once,
@@ -3106,8 +3166,11 @@ Route 5's wet class has opacity 0.09 with gravity 0.51.
 The course's sprites (slot 30, `BLBd`: trees, spectators; `race::Billboards`)
 are each a quad of the sprite type's width x height, standing on its position.
 The quads turn about the vertical to face the camera, and are re-faced only when
-the camera's right axis changes. They are alpha-tested and unlit, with vertex
-color x 2 (0x80 = 1.0).
+the camera's right axis changes. They are unlit, with vertex color x 2
+(0x80 = 1.0), and drawn as GT3 draws them: blended (Cs - Cd) As + Cd, where the
+texel x vertex alpha is exactly 1 written with depth, elsewhere blended without
+depth writes (soft leaf and crowd edges), right after the view's scenery and
+before the cars.
 
 ### §L3 Pylons
 

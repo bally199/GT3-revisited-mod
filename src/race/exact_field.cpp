@@ -9,6 +9,7 @@
 #include "race/interp.h"
 #include "race/exact_setup.h"
 #include "race/net_race.h"
+#include "sim/exact/exact_snapshot.h"
 #include "sim/exact/hybrid.h"
 #include "sim/exact/pad_read.h"
 #include "sim/exact/race.h"
@@ -86,6 +87,10 @@ u16 frame_value(float u, const std::function<ex::F(ex::F)>& shape) {
 // a wheel's pedal curves) is that pressure's fraction (from c on: the shaping's own least step).
 ex::PadFrame pad_frame(const PadState& p, const ExactHuman& h, const ex::ProgramData& d, const ex::PadConstants& k) {
     ex::PadFrame f = ex::pad_read(pad_reading(p, h), d);
+    if (p.has_clutch) { // ours: a clutch pedal (sim::exact::pedal_clutch)
+        f.flags = u8(f.flags | ex::kPadClutch);
+        f.clutch = p.clutch;
+    }
     if (h.original_response) return f;
     const ex::F one = ex::F::raw(0x3F800000);
     const std::function<ex::F(ex::F)> plain = [&](ex::F x) { return x + k.analog_jump * (one - x); };
@@ -218,6 +223,7 @@ public:
             return false;
         }
         if (opts_.playback) return build_playback(db, error);
+        if (opts_.suspended_shell) return build_suspended_shell(db, error);
         // The course's grid slots (GT3's races: at most 8 cars). A bigger field of our own (FieldConfig::made_grid) has up to
         // kMaxCars, the places past the course's table made along its main line (sim/exact/start.h made_grid_slot).
         const int table = std::min(int(course_->query->grid().size()), int(ex::kGt3Cars));
@@ -254,6 +260,7 @@ public:
             std::string label;
             ex::Equipment eq;
             std::optional<ex::DriverOverrides> driver;
+            int tires = -1; // FieldConfig::opponent_tires
         };
         std::vector<Opp> opps;
         std::vector<int> figure;
@@ -274,12 +281,15 @@ public:
             else if (i < cfg_.opponent_skills.size())
                 if (const data::Event* skill = db.event(cfg_.opponent_skills[i]); skill && skill->bytes.size() >= 0x1F4)
                     driver = ex::driver_overrides(ex::race_config(skill->bytes));
-            opps.push_back({l, *eq, driver});
+            opps.push_back({l, *eq, driver, i < cfg_.opponent_tires.size() ? cfg_.opponent_tires[i] : -1});
         }
         const int n_opp = int(opps.size());
         // The players behind the opponents (or on the given slot), player 2 next; the opponents on the other slots in their
         // order.
         int p1 = std::clamp(cfg_.player_slot >= 0 ? cfg_.player_slot : n_opp, 0, slots - 1);
+        // Ours (Expert mode > Shuffle grid): the player at the field's 80% place (race::shuffle_player_place), not on the
+        // given slot; the opponents draw the places left below.
+        if (cfg_.shuffle_grid) p1 = std::min(shuffle_player_place(n_opp + 1) - 1, slots - 1);
         int p2 = p1 + 1 < slots ? p1 + 1 : p1 - 1;
         std::vector<int> free;
         auto remote_slot = [&](int s) {
@@ -289,7 +299,11 @@ public:
             if (s != p1 && !(humans_ > 1 && s == p2) && !remote_slot(s)) free.push_back(s);
         std::vector<int> place(opps.size());
         for (size_t i = 0; i < place.size(); ++i) place[i] = int(i);
-        if (cfg_.grid_by_power) place = gt_grid_places(figure);
+        // The attempt's drawn seed (FieldConfig::shuffle_seed: one draw shared by the attempt's builds, so the pre-race
+        // entry list shows the grid the race starts on) or a fresh draw here.
+        if (cfg_.shuffle_grid)
+            place = shuffle_grid_places(n_opp, cfg_.shuffle_seed ? *cfg_.shuffle_seed : shuffle_grid_seed());
+        else if (cfg_.grid_by_power) place = gt_grid_places(figure);
         std::vector<int> slot_of(opps.size());
         for (size_t i = 0; i < place.size(); ++i) slot_of[i] = free[size_t(place[i])];
         // A free practice's grid (the pre-race menus after it): a slot for every car, each once.
@@ -309,11 +323,12 @@ public:
                          g.size(), opps.size() + 1);
             }
         }
-        if (cfg_.grid_by_power) {
+        if (cfg_.grid_by_power || cfg_.shuffle_grid) {
             std::string grid;
             for (size_t i = 0; i < opps.size(); ++i)
                 grid += (grid.empty() ? "" : ", ") + opps[i].label + " " + std::to_string(slot_of[i] + 1);
-            LOG_INFO("Race (exact): the grid by weight per power (place 1 pole): %s", grid.c_str());
+            LOG_INFO("Race (exact): the grid %s (place 1 pole): %s",
+                     cfg_.shuffle_grid ? "drawn at random" : "by weight per power", grid.c_str());
         }
         // The setup.
         ex::RaceSetup rs;
@@ -321,6 +336,8 @@ public:
         rs.db = &db;
         rs.course = course_;
         rs.made_grid = made ? ex::MadeGrid::On : ex::MadeGrid::Off;
+        rs.section = opts_.section && opts_.kind == ex::Conductor::SinglePlayer;
+        rs.section_start = opts_.section_start, rs.section_finish = opts_.section_finish;
         static const std::vector<u8> kNoEvent(0x200, 0);
         rs.event = ev && ev->bytes.size() >= 0x1F4 ? ev->bytes : ByteSpan(kNoEvent.data(), kNoEvent.size());
         ex::RaceConfig own_rules{};
@@ -370,14 +387,14 @@ public:
             rs.handicap = s32(std::lround(cfg_.handicap_m));
             rs.battle_catchup = std::clamp(cfg_.battle_catchup, 0, 2);
         }
-        // Every entry on the course's tyres, the dirt or wet records, as GT3 fits them before the race (course_tires); a recorded
-        // car (a whole-run ghost, a replay) as it raced.
+        // Every entry on the course's tyres, the dirt or wet records, as GT3 fits them before the race (course_tires), after the
+        // tyres chosen for it in Quick race (fit_chosen_tires); a recorded car (a whole-run ghost, a replay) as it raced.
         auto human = [&](const ExactHuman& h, int slot, std::string* err) -> std::optional<ex::StartEntry> {
             std::optional<ex::Equipment> eq = exact_equipment(db, h.car, err);
             if (!eq) return std::nullopt;
             ex::StartEntry e;
             e.eq = *eq;
-            ex::course_tires(db, e.eq, rs.course_category);
+            fit_chosen_tires(db, e.eq, h.tires, rs.course_category);
             e.human = 1;
             e.player = true;
             e.grid_slot = slot;
@@ -426,7 +443,7 @@ public:
         for (size_t i = 0; i < opps.size(); ++i) {
             ex::StartEntry e;
             e.eq = opps[i].eq;
-            ex::course_tires(db, e.eq, rs.course_category);
+            fit_chosen_tires(db, e.eq, opps[i].tires, rs.course_category);
             e.grid_slot = slot_of[i];
             e.best_lap = seeded ? cfg_.entry_best[i + 1] : 0x157529FF;
             e.driver = opps[i].driver;
@@ -492,8 +509,66 @@ public:
         rs_ = rs;
         rec_ = std::make_shared<ex::RaceRecord>(ex::RaceRecord::of(rs, opts_.course));
         rec_->data = exact_data_fingerprint(db, rs.entries, opts_.course_bytes(), course_);
+        install_nested_recording();
         change({0, ex::RaceChange::StartCountdown});
         finish_build(db, rs, car_labels, n_opp, p1);
+        return true;
+    }
+
+    // A fresh live shell for installing a validated suspended race. Its transient race state is irrelevant (the validated
+    // restore replaces it atomically); what matters is that its canonical entries, course, kind, data fingerprints and car
+    // views match the checkpoint closely enough for exact_install_suspended_race's strict checks.
+    bool build_suspended_shell(const data::CarDatabase& db, std::string* error) {
+        const ex::RaceRecord& r = *opts_.suspended_shell;
+        if (auto d = record_program_data(data_, r.program)) data_ = std::move(d);
+        else {
+            if (error) *error = "the suspended race was recorded with another exact program";
+            return false;
+        }
+        if (!(data_->behaviour() == r.behaviour)) {
+            if (!data_->can_behave(r.behaviour)) {
+                if (error) *error = std::string("the suspended race was recorded with ") + sim::program_name(r.behaviour.rules) + " rules";
+                return false;
+            }
+            auto d = std::make_shared<ex::ProgramData>(*data_);
+            d->set_behaviour(r.behaviour);
+            data_ = d;
+        }
+        if (r.data && r.data != exact_data_fingerprint(db, r.entries, opts_.course_bytes(), course_)) {
+            if (error) *error = "the suspended race was recorded with other car or course data";
+            return false;
+        }
+        if (r.course != opts_.course || r.kind != opts_.kind) {
+            if (error) *error = "the suspended race mode or course differs";
+            return false;
+        }
+        humans_ = 1;
+        if (r.entries.empty() || !r.entries[0].player) {
+            if (error) *error = "the suspended race has no player entry";
+            return false;
+        }
+        ex::RaceSetup rs = r.setup(*data_, db, course_);
+        if (r.kind == ex::Conductor::FreeRun) visit_ = opts_.free_run;
+        try {
+            race_ = std::make_unique<ex::ExactRace>(rs);
+        } catch (const std::exception& e) {
+            if (error) *error = std::string("exact race: ") + e.what();
+            return false;
+        }
+        rs_ = rs;
+        rec_ = std::make_shared<ex::RaceRecord>(ex::RaceRecord::of(rs, opts_.course));
+        rec_->data = exact_data_fingerprint(db, rs.entries, opts_.course_bytes(), course_);
+        install_nested_recording();
+        int first_opp = 1;
+        while (first_opp < race_->size() && race_->cars()[size_t(first_opp)].ghost) ++first_opp;
+        const int n_opp = race_->size() - first_opp;
+        std::vector<std::string> car_labels;
+        for (size_t i = 0; i < r.entries.size(); ++i) {
+            std::string label = db.label(r.entries[i].eq.car);
+            if (i == 0 && !opts_.player.car.label.empty()) label = opts_.player.car.label;
+            car_labels.push_back(label);
+        }
+        finish_build(db, rs, car_labels, n_opp, r.entries[0].grid_slot);
         return true;
     }
 
@@ -631,8 +706,29 @@ public:
 
     // A change the game makes to the race between steps: made, and recorded (a replay makes it again; while one plays, the
     // game's own are not made).
+    void record_nested(std::span<ex::PadFrame> pads) {
+        if (!play_ && rec_) rec_->add_nested(pads);
+    }
+    void install_nested_recording() {
+        if (race_) race_->set_nested_pads([this](std::span<ex::PadFrame> pads) { record_nested(pads); });
+    }
+    void apply_pending_live_changes() {
+        for (const ex::RaceChange& c : pending_changes_) ex::apply_change(*race_, c);
+        pending_changes_.clear();
+    }
+    void apply_continuation_changes() {
+        if (!continuation_active_ || !rec_ || !race_) return;
+        while (continuation_change_ < rec_->changes.size() && rec_->changes[continuation_change_].frame <= rec_->frames)
+            ex::apply_change(*race_, rec_->changes[continuation_change_++]);
+        continuation_active_ = false;
+    }
     void change(ex::RaceChange c) {
         if (play_) return;
+        if (rec_ && rec_->frames > 0 && step_depth_ == 0) {
+            rec_->add_change(c);
+            pending_changes_.push_back(c);
+            return;
+        }
         ex::apply_change(*race_, c);
         rec_->add_change(c);
     }
@@ -640,6 +736,12 @@ public:
     // --- the step ---
     void step(const sim::ControlInputs& in, double dt) {
         (void)dt;
+        struct StepDepth {
+            int& n;
+            StepDepth(int& n) : n(n) { ++n; }
+            ~StepDepth() { --n; }
+        } depth(step_depth_);
+        if (step_probe_) step_probe_(*this);
         const Uint64 t0 = SDL_GetPerformanceCounter();
         for (ex::PadFrame& f : frames_) f = {};
         if (play_) { // a replay: the recorded changes and frames
@@ -648,6 +750,8 @@ public:
                 std::copy(p.begin(), p.end(), frames_.begin());
             }
         } else {
+            apply_continuation_changes();
+            apply_pending_live_changes();
             frames_[0] = player_.pad_ ? pad_frame(*player_.pad_, opts_.player, *data_, pad_k_) : inputs_frame(in, player_.reverse_);
             // The pause menu's AT / MT while the player drives: the entry's pedal style (0 / 1) on the record.
             if (const ex::Car& c = race_->cars()[0];
@@ -667,7 +771,7 @@ public:
         std::vector<Before> before(cars_.size());
         for (size_t i = 0; i < cars_.size(); ++i) {
             const ex::Car& c = race_->cars()[i];
-            before[i] = {s16(c.laps - c.lap_base), c.sector, c.finished, c.x530};
+            before[i] = {shown_laps(c), c.sector, c.finished, c.x530};
             cars_[i].prev = cars_[i].state;
         }
         if (failed_) return;
@@ -685,7 +789,8 @@ public:
         }
         stepped_ = true;
         if (play_ && playback_.done() && !play_end_ && !jumped_) { // the replay's last frame: the recorded race again?
-            play_end_ = ex::race_hash(*race_) == play_->final_hash;
+            play_end_hash_ = ex::race_hash(*race_);
+            play_end_ = *play_end_hash_ == play_->final_hash;
             LOG_INFO("Race (exact): the replay's %u frames played; the race %s the recording", play_->frames,
                      *play_end_ ? "matches" : "DIFFERS FROM");
         }
@@ -745,7 +850,7 @@ public:
             if (k < 0 || size_t(k) >= cars_.size() || k == ghost_car_) continue;
             const ex::Car& c = race_->cars()[size_t(k)];
             const Before& b = before[size_t(k)];
-            const s16 laps = s16(c.laps - c.lap_base);
+            const s16 laps = shown_laps(c);
             if (laps > b.laps && b.laps >= 1 && !b.finished) {
                 LapCrossing x;
                 x.line = true;
@@ -988,6 +1093,7 @@ public:
     // Player 1's laps (ExactLaps).
     bool lap_done() const { return lap_done_; }
     double last_lap() const { return last_lap_s_; }
+    void set_last_lap(double seconds) { last_lap_s_ = seconds; }
     int player_laps() const { return completed(0); }
     bool player_started() const { return lap_count(0) > 0; }
     double player_distance() const { return distance(0); }
@@ -1010,8 +1116,21 @@ public:
     // 0x1E3C78 on the race's AI course: the AI drives car i on.
     bool drive_on(int i) {
         if (play_) return true; // (a replay has it among its changes)
+        if (i < 0 || i >= race_->size()) return false;
+        const ex::RaceChange c{0, ex::RaceChange::DriveOn, u8(i)};
+        if (rec_ && rec_->frames > 0 && step_depth_ == 0) {
+            ex::ExactRace probe(*race_);
+            if (continuation_active_ && rec_)
+                for (size_t k = continuation_change_; k < rec_->changes.size() && rec_->changes[k].frame <= rec_->frames; ++k)
+                    ex::apply_change(probe, rec_->changes[k]);
+            for (const ex::RaceChange& q : pending_changes_) ex::apply_change(probe, q);
+            if (!probe.drive_on(i)) return false;
+            rec_->add_change(c);
+            pending_changes_.push_back(c);
+            return true;
+        }
         const bool ok = race_->drive_on(i);
-        if (ok) rec_->add_change({0, ex::RaceChange::DriveOn, u8(i)});
+        if (ok) rec_->add_change(c);
         return ok;
     }
     void set_condition(int i, const sim::EngineCondition& c) {
@@ -1048,6 +1167,7 @@ public:
         return true;
     }
     std::optional<bool> playback_matches() const { return play_end_; }
+    std::optional<u64> playback_end_hash() const { return play_end_hash_; }
     ex::SoloRecorders* solo_recorders() { return play_ ? nullptr : race_ ? race_->recorders() : nullptr; }
     bool analysis_built() const { return analysis_; }
     void set_logger_record(bool on) {
@@ -1059,6 +1179,15 @@ public:
         jumped_ = true; // (the replay's own end no longer checks the race)
         return true;
     }
+    u32 playback_frame() const { return play_ ? playback_.frame() : 0; }
+    u32 playback_frames() const { return play_ ? play_->frames : 0; }
+    // Replay scrubbing (exact_snapshot / exact_restore): the race and its playback as they are now, and back.
+    bool can_snapshot() const { return play_ && !analysis_ && race_ && !jumped_; }
+    std::shared_ptr<const ExactFieldSnapshot> snapshot() const;
+    bool restore(const ExactFieldSnapshot& s);
+    bool live() const { return !play_ && !analysis_ && race_; } // (exact_live_snapshot)
+    std::shared_ptr<const ExactFieldSnapshot> take() const;
+    void put_back(const ExactFieldSnapshot& s);
     // A hit of car i that is not one of the collision step's (kind 2: the course's rigid bodies, the game's pylons): the
     // conductor's virtual 41 before the next step, recorded.
     void report_hit(int i, int kind) {
@@ -1066,6 +1195,80 @@ public:
     }
     // Car i's views (its state, setup and telemetry as the last step left them); null when there is no such car.
     const CarView* car_view(int i) const { return i >= 0 && size_t(i) < cars_.size() ? &cars_[size_t(i)] : nullptr; }
+    bool structural_suspend_shell() const {
+        return race_ && rec_ && !play_ && !analysis_ && humans_ == 1 && remote_.empty() && !failed_ && step_depth_ == 0;
+    }
+    void set_step_probe(std::function<void(RaceField&)> probe) { step_probe_ = std::move(probe); }
+    bool suspendable() const { return structural_suspend_shell() && rec_->frames > 0 && !closed_; }
+    bool install_suspended(std::unique_ptr<ex::ExactRace> race, const ex::RaceRecord& prefix, u32 player_entry_index,
+                           std::string* error) {
+        auto fail = [&](const char* message) {
+            if (error) *error = message;
+            return false;
+        };
+        if (!race) return fail("suspended race missing");
+        if (!structural_suspend_shell()) return fail("the field is not a live single-player exact race at a tick boundary");
+        if (step_depth_ != 0) return fail("cannot install a suspended race during a race step");
+        if (!pending_changes_.empty() || continuation_active_) return fail("the target field has unapplied race changes");
+        if (prefix.frames == 0) return fail("suspended record has no frames");
+        if (int(prefix.entries.size()) != race->size() || race->size() != int(cars_.size())) return fail("suspended race car count differs");
+        if (prefix.course != opts_.course || prefix.kind != opts_.kind) return fail("suspended race mode or course differs");
+        if (player_entry_index >= prefix.entries.size() || !prefix.entries[player_entry_index].player) return fail("suspended player entry differs");
+        if (player_entry_index != 0) return fail("suspended player entry is not player 1");
+        if (ex::race_hash(*race) != prefix.final_hash) return fail("suspended race hash differs from its record");
+        if (prefix.data != exact_data_fingerprint(*db_, rs_.entries, opts_.course_bytes(), course_)) return fail("suspended race entries or course data differ");
+        auto d = record_program_data(data_, prefix.program);
+        if (!d) return fail("suspended race was recorded with another exact program");
+        if (!(d->behaviour() == prefix.behaviour)) {
+            if (!d->can_behave(prefix.behaviour)) return fail("suspended race behaviour is not supported here");
+            auto copy = std::make_shared<ex::ProgramData>(*d);
+            copy->set_behaviour(prefix.behaviour);
+            d = copy;
+        }
+        if (prefix.behaviour.rate != int(tick_hz())) return fail("suspended race tick rate is outside this live shell");
+        u32 last = 0;
+        for (size_t k = 0; k < prefix.changes.size(); ++k) {
+            if ((k && prefix.changes[k].frame < last) || prefix.changes[k].frame > prefix.frames) return fail("suspended race changes are outside the prefix");
+            last = prefix.changes[k].frame;
+        }
+        last = 0;
+        for (size_t k = 0; k < prefix.nested.size(); ++k) {
+            if ((k && prefix.nested[k].frame < last) || prefix.nested[k].frame >= prefix.frames) return fail("suspended nested steps are outside the prefix");
+            last = prefix.nested[k].frame;
+        }
+        const ex::ExactRaceSnapshot state = ex::capture_exact_snapshot(*race);
+        if (std::any_of(state.posed.begin(), state.posed.end(), [](u8 v) { return v != 0; })) return fail("posed or online state is outside suspend v1");
+        if ((ex::exact_snapshot_features(state) & ex::suspend::kFeatureLaterBuild) != 0) return fail("later-build state is outside suspend v1");
+        auto continued = std::make_shared<ex::RaceRecord>(prefix);
+        // Install the live nested-pad recorder before any field state is replaced: allocating it here cannot leave a
+        // half-installed shell if it fails.
+        race->set_nested_pads([this](std::span<ex::PadFrame> pads) { record_nested(pads); });
+        data_ = d;
+        pad_k_ = ex::pad_constants(*data_);
+        race_ = std::move(race);
+        rec_ = std::move(continued);
+        continuation_change_ = 0;
+        while (continuation_change_ < rec_->changes.size() && rec_->changes[continuation_change_].frame < rec_->frames) ++continuation_change_;
+        continuation_active_ = continuation_change_ < rec_->changes.size();
+        pending_changes_.clear();
+        closed_.reset();
+        play_.reset();
+        playback_ = ex::RacePlayback();
+        play_end_.reset(), play_end_hash_.reset();
+        jumped_ = false, failed_ = false, stepped_ = true;
+        crossings_.clear(), pit_entries_.clear(), pod_notes_.clear(), remote_hits_.clear(), touched_.clear();
+        lap_done_ = false, last_lap_s_ = -1, step_ms_ = 0, steps_ = 0;
+        player_.pad_ = nullptr, player_.reverse_ = false;
+        pad2_ = nullptr, reverse2_ = false, in2_ = {};
+        for (ex::PadFrame& f : frames_) f = {};
+        refresh_views_from_race();
+        for (size_t i = 0; i < cars_.size(); ++i) {
+            cars_[i].prev = cars_[i].state;
+            const ex::Car& c = race_->cars()[i];
+            cars_[i].finish = c.finished ? double(c.x530) / 1000.0 : -1.0;
+        }
+        return true;
+    }
     bool ghost(float alpha, sim::VehicleState& out, const sim::VehicleSetup** setup) const {
         if (ghost_car_ < 0) return false;
         const ex::Car& c = race_->cars()[size_t(ghost_car_)];
@@ -1130,10 +1333,13 @@ private:
     }
     const CarView& opp(int i) const { return cars_.at(size_t(opp0_ + i)); }
     int id_of(int k) const { return k == 0 ? -1 : k == 1 && humans_ > 1 ? -2 : k == ghost_car_ ? -3 : k - opp0_; }
-    int lap_count(int k) const {
-        const ex::Car& c = race_->cars()[size_t(k)];
-        return std::max(0, int(c.laps) - int(c.lap_base));
+    // Car c's laps as the screen counts them: its laps less the lap base. A point-to-point section (ours) runs one lap: its
+    // start line crossings count for the ranking only (lap 1 until the car finishes, 2 after).
+    s16 shown_laps(const ex::Car& c) const {
+        if (race_->flow_inputs().section) return s16(c.finished != 0 ? 2 : 1);
+        return s16(c.laps - c.lap_base);
     }
+    int lap_count(int k) const { return std::max(0, int(shown_laps(race_->cars()[size_t(k)]))); }
     int completed(int k) const { return std::max(0, lap_count(k) - 1); }
     // Car k's laps: the lap clock since its last line crossing (lap 1: since GO), its own best (car + 0x16C4) and its race
     // entry's best and lap sum (entry + 0x11F0, + 0x220).
@@ -1156,6 +1362,7 @@ private:
     }
     double distance(int k) const {
         const ex::Car& c = race_->cars()[size_t(k)];
+        if (race_->flow_inputs().section) return double(ex::section_distance(c, course_->query->lap_length()).host());
         return double(completed(k)) * double(course_->query->lap_length().host()) + double(c.f3e4.host());
     }
     int sectors() const { return course_->query->sectors(); }
@@ -1197,12 +1404,37 @@ private:
     double last_lap_s_ = -1;
     double step_ms_ = 0;
     long long steps_ = 0;
+    int step_depth_ = 0;
+    std::vector<ex::RaceChange> pending_changes_;
+    size_t continuation_change_ = 0;
+    bool continuation_active_ = false;
+    std::function<void(RaceField&)> step_probe_;
+    void refresh_views_from_race() {
+        for (CarView& v : cars_) v.wall = v.car = 0;
+        contacts_ = 0;
+        for (const ex::CollisionHit& h : race_->hits()) {
+            if (h.car < 0 || size_t(h.car) >= cars_.size()) continue;
+            CarView& v = cars_[size_t(h.car)];
+            if (h.kind == 0) v.wall += h.strength.host();
+            else v.car = std::max(v.car, h.strength.host() * 15000.0f), ++contacts_;
+        }
+        for (size_t i = 0; i < cars_.size(); ++i) {
+            CarView& v = cars_[i];
+            const ex::Car& c = race_->cars()[i];
+            exact_state(c, v.setup, v.state, &race_->inputs().later.moods);
+            exact_telemetry(c, wear_on_, v.wall, v.tel);
+            v.impact = std::max(v.wall, v.car) * c.p.inv_mass.host();
+        }
+    }
+
     std::shared_ptr<ex::RaceRecord> rec_;         // the live race's record
     std::shared_ptr<const ex::RaceRecord> closed_; // the record as it was closed (close_recording), else none
     std::shared_ptr<const ex::RaceRecord> play_;  // the record a replay plays
     ex::RacePlayback playback_;
     std::optional<bool> play_end_;
+    std::optional<u64> play_end_hash_;
 };
+
 
 bool ExactLaps::lap_completed() const { return f_.lap_done(); }
 int ExactLaps::laps_completed() const { return f_.player_laps(); }
@@ -1241,6 +1473,56 @@ float ExactPlayer::car_impulse() const { return f_.car(car_).car; }
 float ExactPlayer::last_impact() const { return f_.car(car_).impact; }
 
 } // namespace
+
+// A replay's race at a frame: the race object (cars, flow, RNGs, sparks, collision bodies), the playback's place in its
+// record and the field's own per-step state.
+struct ExactFieldSnapshot {
+    ex::ExactRace race;
+    ex::RacePlayback playback;
+    bool stepped = false, lap_done = false, failed = false;
+    double last_lap_s = -1;
+    std::optional<bool> play_end;
+    std::optional<u64> play_end_hash;
+    std::vector<ExactField::CarView> cars; // each car's view (state, previous state, telemetry, finish)
+    size_t bytes = 0;
+};
+
+std::shared_ptr<const ExactFieldSnapshot> ExactField::snapshot() const {
+    return can_snapshot() ? take() : nullptr;
+}
+
+std::shared_ptr<const ExactFieldSnapshot> ExactField::take() const {
+    auto s = std::make_shared<ExactFieldSnapshot>(ExactFieldSnapshot{*race_, playback_, stepped_, lap_done_, failed_, last_lap_s_,
+                                                                     play_end_, play_end_hash_, cars_, 0});
+    s->race.set_nested_pads({}); // (the playback's hook into the live race; restore sets it again)
+    s->bytes = sizeof(ExactFieldSnapshot) + s->race.heap_bytes() + sizeof(ex::RacePlayback) +
+               s->cars.capacity() * sizeof(ExactField::CarView);
+    return s;
+}
+
+bool ExactField::restore(const ExactFieldSnapshot& s) {
+    if (!play_ || analysis_ || !race_) return false;
+    put_back(s);
+    return true;
+}
+
+void ExactField::put_back(const ExactFieldSnapshot& s) {
+    *race_ = s.race;
+    playback_ = s.playback;
+    race_->set_nested_pads({}); // (the next frame's playback sets it)
+    stepped_ = s.stepped;
+    lap_done_ = s.lap_done;
+    failed_ = s.failed;
+    last_lap_s_ = s.last_lap_s;
+    play_end_ = s.play_end;
+    play_end_hash_ = s.play_end_hash;
+    for (size_t i = 0; i < cars_.size() && i < s.cars.size(); ++i) cars_[i] = s.cars[i];
+    crossings_.clear();
+    pit_entries_.clear();
+    pod_notes_.clear();
+    refresh_views_from_race();
+    for (size_t i = 0; i < cars_.size() && i < s.cars.size(); ++i) cars_[i].prev = s.cars[i].prev;
+}
 
 std::unique_ptr<RaceField> make_exact_field(const RaceTrack&, const data::CarDatabase& db, const FieldConfig& cfg,
                                             std::string* error) {
@@ -1317,6 +1599,16 @@ const LapSource* exact_lap_source(const RaceField& f) {
 
 sim::exact::PadFrame exact_inputs_frame(const sim::ControlInputs& in, bool reverse) { return inputs_frame(in, reverse); }
 
+sim::ControlInputs exact_control_inputs(const sim::exact::PadFrame& frame, sim::ControlInputs base) {
+    base.steer = -float(frame.steer) / 4096.0f;
+    base.throttle = float(frame.throttle) / 4096.0f;
+    base.brake = float(frame.brake) / 4096.0f;
+    base.handbrake = frame.third > 0;
+    base.shift_up = frame.shift > 0, base.shift_down = frame.shift < 0;
+    base.controller_kind = frame.kind;
+    return base;
+}
+
 std::unique_ptr<sim::exact::ExactRace> exact_shadow(const RaceField& f, int opponent, const net::CarEntry& entry) {
     const auto* e = dynamic_cast<const ExactField*>(&f);
     return e ? e->make_shadow(opponent, entry) : nullptr;
@@ -1382,9 +1674,71 @@ std::optional<bool> exact_playback_matches(const RaceField& f) {
     return e ? e->playback_matches() : std::nullopt;
 }
 
+std::optional<u64> exact_playback_end_hash(const RaceField& f) {
+    const auto* e = dynamic_cast<const ExactField*>(&f);
+    return e ? e->playback_end_hash() : std::nullopt;
+}
+
+u32 exact_playback_frame(const RaceField& f) {
+    const auto* e = dynamic_cast<const ExactField*>(&f);
+    return e ? e->playback_frame() : 0;
+}
+
+u32 exact_playback_frames(const RaceField& f) {
+    const auto* e = dynamic_cast<const ExactField*>(&f);
+    return e ? e->playback_frames() : 0;
+}
+
+std::shared_ptr<const ExactFieldSnapshot> exact_snapshot(const RaceField& f) {
+    const auto* e = dynamic_cast<const ExactField*>(&f);
+    return e ? e->snapshot() : nullptr;
+}
+
+size_t exact_snapshot_bytes(const ExactFieldSnapshot& s) { return s.bytes; }
+
+bool exact_restore(RaceField& f, const ExactFieldSnapshot& s) {
+    auto* e = dynamic_cast<ExactField*>(&f);
+    return e && e->restore(s);
+}
+
+std::shared_ptr<const ExactFieldSnapshot> exact_live_snapshot(const RaceField& f) {
+    const auto* e = dynamic_cast<const ExactField*>(&f);
+    return e && e->live() ? e->take() : nullptr;
+}
+
+bool exact_live_restore(RaceField& f, const ExactFieldSnapshot& s) {
+    auto* e = dynamic_cast<ExactField*>(&f);
+    if (!e || !e->live()) return false;
+    e->put_back(s);
+    return true;
+}
+
 bool exact_solo_kind(sim::exact::Conductor k) {
     return k == ex::Conductor::TimeTrial || k == ex::Conductor::License || k == ex::Conductor::MachineTest ||
            k == ex::Conductor::FreeRun || k == ex::Conductor::FreePractice;
+}
+
+bool exact_suspendable(const RaceField& f) {
+    const auto* e = dynamic_cast<const ExactField*>(&f);
+    return e && e->suspendable();
+}
+
+bool exact_install_suspended_race(RaceField& f, std::unique_ptr<sim::exact::ExactRace> race,
+                                  const sim::exact::RaceRecord& prefix, u32 player_entry_index, std::string* error) {
+    auto* e = dynamic_cast<ExactField*>(&f);
+    if (!e) {
+        if (error) *error = "not an exact race field";
+        return false;
+    }
+    return e->install_suspended(std::move(race), prefix, player_entry_index, error);
+}
+
+void exact_set_last_lap(RaceField& f, double seconds) {
+    if (auto* e = dynamic_cast<ExactField*>(&f)) e->set_last_lap(seconds);
+}
+
+void exact_set_step_probe(RaceField& f, std::function<void(RaceField&)> probe) {
+    if (auto* e = dynamic_cast<ExactField*>(&f)) e->set_step_probe(std::move(probe));
 }
 
 bool exact_report_hit(RaceField& f, int car, int kind) {

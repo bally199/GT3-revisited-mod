@@ -1,6 +1,31 @@
 #version 450
 // Model vertex shader. SDL_GPU binding rules for SPIR-V vertex shaders:
 // uniform buffers live in descriptor set 1.
+// Keep the VertexUniforms instance distinct from model.frag's u. Mesa 25.0.7
+// can mistake the two blocks for each other when linking GLSL ES (Mesa #13254).
+
+#ifdef METAL
+// The depth pre-pass and the color pass must cover the same pixels. Even a subpixel
+// difference can leave black gaps along a car's edges, where depth bias cannot help.
+invariant gl_Position;
+#endif
+
+#ifdef DEPTH_ONLY
+// Minimal vertex shader for depth-only / prepass / depth-reset / alpha-fill / alpha-zero draws
+// (paired with no_color_frag / alpha_fill_frag / alpha_zero_frag): zero varyings, 1 UBO.
+layout(location = 0) in vec3 a_pos;
+layout(set = 1, binding = 0) uniform VertexUniforms {
+    mat4 mvp;
+    mat4 model;
+    mat4 normal_mat;
+    vec4 view_z;
+    vec4 fog;
+    vec4 far_clip;
+    vec4 spin_axis;
+    vec4 spin_pivot;
+} vu;
+void main() { gl_Position = vu.mvp * vec4(a_pos, 1.0); }
+#else
 
 #ifdef CLIPPED
 // A corner of a triangle GT3's VU clips at the guard band (render/guard_band.h, View3D): the
@@ -37,7 +62,7 @@ layout(set = 1, binding = 0) uniform VertexUniforms {
     // turned by -k x spin_axis.w about the axis spin_axis.xyz through spin_pivot (model space).
     vec4 spin_axis;
     vec4 spin_pivot;
-} u;
+} vu;
 
 // GT3's VU lighting, evaluated per vertex (set when the primitive has a scene::Material):
 // the same rows as the fragment uniforms' GT3 lighting.
@@ -63,12 +88,16 @@ layout(set = 1, binding = 1) uniform VertexLighting {
     vec4 vertex_color;   // x = 1: a_color's RGB are GS bytes (0x80 = 128), a factor up to 255/128
 } l;
 
+#ifndef FAST_VERT
 layout(location = 0) out vec3 v_normal;
+#endif
 layout(location = 1) out vec2 v_uv;
-// The vertex colour; times the clip w with the guard band (u.fog.w > 0): linear in screen space,
+// The vertex colour; times the clip w with the guard band (vu.fog.w > 0): linear in screen space,
 // as the GS interpolates it (model.frag).
 layout(location = 2) out vec4 v_color_in;
+#ifndef FAST_VERT
 layout(location = 3) out vec3 v_world;
+#endif
 // GT3's lighting factor (texel or 1 x this) and fog amount, per vertex. The GS interpolates both
 // linearly in screen space, not perspective-correct: they go out times the clip w, and
 // model.frag multiplies them by gl_FragCoord.w (1 / w), which turns the GPU's perspective-correct
@@ -95,9 +124,15 @@ struct Vert {
 
 Vert vertex(vec3 pos, vec3 nrm, vec2 uv, vec4 a_col) {
     Vert o;
-    o.clip = u.mvp * vec4(pos, 1.0);
-    o.world = (u.model * vec4(pos, 1.0)).xyz;
-    o.normal = mat3(u.normal_mat) * nrm;
+    o.clip = vu.mvp * vec4(pos, 1.0);
+#ifdef FAST_VERT
+    bool need_world = vu.fog.z > 0.5 || l.eye_dir.w > 1.5;
+    o.world = need_world ? (vu.model * vec4(pos, 1.0)).xyz : vec3(0.0);
+    o.normal = l.eye_dir.w > 0.5 ? mat3(vu.normal_mat) * nrm : vec3(0.0, 1.0, 0.0);
+#else
+    o.world = (vu.model * vec4(pos, 1.0)).xyz;
+    o.normal = mat3(vu.normal_mat) * nrm;
+#endif
     o.uv = uv;
     // The GS's texel x colour >> 7: 0x80 = 1.0 and past it up to 255/128 (scene::kVertexColor2x);
     // other packets store 0x80 as 1.0.
@@ -166,17 +201,17 @@ Vert vertex(vec3 pos, vec3 nrm, vec2 uv, vec4 a_col) {
 // 1 - F / 255, from the view depth W like the VU's transform: F = trunc(b' + 0.1 +
 // (255 - b') min(W, A) / W), b' = 255 b. A corner GT3 clips gets its own (from its own W).
 float fog_at(vec3 world) {
-    if (u.fog.z < 0.5) return 0.0;
-    float W = max(-(dot(u.view_z.xyz, world) + u.view_z.w), 1e-4);
-    float b = clamp(255.0 * (1.0 - u.fog.y), 0.0, 255.0);
-    float F = floor(b + 0.1 + (255.0 - b) * min(W, u.fog.x) / W);
+    if (vu.fog.z < 0.5) return 0.0;
+    float W = max(-(dot(vu.view_z.xyz, world) + vu.view_z.w), 1e-4);
+    float b = clamp(255.0 * (1.0 - vu.fog.y), 0.0, 255.0);
+    float F = floor(b + 0.1 + (255.0 - b) * min(W, vu.fog.x) / W);
     return 1.0 - min(F, 255.0) / 255.0;
 }
 
 // GT3's guard band (render/guard_band.h): beyond |x| = 2 w or |y| = 2 w, nearer than its near plane
 // or farther than its far plane.
 bool outside(vec4 c) {
-    return c.w < u.fog.w || abs(c.x) > 2.0 * c.w || abs(c.y) > 2.0 * c.w || (u.far_clip.x > 0.0 && c.w > u.far_clip.x);
+    return c.w < vu.fog.w || abs(c.x) > 2.0 * c.w || abs(c.y) > 2.0 * c.w || (vu.far_clip.x > 0.0 && c.w > vu.far_clip.x);
 }
 
 void main() {
@@ -203,23 +238,30 @@ void main() {
     vec3 pos = a_pos, normal = a_normal;
 #ifdef SPIN_COPIES
     v_copy = gl_InstanceIndex;
-    float t = -u.spin_axis.w * float(gl_InstanceIndex), co = cos(t), si = sin(t);
-    vec3 ax = u.spin_axis.xyz, d = pos - u.spin_pivot.xyz;
-    pos = u.spin_pivot.xyz + d * co + cross(ax, d) * si + ax * dot(ax, d) * (1.0 - co);
+    float t = -vu.spin_axis.w * float(gl_InstanceIndex), co = cos(t), si = sin(t);
+    vec3 ax = vu.spin_axis.xyz, d = pos - vu.spin_pivot.xyz;
+    pos = vu.spin_pivot.xyz + d * co + cross(ax, d) * si + ax * dot(ax, d) * (1.0 - co);
     normal = normal * co + cross(ax, normal) * si + ax * dot(ax, normal) * (1.0 - co);
 #endif
     Vert o = vertex(pos, normal, a_uv, a_color);
     gl_Position = o.clip;
+#ifndef FAST_VERT
     v_world = o.world;
     v_normal = o.normal;
+#endif
     v_uv = o.uv;
     vec4 color = o.color;
     vec3 lit = o.lit;
     // The clipped draw has the triangles with a vertex beyond the guard band (View3D); the other
     // items are cut at the far plane.
-    float drop = u.fog.w > 0.0 ? (outside(o.clip) ? 1.0 : 0.0) : u.far_clip.x > 0.0 ? o.clip.w - u.far_clip.x : 0.0;
+    float drop = vu.fog.w > 0.0 ? (outside(o.clip) ? 1.0 : 0.0) : vu.far_clip.x > 0.0 ? o.clip.w - vu.far_clip.x : 0.0;
 #endif
-    v_color_in = u.fog.w > 0.0 ? color * gl_Position.w : color;
+    v_color_in = vu.fog.w > 0.0 ? color * gl_Position.w : color;
     v_lit_w = lit * gl_Position.w;
+#ifdef FAST_VERT
+    v_fog_w = vec2(fog_at(o.world) * gl_Position.w, drop);
+#else
     v_fog_w = vec2(fog_at(v_world) * gl_Position.w, drop);
+#endif
 }
+#endif

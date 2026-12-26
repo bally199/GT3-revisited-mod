@@ -124,19 +124,17 @@ net::UpdateLinks Updates::links() const { return net::update_links(url_, net::th
 std::string Updates::status_text() const {
     switch (state_) {
     case State::Checking: return "Checking...";
-    case State::Failed:
-        return "Could not check (" + error_ + ")" + (known() ? "; last known: " + latest_.number() : "");
+    case State::Failed: return "Check failed (" + error_ + ")";
     default: break;
     }
-    if (!known()) return checked_.empty() ? "Not checked yet" : "The server announces no release";
-    if (launcher_) // the launcher installs releases: only what online play needs
-        return required() ? "Update required to play online: version " + min_online_.number() : "Up to date for online play";
-    if (required()) return "Update required to play online: version " + latest_.number();
+    if (!known()) return checked_.empty() ? "Not checked yet" : "No release information available";
+    if (required()) return "Update required for online play";
+    if (launcher_) return "Up to date for online play";
     if (available()) return "Version " + latest_.number() + " is available";
     return "Up to date";
 }
 
-static bool open_url(const std::string& url) {
+bool open_web_page(const std::string& url) {
     if (url.empty()) return false;
     if (platform::windowless()) { // a scripted run opens no browser
         LOG_INFO("Windowless run: not opening %s", url.c_str());
@@ -150,9 +148,9 @@ static bool open_url(const std::string& url) {
     return true;
 }
 
-bool Updates::open_download() const { return open_url(links().download); }
+bool Updates::open_download() const { return open_web_page(links().download); }
 
-bool Updates::open_notes() const { return open_url(links().notes); }
+bool Updates::open_notes() const { return open_web_page(links().notes); }
 
 void Updates::note_required(App& app, const net::UpdateRequired& u) {
     // The relay's own word: our version is below its min_online (it does not say which).

@@ -30,6 +30,8 @@
 	<true/>
 	<key>GCSupportsControllerUserInteraction</key>
 	<true/>
+	<key>NSLocalNetworkUsageDescription</key>
+	<string>GT3 Revisited finds and joins online battles on your local network.</string>
 	<key>CFBundleURLTypes</key>
 	<array>
 		<dict>
@@ -39,6 +41,15 @@
 			<array>
 				<!-- Discord starts the game for a Join through discord-<application id> (app/presence.h) -->
 				<string>discord-1570301497529344040</string>
+			</array>
+		</dict>
+		<dict>
+			<key>CFBundleURLName</key>
+			<string>Join link</string>
+			<key>CFBundleURLSchemes</key>
+			<array>
+				<!-- gt3r://join/<CODE> opens Online battle joining that session (net/join_link.h) -->
+				<string>gt3r</string>
 			</array>
 		</dict>
 	</array>

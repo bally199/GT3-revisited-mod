@@ -1,33 +1,231 @@
 package org.gt3revisited.gt3r;
 
 import android.Manifest;
+import android.app.ActivityManager;
 import android.content.ActivityNotFoundException;
+import android.content.ClipData;
 import android.content.Intent;
 import android.content.pm.PackageManager;
 import android.database.Cursor;
+import android.graphics.Rect;
+import android.hardware.display.DisplayManager;
 import android.net.Uri;
 import android.os.Build;
+import android.os.Bundle;
 import android.os.Environment;
 import android.os.storage.StorageManager;
 import android.os.storage.StorageVolume;
 import android.provider.DocumentsContract;
 import android.provider.OpenableColumns;
 import android.provider.Settings;
+import android.util.DisplayMetrics;
 import android.util.Log;
+import android.view.Display;
 import android.view.DisplayCutout;
 import android.view.RoundedCorner;
 import android.view.View;
 import android.view.WindowInsets;
+import android.view.WindowManager;
 
 import org.libsdl.app.SDLActivity;
 
 import java.io.File;
+import java.util.List;
+import java.util.concurrent.atomic.AtomicReference;
 
 /** Hosts the native engine. SDL is statically linked into libmain.so. */
 public class GT3Activity extends SDLActivity {
     @Override
     protected String[] getLibraries() {
         return new String[] { "main" };
+    }
+
+    // Join links (gt3r://join/<code>, src/net/join_link.h) from the browser or Discord: at launch
+    // (onCreate) or while the game runs (onNewIntent, the activity being singleTask). The
+    // game asks for them with takeJoinLink. SDL would hand a launch intent's path to the game as
+    // a dropped file, so the link's intent is replaced before SDL reads it.
+    private static volatile String joinLink;
+
+    /** The scheme of the game's join links (net::set_join_link_config); a game built on this one overrides it. */
+    protected String joinLinkScheme() {
+        return "gt3r";
+    }
+
+    private boolean keepJoinLink(Intent intent) {
+        Uri data = intent != null && Intent.ACTION_VIEW.equals(intent.getAction()) ? intent.getData() : null;
+        if (data == null || !joinLinkScheme().equalsIgnoreCase(data.getScheme())) return false;
+        joinLink = data.toString();
+        return true;
+    }
+
+    @Override
+    protected void onCreate(Bundle savedInstanceState) {
+        if (keepJoinLink(getIntent())) setIntent(new Intent(Intent.ACTION_MAIN));
+        super.onCreate(savedInstanceState);
+    }
+
+    // The display's refresh rate ([video] limit_60fps; not in the headset build, which never asks): the mode asked
+    // for, and SDL told when the rate changes. SDL reads it only when the surface changes, which a switch of the rate
+    // alone does not do.
+    private DisplayManager.DisplayListener refreshListener;
+    private float refreshRate; // the last SDL was told
+
+    /**
+     * Called from native code (src/platform/display_rate.cpp): asks for the display's 60 Hz mode (`limit60`; none: the
+     * system's choice) or its fastest, at its current size. Without a wish of its own a game is held at the system's
+     * default rate for games (60 on many phones whose screens run at 90 or 120 Hz).
+     */
+    public boolean preferRefreshRate(boolean limit60) {
+        runOnUiThread(() -> {
+            Display d = getWindowManager().getDefaultDisplay();
+            if (d == null || isDestroyed()) return;
+            followRefreshRate();
+            Display.Mode now = d.getMode(), best = null;
+            for (Display.Mode m : d.getSupportedModes()) {
+                if (m.getPhysicalWidth() != now.getPhysicalWidth() || m.getPhysicalHeight() != now.getPhysicalHeight()) continue;
+                float hz = m.getRefreshRate();
+                if (limit60 && Math.abs(hz - 60) > 1) continue; // (59.94 too)
+                if (best == null || (limit60 ? Math.abs(hz - 60) < Math.abs(best.getRefreshRate() - 60) : hz > best.getRefreshRate()))
+                    best = m;
+            }
+            WindowManager.LayoutParams p = getWindow().getAttributes();
+            p.preferredDisplayModeId = best != null ? best.getModeId() : 0;
+            p.preferredRefreshRate = best != null ? best.getRefreshRate() : 0;
+            getWindow().setAttributes(p);
+            Log.i("GT3R", "Display mode asked: " + (best != null ? best.getRefreshRate() + " Hz" : "the system's choice")
+                  + " (" + d.getRefreshRate() + " Hz now)");
+        });
+        return true;
+    }
+
+    /**
+     * Called from native code (src/platform/display_rate.cpp, the thermal governor): the display's refresh rates at its
+     * current size, the fastest first.
+     */
+    public float[] refreshRates() {
+        Display d = getWindowManager().getDefaultDisplay();
+        if (d == null) return null;
+        Display.Mode now = d.getMode();
+        java.util.TreeSet<Float> rates = new java.util.TreeSet<>(java.util.Collections.reverseOrder());
+        for (Display.Mode m : d.getSupportedModes())
+            if (m.getPhysicalWidth() == now.getPhysicalWidth() && m.getPhysicalHeight() == now.getPhysicalHeight())
+                rates.add(m.getRefreshRate());
+        float[] out = new float[rates.size()];
+        int i = 0;
+        for (Float r : rates) out[i++] = r;
+        return out;
+    }
+
+    /**
+     * Called from native code (src/platform/display_rate.cpp, the thermal governor): asks for the display mode at
+     * {@code hz} at its current size (0: the system's choice), and tells SDL when the rate changes, as preferRefreshRate.
+     */
+    public void preferRefreshRateHz(float hz) {
+        runOnUiThread(() -> {
+            Display d = getWindowManager().getDefaultDisplay();
+            if (d == null || isDestroyed()) return;
+            followRefreshRate();
+            // Keep the choice of mode with Android. A forced mode ID could require a visible switch in mid-race.
+            WindowManager.LayoutParams p = getWindow().getAttributes();
+            if (p.preferredDisplayModeId == 0 && p.preferredRefreshRate == hz) return;
+            p.preferredDisplayModeId = 0;
+            p.preferredRefreshRate = hz;
+            getWindow().setAttributes(p);
+            Log.i("GT3R", "Display refresh asked: " + (hz > 0 ? hz + " Hz" : "the system's choice")
+                  + " (" + d.getRefreshRate() + " Hz now)");
+        });
+    }
+
+    private void followRefreshRate() {
+        if (refreshListener != null) return;
+        refreshListener = new DisplayManager.DisplayListener() {
+            @Override public void onDisplayAdded(int id) {}
+            @Override public void onDisplayRemoved(int id) {}
+            @Override public void onDisplayChanged(int id) {
+                if (id == Display.DEFAULT_DISPLAY) tellRefreshRate();
+            }
+        };
+        getSystemService(DisplayManager.class).registerDisplayListener(refreshListener, null);
+        tellRefreshRate(); // (it may have changed since the surface did)
+    }
+
+    private void tellRefreshRate() {
+        Display d = getWindowManager().getDefaultDisplay();
+        if (d == null || mSurface == null || d.getRefreshRate() == refreshRate) return;
+        Rect surface = mSurface.getHolder().getSurfaceFrame();
+        if (surface.width() <= 0 || surface.height() <= 0) return; // (no surface: SDL reads the rate with the next one)
+        refreshRate = d.getRefreshRate();
+        DisplayMetrics real = new DisplayMetrics(); // (the rest as SDLSurface.surfaceChanged gives it)
+        d.getRealMetrics(real);
+        nativeSetScreenResolution(surface.width(), surface.height(), real.widthPixels, real.heightPixels,
+                                  real.densityDpi / 160.0f, refreshRate);
+        onNativeResize();
+    }
+
+    @Override
+    protected void onNewIntent(Intent intent) {
+        if (keepJoinLink(intent)) return;
+        super.onNewIntent(intent);
+    }
+
+    /** Called from native code (src/app/presence.cpp): a join link opened since the last call, or null. */
+    public String takeJoinLink() {
+        String link = joinLink;
+        joinLink = null;
+        return link;
+    }
+
+    // The device test (src/platform/device_test_process.h): DeviceTestActivity in a process of its own, so a driver
+    // that crashes or hangs on some setting takes only that process down. The game follows it through its result file.
+    private static final String DEVICE_TEST_PROCESS = ":devicetest";
+    private long deviceTestStarted;
+    private boolean deviceTestSeen;
+
+    /** The test's activity: one that runs this game (a game built on this engine names its own). */
+    protected Class<?> deviceTestActivity() {
+        return DeviceTestActivity.class;
+    }
+
+    /** Called from native code: starts the test's activity with these arguments. */
+    public boolean startDeviceTest(String[] args) {
+        try {
+            Intent intent = new Intent(this, deviceTestActivity());
+            intent.putExtra(DeviceTestActivity.EXTRA_ARGS, args);
+            intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_NO_ANIMATION);
+            deviceTestStarted = android.os.SystemClock.elapsedRealtime();
+            deviceTestSeen = false;
+            startActivity(intent);
+            return true;
+        } catch (RuntimeException e) {
+            Log.w("GT3R", "Device test: cannot start", e);
+            return false;
+        }
+    }
+
+    private int deviceTestPid() {
+        ActivityManager am = (ActivityManager) getSystemService(ACTIVITY_SERVICE);
+        List<ActivityManager.RunningAppProcessInfo> list = am != null ? am.getRunningAppProcesses() : null;
+        if (list == null) return 0;
+        String name = getPackageName() + DEVICE_TEST_PROCESS;
+        for (ActivityManager.RunningAppProcessInfo p : list)
+            if (name.equals(p.processName)) return p.pid;
+        return 0;
+    }
+
+    /** Called from native code: whether the test's process runs (or, for its first 10 s, has not started yet). */
+    public boolean deviceTestRunning() {
+        if (deviceTestPid() != 0) {
+            deviceTestSeen = true;
+            return true;
+        }
+        return !deviceTestSeen && android.os.SystemClock.elapsedRealtime() - deviceTestStarted < 10000;
+    }
+
+    /** Called from native code: ends a test that stopped answering. */
+    public void stopDeviceTest() {
+        int pid = deviceTestPid();
+        if (pid != 0) android.os.Process.killProcess(pid);
+        deviceTestSeen = true;
     }
 
     // The game's Quit (SDL's main returned): SDL finishes the activity but keeps the process, which
@@ -42,15 +240,73 @@ public class GT3Activity extends SDLActivity {
 
     @Override
     protected void onDestroy() {
+        if (refreshListener != null) getSystemService(DisplayManager.class).unregisterDisplayListener(refreshListener);
+        refreshListener = null;
         super.onDestroy();
         if (mSDLMainFinished) android.os.Process.killProcess(android.os.Process.myPid());
     }
 
-    // The disc image comes from the system file picker as a content:// URI.
-    // Keep read access across app restarts so the remembered disc (and the
-    // recent-discs list) still opens next launch.
+    // Android can reclaim the game while Files is open. A fixed request code lets the new
+    // activity accept the answer even when SDL's original dialog callback is gone.
+    private static final int REQUEST_DISC = 0x6736;
+    private final AtomicReference<String> discPick = new AtomicReference<>();
+
+    /** Called on the game thread. ISO and CHD files can have no known MIME type. */
+    public boolean pickDisc() {
+        runOnUiThread(() -> {
+            Intent intent = new Intent(Intent.ACTION_OPEN_DOCUMENT)
+                    .addCategory(Intent.CATEGORY_OPENABLE)
+                    .setType("*/*")
+                    .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION);
+            try {
+                startActivityForResult(intent, REQUEST_DISC);
+            } catch (ActivityNotFoundException | SecurityException e) {
+                Log.w("GT3R", "Cannot open the disc picker", e);
+                discPick.set("unavailable");
+            }
+        });
+        return true;
+    }
+
+    private void onDiscPicked(int resultCode, Intent data) {
+        if (resultCode == RESULT_CANCELED) {
+            discPick.set("");
+            return;
+        }
+        Uri uri = resultCode == RESULT_OK && data != null ? data.getData() : null;
+        if (resultCode == RESULT_OK && data != null && uri == null) {
+            ClipData clip = data.getClipData();
+            if (clip != null && clip.getItemCount() == 1) uri = clip.getItemAt(0).getUri();
+        }
+        if (uri == null || !"content".equals(uri.getScheme())) {
+            discPick.set("missing");
+            return;
+        }
+        keepReadAccess(data, uri);
+        discPick.set(uri.toString());
+    }
+
+    /** Called at startup and while a pick is pending. Null means no answer, empty means canceled. */
+    public String takeDiscPick() {
+        return discPick.getAndSet(null);
+    }
+
+    // Keep the chosen image and recent discs readable on subsequent launches.
+    private void keepReadAccess(Intent data, Uri uri) {
+        if ((data.getFlags() & Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION) == 0) return;
+        try {
+            getContentResolver().takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION);
+        } catch (SecurityException e) {
+            Log.w("GT3R", "Could not keep access to " + uri, e);
+        }
+    }
+
     @Override
     protected void onActivityResult(int requestCode, int resultCode, Intent data) {
+        if (requestCode == REQUEST_DISC) {
+            onDiscPicked(resultCode, data);
+            return;
+        }
         if (requestCode == REQUEST_MUSIC_FOLDER) {
             Uri tree = resultCode == RESULT_OK && data != null ? data.getData() : null;
             String path = tree != null ? treePath(tree) : null;
@@ -65,15 +321,7 @@ public class GT3Activity extends SDLActivity {
             folderPick = tree == null ? "C" : own != null ? "P" + own : documents().keep(tree) ? "T" + tree : "K";
             return;
         }
-        if (resultCode == RESULT_OK && data != null && data.getData() != null
-                && (data.getFlags() & Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION) != 0) {
-            Uri uri = data.getData();
-            try {
-                getContentResolver().takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION);
-            } catch (SecurityException e) {
-                Log.w("GT3R", "Could not keep access to " + uri, e);
-            }
-        }
+        if (resultCode == RESULT_OK && data != null && data.getData() != null) keepReadAccess(data, data.getData());
         super.onActivityResult(requestCode, resultCode, data);
     }
 
@@ -176,6 +424,7 @@ public class GT3Activity extends SDLActivity {
     public String docUri(String path) { return documents().uri(path); }
     public String docInfo(String path) { return documents().info(path); }
     public String[] docList(String dir) { return documents().list(dir); }
+    public String[] docWalk(String dir, int depth) { return documents().walk(dir, depth); }
     public String docCreate(String path, boolean dir) { return documents().create(path, dir); }
     public boolean docRemove(String path) { return documents().remove(path); }
     public boolean docRename(String from, String to) { return documents().rename(from, to); }

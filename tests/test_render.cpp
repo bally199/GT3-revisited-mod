@@ -1,18 +1,30 @@
 // Renderer workstream tests (CPU only: math, camera, procedural models).
 
 #include "render/camera.h"
+#include "render/cinema_pass.h"
 #include "render/dynamic_scale.h"
 #include "render/gamma_pass.h"
 #include "render/gpu_context.h"
 #include "render/gpu_model.h"
 #include "render/guard_band.h"
 #include "render/math3d.h"
+#include "render/shaders/generated/model_clip_vert.h"
+#include "render/shaders/generated/model_frag.h"
+#include "render/shaders/generated/model_frag_copy.h"
+#include "render/shaders/generated/model_frag_fast.h"
+#include "render/shaders/generated/model_frag_filter.h"
+#include "render/shaders/generated/model_frag_plain.h"
+#include "render/shaders/generated/model_vert.h"
+#include "render/shaders/generated/model_vert_copy.h"
+#include "render/shaders/generated/model_vert_fast.h"
 #include "render/test_models.h"
 #include "render/view3d.h"
 #include "test_framework.h"
 
 #include <algorithm>
 #include <cmath>
+#include <cstring>
+#include <string_view>
 
 using namespace gt3r;
 using namespace gt3r::render;
@@ -57,6 +69,49 @@ TEST(render_half_size_averages_each_block) {
     CHECK(h.size() == 2 && h[0] == 0x00000080u && h[1] == 0x00000020u);
 }
 
+TEST(render_prepared_model_levels_and_indices) {
+    // GpuModel::prepare off the drawing thread: 16-bit indices when every mesh fits, each texture's mip levels made
+    // ahead (level 0 the picture's own texels), compressed blocks for every level of a large opaque picture, and
+    // nothing for a texture without texels.
+    scene::Model m;
+    scene::Mesh mesh;
+    mesh.vertices.resize(3);
+    mesh.indices = {0, 1, 2};
+    mesh.primitives.push_back({0, 3, 0});
+    m.meshes.push_back(mesh);
+    scene::Texture small;
+    small.width = 32, small.height = 16;
+    std::vector<u32> texels(32 * 16);
+    for (size_t i = 0; i < texels.size(); ++i) texels[i] = 0xFF000000u | u32(i * 2654435761u >> 8);
+    small.rgba = texels;
+    scene::Texture big;
+    big.width = big.height = 512;
+    big.rgba = scene::Texels(size_t(512) * 512, 0xFF336699u);
+    scene::Texture empty; // no texels
+    empty.width = empty.height = 8;
+    m.textures = {small, big, empty};
+
+    GpuModel::Prepared p = GpuModel::prepare(BlockFormat::BC7, m);
+    CHECK(p.index16 && p.indices.empty() && p.indices16 == std::vector<u16>({0, 1, 2}));
+    CHECK(p.vertices.size() == 3 && p.meshes.size() == 1 && p.textures.size() == 3 && p.levels.size() == 3);
+    const PreparedTexture& a = p.levels[0];
+    CHECK(a.width == 32 && a.height == 16 && !a.compressed && a.made_for == BlockFormat::BC7);
+    CHECK(a.texels.size() + 1 == mip_levels(32, 16) && a.blocks.empty());
+    CHECK(a.texels[0] == half_size(texels.data(), 32, 16));
+    CHECK(a.texels.back().size() == 1);
+    const PreparedTexture& b = p.levels[1];
+    CHECK(b.compressed && b.blocks.size() == mip_levels(512, 512) && b.texels.empty());
+    CHECK(b.blocks[0].size() == size_t(512 / 4) * (512 / 4) * 16);
+    CHECK(p.levels[2].width == 0);
+
+    // Without a block format nothing is compressed; a mesh past 65535 vertices takes 32-bit indices.
+    m.meshes[0].vertices.resize(70000);
+    m.meshes[0].indices = {0, 1, 69999};
+    p = GpuModel::prepare(BlockFormat::None, m);
+    CHECK(!p.index16 && p.indices16.empty() && p.indices == std::vector<u32>({0, 1, 69999}));
+    CHECK(!p.levels[1].compressed && p.levels[1].texels.size() + 1 == mip_levels(512, 512));
+}
+
 TEST(render_pending_gpu_work_waits_past_a_limit_until_a_frame) {
     PendingGpuWork w;
     for (u32 i = 1; i < PendingGpuWork::kMaxSubmits; ++i) CHECK(!w.add(1, 1024));
@@ -92,6 +147,18 @@ int run_frames(render::DynamicScale& d, double hz, double gpu_at_1, double cpu_m
     return changes;
 }
 } // namespace
+
+TEST(dynamic_scale_follows_refresh_rate) {
+    render::DynamicScale d;
+    d.reset(1.0f, 60, 0.8f);
+    d.set_refresh(90); // every 2nd refresh
+    CHECK(std::abs(d.target_ms() - 2000.0 / 90) < 0.01);
+    CHECK(d.scale() == 0.8f && d.max_scale() == 1.0f);
+    d.set_refresh(120);
+    CHECK(std::abs(d.target_ms() - 1000.0 / 60) < 0.01);
+    d.set_refresh(0); // unknown: as it was
+    CHECK(std::abs(d.target_ms() - 1000.0 / 60) < 0.01);
+}
 
 TEST(render_dynamic_scale_targets_whole_refreshes) {
     render::DynamicScale d;
@@ -138,6 +205,32 @@ TEST(render_dynamic_scale_keeps_cpu_bound_and_fast_frames) {
     CHECK(near(d.scale(), 0.85f));
     run_frames(d, 60, 40.0, 2.0, 1.5); // then still slow: lowered
     CHECK(d.scale() < 0.85f);
+}
+
+TEST(render_dynamic_scale_finds_a_hidden_gpu_wait) {
+    // A driver that holds the CPU for the GPU before present (an Adreno 650 under the reflection
+    // cube): 30 ms of GPU at full size, 1 ms in present. The trial step helps: the scale goes down
+    // to what keeps 60 fps (0.7 or less), as for frames that wait in present.
+    render::DynamicScale d;
+    d.reset(1.0f, 60);
+    for (double t = 0; t < 120000;) {
+        const double busy = std::max(30.0 * d.scale() * d.scale(), 4.0);
+        const double frame = std::ceil(busy / (1000.0 / 60) - 1e-9) * (1000.0 / 60);
+        d.frame(frame, 1.0);
+        t += frame;
+    }
+    CHECK(d.scale() <= 0.76f);
+    // Truly the CPU's (30 ms, 5 ms of GPU, 1 ms in present): each trial is undone, a minute apart.
+    d.reset(0.85f, 60);
+    int smaller = 0;
+    for (double t = 0, last = 0; t < 120000;) {
+        const double frame = 2 * (1000.0 / 60);
+        d.frame(frame, 1.0);
+        t += frame;
+        if (t - last >= 1000) last = t, smaller += d.scale() < 0.85f;
+    }
+    CHECK(near(d.scale(), 0.85f));
+    CHECK(smaller <= 3);
 }
 
 TEST(render_dynamic_scale_is_calm) {
@@ -231,6 +324,25 @@ TEST(render_dynamic_scale_supersamples) {
     CHECK(near(d.scale(), 4.0f));
 }
 
+TEST(render_cinema_targets_follow_view_cycling) {
+    // View3D allows cycling at native resolution and reuses the targets when supersampling.
+    for (bool cycle : {true, false}) {
+        const CinemaTargets targets{cycle};
+        const auto hdr = targets.color(nullptr);
+        CHECK(hdr.cycle == cycle && hdr.load_op == SDL_GPU_LOADOP_DONT_CARE && hdr.store_op == SDL_GPU_STOREOP_STORE);
+        const auto normal = targets.color(nullptr, SDL_GPU_LOADOP_CLEAR, {0.5f, 0.5f, 1.0f, 1.0f});
+        CHECK(normal.cycle == cycle && normal.load_op == SDL_GPU_LOADOP_CLEAR && normal.clear_color.r == 0.5f);
+        const auto depth = targets.depth(nullptr, 0.0f);
+        CHECK(depth.cycle == cycle && depth.load_op == SDL_GPU_LOADOP_CLEAR && depth.store_op == SDL_GPU_STOREOP_STORE);
+        CHECK(depth.clear_depth == 0.0f && targets.depth(nullptr, 1.0f).clear_depth == 1.0f);
+        CHECK(targets.storage(nullptr).cycle == cycle);
+
+        // An overlay or a partial composite at dynamic resolution needs the existing pixels.
+        const auto overlay = targets.color(nullptr, SDL_GPU_LOADOP_LOAD);
+        CHECK(!overlay.cycle && overlay.load_op == SDL_GPU_LOADOP_LOAD && overlay.store_op == SDL_GPU_STOREOP_STORE);
+    }
+}
+
 TEST(render_perspective_depth_range) {
     // Reversed depth like GT3's Z buffer: the near plane maps to 1, the far plane to 0.
     Mat4 p = perspective(1.0f, 16.0f / 9.0f, 0.5f, 100.0f);
@@ -244,6 +356,56 @@ TEST(render_perspective_depth_range) {
     Mat4 f = frustum(-0.8f, 1.1f, -0.9f, 0.7f, 0.5f, 100.0f); // VR eyes: the same depth
     CHECK(near(depth(f, -0.5f), 1.0f));
     CHECK(near(depth(f, -100.0f), 0.0f));
+}
+
+TEST(render_car_emission) {
+    for (bool rt : {false, true}) {
+        DrawItem car;
+        car.cinema_class = 3; // mark_car_items marks the whole car, including the body and rims.
+        scene::Primitive p;
+        p.flags = scene::kAdditive | scene::kNoDepthWrite;
+        p.material.valid = true;
+        p.material.specular[0] = 0.5f;
+        // Both the MR-S's lit overlays and the 240SX's specular-only rim glints (#816).
+        CHECK(car_emission(car, p, rt).mode == CarEmission::None);
+        p.material.specular_local = true;
+        CHECK(car_emission(car, p, rt).mode == CarEmission::None);
+
+        // The RX-8's additive brake-lamp rings follow the lamp factor.
+        p.material = {};
+        p.material.valid = true;
+        p.material.lamp_emission[0] = 1.0f;
+        CHECK(car_emission(car, p, rt).mode == CarEmission::None);
+        car.lamp = 0.75f;
+        const auto lamp = car_emission(car, p, rt);
+        CHECK(lamp.mode == CarEmission::Lamp && lamp.rgb.x == 0.75f);
+
+        p.material = {};
+        p.flags |= scene::kUnlit | scene::kDoubleSided; // hot brake rotor
+        CHECK(car_emission(car, p, rt).mode == CarEmission::Glow);
+        p.flags |= scene::kEnvironmentMap;
+        CHECK(car_emission(car, p, rt).mode == CarEmission::None);
+
+        // A steady running light uses the lower threshold with ray tracing.
+        p.flags = 0;
+        p.material.valid = true;
+        p.material.emission[0] = 0.35f;
+        CHECK(car_emission(car, p, rt).mode == (rt ? CarEmission::Lamp : CarEmission::None));
+    }
+}
+
+// A pixel's place from its depth, as the optional passes work it out (cinema_pass.cpp, the cinema_* shaders): the lens's
+// offset counts, so a VR eye's off-center lens gives the place the point was drawn from.
+TEST(render_off_center_lens_place_from_depth) {
+    const Mat4 lenses[] = {frustum(-1.2f, 0.7f, -1.1f, 0.9f, 0.1f, 1000.0f), frustum(-0.7f, 1.2f, -1.1f, 0.9f, 0.1f, 1000.0f),
+                           perspective(1.0f, 1.5f, 0.1f, 1000.0f)};
+    const Vec3 at{0.8f, -1.3f, -6.0f};
+    for (const Mat4& p : lenses) {
+        const float depth = -at.z;
+        const float x = p.at(0, 0) * at.x + p.at(0, 2) * at.z, y = p.at(1, 1) * at.y + p.at(1, 2) * at.z;
+        CHECK(std::fabs((x / depth + p.at(0, 2)) / p.at(0, 0) * depth - at.x) < 1e-4f);
+        CHECK(std::fabs((y / depth + p.at(1, 2)) / p.at(1, 1) * depth - at.y) < 1e-4f);
+    }
 }
 
 TEST(render_perspective_depth_resolves_millimetres_far_away) {
@@ -563,6 +725,13 @@ TEST(render_spin_copy_samples) {
     CHECK(spin_copy_count(1000.0f, 96.0f, 4) == 64 && spin_copy_count(1000.0f, 95.0f, 4) == 32);
     CHECK(spin_copy_count(1000.0f, 24.0f, 4) == 16 && spin_copy_count(1000.0f, 6.0f, 4) == 4);
     CHECK(spin_copy_count(1000.0f, 200.0f, 1) == 16 && spin_copy_count(1000.0f, 200.0f, 8) == 64);
+    // Twice the gap: half the copies, and never fewer than the samples.
+    for (int samples : {1, 2, 4, 8})
+        for (float radius : {3.0f, 6.0f, 24.0f, 50.0f, 95.0f, 96.0f, 200.0f})
+            for (float spread : {0.0f, 3.1f, 6.1f, 20.0f, 47.0f, 1000.0f})
+                CHECK(spin_copy_count(spread, radius, samples, 3.0f) ==
+                      std::max(spin_copy_count(spread, radius, samples) / 2, samples));
+    CHECK(spin_copy_count(1000.0f, 200.0f, 2) == 32 && spin_copy_count(1000.0f, 200.0f, 2, 3.0f) == 16);
     CHECK(spin_copy_period(1) == 1 && spin_copy_period(4) == 2 && spin_copy_period(16) == 4);
 }
 
@@ -771,4 +940,106 @@ TEST(render_item_depth_scale) {
     CHECK(std::abs(render::item_far(it, o) - 1e7f) < 1e3f);
     o.far_clip = 0;
     CHECK(render::item_far(it, o) == 0);
+}
+
+TEST(render_pipeline_key_pack_no_discard_and_offscreen) {
+    render::PipelineKey a, b, c;
+    a.plain = true;
+    b.plain = true, b.no_discard = true;
+    c.plain = true, c.no_discard = true, c.offscreen = 5;
+    CHECK(a.pack() != b.pack());
+    CHECK(b.pack() != c.pack());
+    CHECK(a.pack() != c.pack());
+    // Offscreen 5 stays distinct from offscreen 1..4.
+    for (u8 o = 0; o < 5; ++o) {
+        render::PipelineKey k = b;
+        k.offscreen = o;
+        CHECK(k.pack() != c.pack());
+    }
+    // Specialized shader bits (post, env_refl, fast_plain, fast_uvr, alpha_zero, stencil 6) stay distinct.
+    render::PipelineKey p, e, f, fo, fu, fuo, az, st6;
+    p.post = true;
+    e.env_refl = true;
+    f.plain = true, f.fast_plain = true;
+    fo.plain = true, fo.fast_plain = true, fo.no_discard = true;
+    fu.plain = true, fu.fast_plain = true, fu.fast_uvr = true;
+    fuo.plain = true, fuo.fast_plain = true, fuo.fast_uvr = true, fuo.no_discard = true;
+    az.alpha_zero = true;
+    st6.stencil = 6;
+    CHECK(p.pack() != a.pack() && p.pack() != e.pack() && p.pack() != f.pack() && p.pack() != fo.pack());
+    CHECK(e.pack() != a.pack() && e.pack() != f.pack() && e.pack() != fo.pack());
+    CHECK(f.pack() != a.pack() && f.pack() != b.pack() && f.pack() != fo.pack() && f.pack() != fu.pack());
+    CHECK(fo.pack() != a.pack() && fo.pack() != b.pack() && fo.pack() != fuo.pack());
+    CHECK(fu.pack() != fuo.pack() && az.pack() != a.pack() && st6.pack() != a.pack());
+}
+
+TEST(render_gles_model_uniform_instances_are_distinct) {
+    // Mesa 25.0.7 can merge unrelated blocks by instance name when linking road reflections and spinning rims.
+    using namespace gt3r::render::shaders;
+    auto instance = [](std::string_view shader, std::string_view block) {
+        const auto end = shader.find("} ", shader.find(block));
+        if (end == shader.npos) return std::string_view{};
+        return shader.substr(end + 2, shader.find(';', end) - (end + 2));
+    };
+    auto check_pair = [&](const char* vs, const char* fs, const char* block) {
+        const auto vertex = instance(vs, "uniform VertexUniforms");
+        const auto fragment = instance(fs, block);
+        CHECK(!vertex.empty());
+        CHECK(!fragment.empty());
+        CHECK(vertex != fragment);
+    };
+    check_pair(model_vert_gles, model_frag_filter_gles, "uniform FragmentUniforms");
+    check_pair(model_clip_vert_gles, model_frag_filter_gles, "uniform FragmentUniforms");
+    check_pair(model_vert_copy_gles, model_frag_copy_gles, "uniform FragmentUniforms");
+    check_pair(model_vert_fast_gles, model_frag_fast_gles, "uniform FastFragmentUniforms");
+}
+
+TEST(render_region_uv_border_and_anisotropy) {
+    // Packed guardrail texture (512 x 512, band v in [0, 128/512], u repeats): the top edge lies on
+    // the texture border (v = 0, clamped by the sampler) and needs no inset; the interior bottom
+    // edge (v = 0.25) is inset by half a texel of the sampled mip level plus half the anisotropic
+    // tap spread along the major axis only.
+    const float size[2] = {512, 512};
+    const float rail[4] = {0.0f, 0.0f, 0.0f, 0.25f};
+    // Grazing view along u: dx = (12, 1.5) texels, dy = (0, 8.1) texels -> major/taps = 8.1 -> level = 16.
+    const float dx[2] = {12.0f / 512.0f, 1.5f / 512.0f};
+    const float dy[2] = {0.0f, 8.1f / 512.0f};
+    const float top[2] = {0.5f, 0.0f}, bot[2] = {0.5f, 0.25f};
+    for (float aniso : {1.0f, 4.0f, 16.0f}) {
+        const auto ct = render::region_uv(top, rail, size, dx, dy, aniso);
+        const auto cb = render::region_uv(bot, rail, size, dx, dy, aniso);
+        CHECK(near(ct[0], 0.5f) && near(ct[1], 0.0f)); // border edge never inset
+        CHECK(near(cb[0], 0.5f) && cb[1] < 0.25f && cb[1] >= 0.0f);
+    }
+    // Fractional tap ratio (major = 6, minor = 4 -> taps = 1.5, ceil(taps) = 2): spread uses
+    // (1 - 1 / ceil(taps)) = 0.5 so EXT_texture_filter_anisotropic's 2 taps never cross the seam.
+    const float fdx[2] = {6.0f / 512.0f, 0.0f}, fdy[2] = {0.0f, 4.0f / 512.0f};
+    const float billboard[4] = {0.0f, 0.0f, 0.75f, 0.0f};
+    const float br[2] = {0.75f, 0.5f}, bl[2] = {0.0f, 0.5f};
+    // level = 4 (0.5 * 4 = 2.0 texels) + 0.5 * 0.5 * 6 = 1.5 texels -> 3.5 texels inset on right, 0 on left.
+    CHECK(near(render::region_uv(bl, billboard, size, fdx, fdy, 4.0f)[0], 0.0f));
+    CHECK(near(render::region_uv(br, billboard, size, fdx, fdy, 4.0f)[0], (384.0f - 3.5f) / 512.0f));
+    // Extreme distance on a border-touching band collapses toward the border (0.0), not mid (0.125).
+    const float far_dx[2] = {200.0f / 512.0f, 0.0f}, far_dy[2] = {0.0f, 200.0f / 512.0f};
+    CHECK(near(render::region_uv(top, rail, size, far_dx, far_dy, 1.0f)[1], 0.0f));
+    CHECK(near(render::region_uv(bot, rail, size, far_dx, far_dy, 1.0f)[1], 0.0f));
+    // Bottom-border band [0.75, 1.0] keeps v = 1.0 unclamped and insets only the interior edge 0.75.
+    const float bot_band[4] = {0.0f, 0.75f, 0.0f, 1.0f};
+    const float hi[2] = {0.5f, 1.0f}, lo[2] = {0.5f, 0.75f};
+    CHECK(near(render::region_uv(hi, bot_band, size, dx, dy, 4.0f)[1], 1.0f));
+    CHECK(render::region_uv(lo, bot_band, size, dx, dy, 4.0f)[1] > 0.75f);
+    // Fully interior band [0.25, 0.50] collapses to mid (0.375) when insets meet.
+    const float inner[4] = {0.0f, 0.25f, 0.0f, 0.50f};
+    const float i0[2] = {0.5f, 0.25f}, i1[2] = {0.5f, 0.50f};
+    CHECK(near(render::region_uv(i0, inner, size, far_dx, far_dy, 1.0f)[1], 0.375f));
+    CHECK(near(render::region_uv(i1, inner, size, far_dx, far_dy, 1.0f)[1], 0.375f));
+    // no_mips (max_anisotropy = 0): base level half-texel on interior edge only.
+    CHECK(near(render::region_uv(top, rail, size, dx, dy, 0.0f)[1], 0.0f));
+    CHECK(near(render::region_uv(bot, rail, size, dx, dy, 0.0f)[1], (128.0f - 0.5f) / 512.0f));
+    // Generated shaders keep the unclamped derivatives across region_uv (textureGrad / gradient2d)
+    // so clamped edge pixels do not collapse dFdy to zero and drop to mip 0.
+    CHECK(std::strstr(render::shaders::model_frag_plain_gles, "textureGrad(") != nullptr);
+    CHECK(std::strstr(render::shaders::model_frag_gles, "textureGrad(") != nullptr);
+    CHECK(std::strstr(render::shaders::model_frag_plain_msl, "gradient2d(") != nullptr);
+    CHECK(std::strstr(render::shaders::model_frag_msl, "gradient2d(") != nullptr);
 }
