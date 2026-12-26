@@ -15,7 +15,7 @@
 #include <netinet/in.h>
 #include <sys/socket.h>
 #include <unistd.h>
-#if !defined(__ANDROID__) || __ANDROID_API__ >= 24
+#if (!defined(__ANDROID__) || __ANDROID_API__ >= 24) && !GT3R_SWITCH // (libnx has no getifaddrs: the general broadcast alone)
 #include <ifaddrs.h>
 #include <net/if.h>
 #define GT3R_IFADDRS 1

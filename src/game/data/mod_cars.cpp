@@ -89,7 +89,8 @@ std::vector<std::string> words(std::string_view s) {
 // makers/), else to the file's own folder; absolute paths as they are.
 std::string mod_path(const std::string& def_file, const std::string& p) {
     // (C:/... on Windows; the text as UTF-8 on every platform, not the system's code page)
-    if (p.empty() || p[0] == '/' || std::filesystem::path(std::u8string(p.begin(), p.end())).is_absolute()) return p;
+    if (p.empty() || p[0] == '/' || p.find(":/") != std::string::npos || // (sdmc:/, the Switch's card)
+        std::filesystem::path(std::u8string(p.begin(), p.end())).is_absolute()) return p;
     std::string dir = def_file.substr(0, def_file.find_last_of('/') + 1);
     for (const char* sub : {"/cars/", "/makers/"}) {
         size_t n = std::strlen(sub);

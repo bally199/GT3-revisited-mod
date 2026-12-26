@@ -1,5 +1,6 @@
 #include "app/presence.h"
 
+#include "base/threads.h"
 #include "app/app.h"
 #include "app/online_lobby.h"
 #include "app/screen_online.h"
@@ -62,10 +63,10 @@ void Presence::startup(App& app, bool allowed) {
     // Join links (gt3r://join/<CODE>; net/join_link.h), with or without the status: registered for this user (in the
     // background: Linux runs xdg-mime), and taken from copies started with one while this one runs.
     if (allowed_) {
-        std::thread([] {
+        detach_thread(std::thread([] {
             if (!platform::discord::register_url_scheme(net::join_link_config().scheme, "GT3 Revisited"))
                 LOG_WARN("Could not register the %s:// join links", net::join_link_config().scheme.c_str());
-        }).detach();
+        }));
         std::string error;
         if (!net::join_links().open(&error)) LOG_WARN("Join links from other copies: %s", error.c_str());
     }

@@ -1,5 +1,6 @@
 #include "vfs/mod_archive.h"
 
+#include "base/threads.h"
 #include "base/config.h"
 #include "base/file.h"
 #include "base/log.h"
@@ -650,7 +651,7 @@ void delete_removed_mods(const std::string& mods_dir) {
     if (!fs::is_directory(fs::symlink_status(dir, ec))) return;
     try {
         // (detached: a game that closes does not wait for it, and the next start finishes it)
-        std::thread([dir] {
+        detach_thread(std::thread([dir] {
             try {
                 std::error_code e;
                 std::vector<fs::path> gone;
@@ -660,7 +661,7 @@ void delete_removed_mods(const std::string& mods_dir) {
                 fs::remove(dir, e); // (only when empty)
             } catch (...) { // (out of memory: the next start's)
             }
-        }).detach();
+        }));
     } catch (const std::exception& e) {
         LOG_WARN("Removed mods: no thread to delete them (%s)", e.what());
     }
