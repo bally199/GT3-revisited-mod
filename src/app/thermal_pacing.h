@@ -5,12 +5,7 @@
 
 #include "base/config.h"
 #include "platform/windowless.h"
-#include "render/thermal_governor.h"
-
-#include <algorithm>
-#include <cmath>
-#include <optional>
-#include <utility>
+#include "render/thermal_targets.h"
 
 namespace gt3r {
 
@@ -24,18 +19,6 @@ inline bool thermal_control_allowed(const std::vector<std::string>& args, const 
     return !device_test && !platform::scripted_run(args, {}) && !platform::windowless_run(args, env);
 }
 
-// Limit to 60 fps draws every Nth refresh, including on a display without a 60 Hz mode.
-inline int frame_interval(double hz, bool limit_60) {
-    return limit_60 && hz > 0 ? std::max(1, int(std::floor(hz / 60.0 + 0.25))) : 1;
-}
-
-inline std::vector<render::ThermalStep> thermal_steps(std::vector<float> rates, float hz, bool limit_60) {
-    if (!(hz > 1)) return render::thermal_ladder({}, 60);
-    std::erase_if(rates, [hz](float r) { return r > hz + 0.5f; });
-    rates.push_back(hz); // the active mode can be absent from the list
-    return render::thermal_ladder(std::move(rates), hz / frame_interval(hz, limit_60));
-}
-
 // Film replays fill a fixed frame slot with several renders. Video export builds frames without pacing.
 // Discard any partial sample and allow normal playback to settle when it resumes.
 inline bool hold_thermal_control(render::ThermalGovernor& governor, double now, double frame_cap, bool unpaced) {
@@ -44,20 +27,7 @@ inline bool hold_thermal_control(render::ThermalGovernor& governor, double now, 
     return true;
 }
 
-struct ThermalPacing {
-    std::optional<float> preferred_hz; // none: player's request, 0: system's choice, positive: a slower mode
-    float limit;                       // 0 leaves the pacing to VSync
-};
-
-inline ThermalPacing thermal_pacing(const render::ThermalGovernor& governor, float top_hz, float hz, bool limit_60, bool vsync) {
-    const auto& step = governor.current();
-    // Never replace a pending 60 Hz request. With the fastest mode selected, let Android choose if a slower
-    // step has no suitable lower mode (e.g. 90 -> 60 fps on a 120 Hz phone). Restore fastest only at the top.
-    std::optional<float> preferred;
-    if (!limit_60 && governor.step() > 0)
-        preferred = step.display_hz < top_hz - 0.5f && step.display_hz <= hz + 0.5f ? step.display_hz : 0;
-    const float rate = render::thermal_paced_rate(step.fps, hz);
-    return {preferred, vsync && hz > 1 && std::abs(rate - hz) < 0.5f ? 0 : rate};
-}
+using render::thermal_steps;
+using render::thermal_pacing;
 
 } // namespace gt3r

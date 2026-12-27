@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.21)
-project(GT3Revisited VERSION 0.10.0 LANGUAGES C CXX)
+project(GT3Revisited VERSION 0.11.1 LANGUAGES C CXX)
 
 # GT3 Revisited: an open reimplementation of the Gran Turismo 3 engine.
 # No game data is part of this project; everything is read at runtime from
@@ -49,6 +49,10 @@ if(IOS)
   endif()
 endif()
 
+# Enable the Metal memory probe's language before SDL configures its Apple backends.
+if(APPLE)
+  enable_language(OBJCXX)
+endif()
 include(cmake/Dependencies.cmake)
 
 if(MSVC)
@@ -84,6 +88,8 @@ if(ANDROID)
   target_link_libraries(gt3r_engine PUBLIC mediandk) # formats/mp4_writer.cpp (MediaCodec, MediaMuxer)
 endif()
 if(APPLE)
+  target_sources(gt3r_engine PRIVATE src/platform/memory_metal.mm)
+  target_link_libraries(gt3r_engine PRIVATE "-framework Metal" "-framework Foundation")
   target_link_libraries(gt3r_engine PUBLIC objc) # platform/mac_layer.cpp, mac_dialog.cpp, ios_files.cpp
 endif()
 if(APPLE AND NOT IOS)
@@ -102,7 +108,7 @@ endif()
 # Online play (src/net): Winsock on Windows. The video export's MP4 (formats/mp4_writer.cpp):
 # Media Foundation.
 if(WIN32)
-  target_link_libraries(gt3r_engine PUBLIC ws2_32 mfplat mfreadwrite mfuuid ole32 advapi32)
+  target_link_libraries(gt3r_engine PUBLIC ws2_32 mfplat mfreadwrite mfuuid ole32 advapi32 dxgi psapi)
 endif()
 if(GT3R_UWP)
   target_compile_definitions(gt3r_engine PUBLIC GT3R_UWP=1)
@@ -301,8 +307,8 @@ if(GT3R_BUILD_TESTS AND NOT ANDROID AND NOT IOS)
   # Our screens' text and button prompts (tests/test_button_prompts.cpp), with the embedded fonts; the online lobby and
   # its car, course and CPU pages without a game (tests/test_online_lobby.cpp: they build without the app's App); the replays' scrubbing and timeline
   # (tests/test_replay_scrub.cpp); the video export (tests/test_video_export.cpp).
-  target_sources(gt3r_tests PRIVATE src/app/ui.cpp src/app/ui_font.cpp src/app/button_prompts.cpp src/app/menu_widgets.cpp
-                 src/app/online_lobby.cpp src/app/online_lobby_pages.cpp src/app/lobby_pickers.cpp src/app/opponent_grid.cpp src/app/online_race_ui.cpp src/app/text_keyboard.cpp
+  target_sources(gt3r_tests PRIVATE src/app/ui.cpp src/app/landscape.cpp src/app/launcher.cpp src/app/vehicle_catalog.cpp src/app/ui_font.cpp src/app/button_prompts.cpp src/app/menu_widgets.cpp
+                 src/app/online_lobby.cpp src/app/online_lobby_pages.cpp src/app/course_pages.cpp src/app/lobby_pickers.cpp src/app/opponent_grid.cpp src/app/online_race_ui.cpp src/app/text_keyboard.cpp
                  src/app/screen_touch_overlay.cpp src/app/replay_timeline.cpp src/app/replay_scrubber.cpp
                  src/app/video_export.cpp src/app/suspend_probe.cpp src/app/suspend_ux.cpp src/app/shader_wait.cpp)
   target_link_libraries(gt3r_tests PRIVATE gt3r_ui_fonts)

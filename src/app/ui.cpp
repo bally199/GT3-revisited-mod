@@ -1,6 +1,7 @@
 #include "app/ui.h"
 
 #include "app/button_prompts.h"
+#include "app/landscape.h"
 
 #include <SDL3/SDL_keyboard.h>
 
@@ -15,7 +16,8 @@ namespace gt3r {
 
 void Ui::clear() {
     touch_first_.clear();
-    SDL_SetRenderDrawColor(r_, colors::kBackground.r, colors::kBackground.g, colors::kBackground.b, 255);
+    const Color bg = landscape() ? palette().dark : colors::kBackground;
+    SDL_SetRenderDrawColor(r_, bg.r, bg.g, bg.b, 255);
     SDL_RenderClear(r_);
 }
 
@@ -93,7 +95,7 @@ std::string_view expanded(std::string_view s, std::string& buf) {
 
 } // namespace
 
-Ui::Ui(SDL_Renderer* r) : r_(r) {
+Ui::Ui(SDL_Renderer* r, MenuTitle title) : r_(r), title_(title) {
     SDL_SetRenderDrawBlendMode(r_, SDL_BLENDMODE_BLEND);
     if (ui_font::available()) font_ = std::make_unique<UiFontRenderer>(r_);
 }
@@ -225,6 +227,49 @@ template <class F> size_t largest_fit(size_t hi, F fits) {
 }
 
 } // namespace
+
+float Ui::measure(std::string_view raw, float em, FontFace face) {
+    std::string buf;
+    const auto s = expanded(raw, buf);
+    if (!ui_font::available()) return float(count_cps(s)) * kChar;
+    return ui_font::width(face, em, s);
+}
+
+void Ui::label(UiRect box, std::string_view raw, float em, Color c, float align, FontFace face) {
+    if (raw.empty() || box.w <= 0 || box.h <= 0) return;
+    std::string buf, short_text;
+    auto s = expanded(raw, buf);
+    float w = measure(s, em, face);
+    if (w > box.w) {
+        const float dots = measure("...", em, face);
+        if (dots > box.w) return;
+        const size_t n = largest_fit(count_cps(s), [&](size_t k) {
+            return measure(s.substr(0, prefix_bytes(s, k)), em, face) + dots <= box.w;
+        });
+        short_text = std::string(s.substr(0, prefix_bytes(s, n))) + "...";
+        s = short_text;
+        w = measure(s, em, face);
+    }
+    const float x = box.x + (box.w - w) * align, cy = box.y + box.h * 0.5f;
+    const float base = cy + ui_font::cap_height(face, em) * 0.46f;
+    if (!font_ || !font_->draw(face, em, x, base, s, to_f(c))) text(x, cy - kChar / 2, s, c);
+}
+
+void Ui::gradient(UiRect r, Color a, Color b, bool vertical) {
+    if (r.w <= 0 || r.h <= 0) return;
+    const SDL_FColor l = to_f(a), h = to_f(b);
+    const SDL_Vertex v[] = {{{r.x, r.y}, l, {}}, {{r.right(), r.y}, vertical ? l : h, {}},
+                            {{r.right(), r.bottom()}, h, {}}, {{r.x, r.bottom()}, vertical ? h : l, {}}};
+    constexpr int i[]{0, 1, 2, 2, 3, 0};
+    SDL_RenderGeometry(r_, nullptr, v, 4, i, 6);
+}
+
+void Ui::selection(UiRect r, bool pressed) {
+    const MenuPalette& p = palette();
+    gradient(r, p.select, p.select_end, title_ == MenuTitle::GT4);
+    if (pressed) fill(r.x, r.y, r.w, r.h, Color{0,0,0,52});
+    fill(r.x, r.y, 4, r.h, p.edge);
+}
 
 std::vector<std::string> Ui::wrap(std::string_view raw, float width) {
     std::string e; // a button's glyph is one code point
@@ -416,6 +461,7 @@ std::string xbox_button_names(std::string_view s) {
 #endif
 
 void Ui::footer(std::string_view hint) {
+    if (landscape()) return menu_footer(*this, hint);
     const float y = safe_.bottom() - 16; // (on a touch screen with a controller: clear of the rounded corners)
     fill(0, y, w_, h_ - y, colors::kPanel);
 #if GT3R_UWP
@@ -525,6 +571,7 @@ PointerEvent pointer_event(const SDL_Event& e) {
                                                    : PointerEvent::Kind::Up;
         p.x = e.tfinger.x, p.y = e.tfinger.y;
         p.id = u64(e.tfinger.fingerID) + 1;
+        p.canceled = e.type == SDL_EVENT_FINGER_CANCELED;
         break;
     default: break;
     }
@@ -532,6 +579,13 @@ PointerEvent pointer_event(const SDL_Event& e) {
 }
 
 Gesture::Result Gesture::feed(const SDL_Event& e) {
+    canceled_ = false;
+    if (active_ && (e.type == SDL_EVENT_WINDOW_FOCUS_LOST || e.type == SDL_EVENT_WILL_ENTER_BACKGROUND ||
+                    e.type == SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED || e.type == SDL_EVENT_WINDOW_SAFE_AREA_CHANGED)) {
+        cancel();
+        canceled_ = true;
+        return Result::Up;
+    }
     const PointerEvent p = pointer_event(e);
     switch (p.kind) {
     case PointerEvent::Kind::Down:
@@ -551,7 +605,9 @@ Gesture::Result Gesture::feed(const SDL_Event& e) {
     case PointerEvent::Kind::Up: {
         if (!active_ || p.id != id_) return Result::None;
         x_ = p.x, y_ = p.y;
-        bool tap = !dragging_;
+        canceled_ = p.canceled;
+        // Motion events can be coalesced or absent at the end of a swipe.
+        bool tap = !dragging_ && !canceled_ && std::hypot(x_ - sx_, y_ - sy_) <= 6.0f;
         active_ = dragging_ = false;
         return tap ? Result::Tap : Result::Up;
     }
@@ -566,9 +622,10 @@ const HitArea* HitList::at(float x, float y) const {
     return nullptr;
 }
 
-void PointerInput::event(const SDL_Event& e) {
+void PointerInput::event(const SDL_Event& e, bool presses) {
     using K = Action::Kind;
     auto push = [&](Action a) {
+        a.timestamp = e.common.timestamp;
         if (a.kind == K::Hover && !actions_.empty() && actions_.back().kind == K::Hover) actions_.back() = a;
         else if (a.kind == K::Drag && !actions_.empty() && actions_.back().kind == K::Drag) actions_.back() = a;
         else actions_.push_back(a);
@@ -597,9 +654,13 @@ void PointerInput::event(const SDL_Event& e) {
     }
     const PointerEvent p = pointer_event(e);
     if (p.kind == PointerEvent::Kind::Down && !gesture_.active()) finger_ = p.id != 0;
+    const bool moved = p.x != gesture_.x() || p.y != gesture_.y();
     switch (gesture_.feed(e)) {
+    case Gesture::Result::Down:
+        if (presses) push({K::Press, gesture_.x(), gesture_.y(), gesture_.x(), gesture_.y(), 0, finger_});
+        break;
     case Gesture::Result::Tap: {
-        Action a{K::Click, gesture_.x(), gesture_.y()};
+        Action a{K::Click, gesture_.x(), gesture_.y(), gesture_.start_x(), gesture_.start_y()};
         a.finger = finger_;
         push(a);
         break;
@@ -613,7 +674,11 @@ void PointerInput::event(const SDL_Event& e) {
     }
     case Gesture::Result::Up: {
         Action a{K::DragEnd, gesture_.x(), gesture_.y(), gesture_.start_x(), gesture_.start_y()};
+        a.canceled = gesture_.canceled();
         a.finger = finger_;
+        // A slow frame can contain the entire swipe. Use the release position
+        // even if the OS combined or skipped its final motion event.
+        if (presses && moved && !a.canceled) push({K::Drag, a.x, a.y, a.sx, a.sy, 0, finger_});
         push(a);
         break;
     }
@@ -627,7 +692,7 @@ bool pointer_down(const SDL_Event& e, float& x, float& y) {
         y = e.button.y;
         return true;
     }
-    if (e.type == SDL_EVENT_FINGER_DOWN) {
+    if (e.type == SDL_EVENT_FINGER_DOWN && e.tfinger.touchID != SDL_MOUSE_TOUCHID) {
         x = e.tfinger.x;
         y = e.tfinger.y;
         return true;
@@ -709,6 +774,7 @@ std::string elide_middle(std::string_view s, size_t max_chars) {
 }
 
 void MenuInput::update(const PadState& pad, double dt) {
+    dt_ = dt;
     u16 now = pad.buttons;
     // Treat the left stick as a d-pad for menus.
     if (pad.axis(PadAxis::LY) < 50) now |= 1u << unsigned(PadButton::Up);

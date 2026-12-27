@@ -12,6 +12,7 @@
 #include "platform/aspect.h"
 #include "platform/display_insets.h"
 #include "platform/file_window.h"
+#include "platform/memory_usage.h"
 #include "platform/recent_discs.h"
 #include "platform/thermal.h"
 #include "race/cinema_scene.h"
@@ -23,6 +24,7 @@
 #include "render/dynamic_scale.h"
 #include "render/gamma_pass.h"
 #include "render/gpu_context.h"
+#include "render/race_timing.h"
 #include "render/thermal_governor.h"
 #include "render/video_settings.h"
 #include "vfs/pcsx2_relister.h"
@@ -60,7 +62,7 @@ public:
     virtual bool menu_input_any_device() const { return false; }
     // On-screen touch controls for this screen (phones/tablets): menu
     // navigation by default; screens that drive a car return Driving.
-    virtual TouchLayout touch_layout() const { return TouchLayout::Menu; }
+    virtual TouchLayout touch_layout() const { return landscape_ui() ? TouchLayout::None : TouchLayout::Menu; }
     // Ours: the menu layout's L1 / R1 / SELECT / START (TouchControls::set_menu_top_row). Pages that
     // never read them return false.
     virtual bool touch_top_row() const { return true; }
@@ -78,6 +80,8 @@ public:
     // The game's own screens (its menus, races, movies) lay out to the game area of Settings ->
     // Display -> Aspect ratio (App::aspect): Ui::width() is 640 (16:9), 480 (4:3) or the
     // window's shape, Ui::height() 360. Other screens keep the 640x360 space.
+    virtual void cancel_contact() {}
+    virtual bool landscape_ui() const { return false; } // Revisited pages with device-specific density
     virtual bool follows_aspect() const { return false; }
     // The startup update dialog (app/updates.h) may open over this screen: the main menu, the
     // first-run screen and the game's title menu.
@@ -133,11 +137,11 @@ public:
     // At the start, after the fullscreen mode changes, from Settings' Display page and as a race
     // draws its first frame.
     void log_display();
+    void begin_race_load(const std::string& course) { memory_log_.entering(course); }
 
-    // [video] limit_60fps = on: on high-refresh displays draw about 60 frames a second (the game
-    // runs at 60 Hz); steadier when the device is busy. The default on phones and tablets; off elsewhere: every display refresh.
-    // On Android it also picks the display mode asked for (platform/display_rate.h).
-    bool limit_60fps() const;
+    // [video] frame_rate_target = 30 | 60 | 90 | 120 | unlimited.
+    render::FrameRateTarget frame_rate_target() const;
+    void set_frame_rate_target(render::FrameRateTarget target);
     // [video] replay_30fps = on | off (default on on the Xbox, off elsewhere): replays,
     // demonstrations and the attract demo drawn at 30 fps (vsync on every second 60 Hz refresh)
     // while their screen calls request_half_rate() each frame.
@@ -158,7 +162,6 @@ public:
     std::string texture_tour_status() const;
     void set_replay_30fps(bool on);
     void request_half_rate() { half_request_ = true; }
-    void set_limit_60fps(bool on);
     // [video] menu_shape = 4:3 (default) | stretch | ambient: the game's menu pictures between
     // bars, stretched across the game area, or between blurred sides (Ui::menu_picture).
     int menu_shape() const;
@@ -230,7 +233,7 @@ public:
     // The dynamic resolution keeps its scale while on (photo mode's accumulation: every picture of
     // its mean the same size).
     void hold_render_scale(bool on) { hold_scale_ = on; }
-    // Video export: vsync and [video] limit_60fps off while on, so frames are drawn as fast as
+    // Video export: vsync and the frame limit off while on, so frames are drawn as fast as
     // they build; off puts back the settings' vsync and frame limit. (Not with a headset or
     // windowless, whose pacing is their own.)
     void set_unpaced(bool on);
@@ -244,6 +247,7 @@ public:
     // value); cleared when 3D resolution or dynamic resolution change. note_race_frame: every race frame,
     // with whether to judge its pace. remember_race_scale: when a race ends and when the app goes to the background.
     void note_race_frame(bool playing);
+    std::string race_perf_details();
     void remember_race_scale();
     // Applies [video] render_scale (after the setting changed).
     void apply_render_scale();
@@ -327,7 +331,12 @@ public:
     bool touch_ui() const { return touch_ui_; }
     // Finger-sized targets in our screens (Ui::touch): a touch screen while player 1 has no controller. With one
     // connected, the rows and buttons keep the desktop's density (the text keeps the touch screen's size).
-    bool finger_ui() const { return touch_ui_ && input_ && input_->kind(0) == DeviceKind::Keyboard; }
+    // Window area (window coordinates) clear of display cutouts and, on
+    // phones, the rounded screen corners.
+    SDL_FRect safe_area_window() const;
+    bool finger_ui() const {
+        return touch_ui_ && menu_devices_.current(true, input_ && input_->kind(0) != DeviceKind::Keyboard) == MenuDevice::Touch;
+    }
     const std::string& data_dir() const { return data_dir_; }
     std::string mods_dir() const { return data_dir_ + "mods"; }
     // The save folder (game/save_folder.h): [saves] folder, by default the user data folder;
@@ -418,10 +427,7 @@ private:
     void apply_device_result();
     // Sets the renderer's logical presentation and the Ui layout for the frame: the whole
     // window (`adaptive`), the game area (`game`: Screen::follows_aspect) or 640x360.
-    void layout_ui(bool adaptive, bool game = false);
-    // Window area (window coordinates) clear of display cutouts and, on
-    // phones, the rounded screen corners.
-    SDL_FRect safe_area_window() const;
+    void layout_ui(bool adaptive, bool game = false, bool landscape = false);
     void draw_phone_mask(); // GT3R_PHONE: cutout and rounded corners, for screenshots
     void open_saved_disc(const std::string& saved); // [game] disc, with fallbacks for old relative paths
     void apply_language(); // the opened disc's language from the config
@@ -451,6 +457,7 @@ private:
     bool pointer_shown_ = false;
     float pointer_x_ = 0, pointer_y_ = 0;
     std::unique_ptr<Ui> ui_;
+    gt3r::MenuDevices menu_devices_;
     std::unique_ptr<InputManager> input_;
     std::unique_ptr<AudioEngine> audio_;
     // Shared with what reads them on other threads (menu readers, disc streams, the texture export:
@@ -473,6 +480,7 @@ private:
     std::vector<std::unique_ptr<Screen>> pending_;
     int pops_ = 0;
     bool quit_ = false;
+    memory::Log memory_log_;
     Uint64 last_ticks_ = 0;
     race::FramePacer pacer_; // with vsync: steps by the display's frame period (App::iterate)
     // Desktop: the mouse cursor hides over the window after a moment without mouse use and
@@ -520,8 +528,11 @@ private:
     void reset_dynamic_scale();
     float race_scale_ = 0; // note_race_frame: the dynamic scale in the last race frame (0: none)
     static double dyn_cycle_s();
-    // The main loop rate set by App::apply_frame_limit (0: as fast as vsync allows).
-    double frame_limit_rate_ = 0;
+    render::FrameRates rates_; // App::apply_frame_limit (0: as fast as vsync allows)
+    render::DrawClock draw_clock_;
+#if defined(SDL_PLATFORM_IOS)
+    render::FrameDeadline display_link_;
+#endif
     bool half_request_ = false, half_rate_ = false; // request_half_rate(): this frame's ask; in force
     std::thread movie_dump_;
     std::deque<std::function<void()>> tour_jobs_;
@@ -534,22 +545,21 @@ private:
     double frame_cap_ = 0; // set_frame_cap
     std::optional<platform::Aspect> aspect_override_; // set_aspect_override
     void apply_frame_limit();
-    void follow_refresh_rate();
     // Android phones and tablets. The player's refresh request stays in effect until a slower step needs another.
     bool thermal_allowed_ = false;
+    render::RaceDiagnostics race_diagnostics_;
     std::optional<render::ThermalGovernor> thermal_;
     platform::ThermalMonitor thermal_monitor_;
     bool thermal_race_frame_ = false; // the frame whose wall time arrives at the start of the next iteration
     float thermal_top_hz_ = 0;
-    std::optional<float> thermal_vote_hz_;
+    float thermal_vote_hz_ = -1;
     void* thermal_surface_ = nullptr;
     std::atomic<bool> thermal_resumed_{false};
     double thermal_poll_s_ = 0, thermal_trace_s_ = 0;
     void start_thermal_control();
-    void reset_thermal_steps(float hz);
     void thermal_frame(double now_s, double frame_ms);
     double thermal_limit(float hz);
-    void thermal_vote(std::optional<float> hz);
+    void thermal_vote(float hz);
     // [video] gamma, and its pass while it is not 1 (destroyed before gpu_).
     float gamma_ = 1.0f;
     std::unique_ptr<render::GammaPass> gamma_pass_;
@@ -570,8 +580,9 @@ private:
 std::unique_ptr<Screen> make_setup_screen();
 // The game's own file browser (platform/file_window.h): a file to open, a folder, or a place to save a file.
 std::unique_ptr<Screen> make_file_browser_screen(platform::FileWindowRequest request, platform::FileWindowAnswer answer);
+std::unique_ptr<Screen> make_saved_games_screen();
 std::unique_ptr<Screen> make_hub_screen();       // home menu under the game
-std::unique_ptr<Screen> make_developer_screen(); // Developer options (tools)
+std::unique_ptr<Screen> make_developer_screen(); // Developer tools (tools)
 std::unique_ptr<Screen> make_suspended_screen(); // the suspended races, to resume or delete
 std::unique_ptr<Screen> make_browser_screen(const std::string& open_path = "");
 std::unique_ptr<Screen> make_jukebox_screen();

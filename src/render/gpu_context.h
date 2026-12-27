@@ -427,7 +427,8 @@ public:
 
     // After each presented frame: SDL has recycled the finished GPU work (see PendingGpuWork). With time_frames on, a
     // fence follows the frame's work.
-    void frame_presented();
+    // A sparse timing run skips the fence on frames outside its sample.
+    void frame_presented(bool measure = true);
     // The GPU time of a recent frame's 3D passes in ms, where measured (the Xbox); else -1.
     double gpu_frame_ms() const;
     // The frames presented so far: the last one's serial.

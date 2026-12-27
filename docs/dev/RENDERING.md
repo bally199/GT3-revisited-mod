@@ -135,7 +135,7 @@ game with a message.
 | `vsync` | | 1 | Present with vsync |
 | `aspect` | | 16:9 | Settings → Display → Aspect ratio: the game area of the game's own screens (`Screen::follows_aspect`: its menus, races, movies), 360 UI units tall and 640 (`16:9`), 480 (`4:3`) or the window's shape (`fill`, 480 to 1440 wide) across, letterboxed into the window (`App::layout_ui`, `platform::game_width`). Our own screens keep the 640×360 space or the whole window. 3D views are Hor+ (the vertical FOV is fixed). The race HUD keeps GT3's 640×448 layout in the middle and pushes the elements GT3 pushes in its 16:9 option to the game area's sides: 106.667 frame units on 16:9, more with `fill`, none at 4:3 (GT3's 4:3 layout). Always 16:9 in VR, where Settings has no such row |
 | `gamma` | | 1 | Settings → Display → Gamma, 0.50..2.00 in steps of 0.05 (`render::parse_gamma` clamps the file's value): the whole picture through `out = in ^ (1 / gamma)`, higher brighter ("Frame structure"). 1 removes the key, and Settings shows a "Reset gamma to 1.00" row while it is not 1. The pass costs a window-sized target (SDL keeps one per frame in flight) and a full-window draw a frame |
-| `limit_60fps` | | on (Android phones, tablets), off elsewhere | `on` (Settings → Display → Limit to 60 fps): on 120 Hz and faster displays draw every Nth refresh (120 Hz → 60 fps, 144 → 72) through SDL's main loop rate (`App::apply_frame_limit`; not in VR, where the headset paces the frames); off: every refresh. On Android it also asks for the display's 60 Hz mode (`on`; every Nth refresh if it has none) or its fastest (`off`): `platform::prefer_refresh_rate`, `App::follow_refresh_rate` |
+| `frame_rate_target` | | 60 (Android phones, tablets), unlimited elsewhere | Settings → Display → Frame rate target offers `30`, `60`, `90`, `120` and `unlimited`. Older `limit_60fps` settings read as 60 (on) or unlimited (off). At 30 fps, `App::apply_frame_limit` requests 60 updates per second. `App::iterate` samples input and updates the game before `DrawClock` decides whether to draw. FPS and automatic quality use elapsed time between drawings. Film replays and fixed-clock captures keep one update per picture. Unlimited respects both VSync and automatic thermal control. The headset sets the pace in VR. |
 | `thermal` | | auto | `auto` or `off` on Android phones and tablets (Settings → Display → Thermal control). See [Thermal control](#thermal-control). |
 | `show_fps` | | off | `on` (Settings → Display → FPS counter): the frames drawn per second, averaged over about half a second, at the top left of the window over everything; on our own screens (`Screen::adaptive_ui`), whose header runs along the top, at the bottom right (`App::draw_fps`). In the safe area on phones, on the virtual screen in VR |
 | `car_detail` | | auto: the benchmark's, else full (desktop), high (Android, iOS) | Settings → Display → Car detail in races (`App::car_detail`, `render::car_detail_setting`; without it, an earlier `full_car_detail = on` reads as full, `off` as original): `original` the LODs by size on screen (`race::car_lod`); `high` LOD 0 for more cars than GT3's rule gives it while the frame rate holds ([Automatic car detail](#automatic-car-detail)); `full` every car at LOD 0 in every view, the mirrors and the wet road's reflection too. On a Galaxy A15 (Trial Mountain, 6 cars) every car at LOD 0 drew 32% more triangles and 25% more draw calls: +1.4 ms a frame at a fixed 70% scale with `gpusync=1` (+0.7 ms of it CPU) |
@@ -243,8 +243,8 @@ the web build); without them the passes are listed but not drawn.
   lists the active mods' passes, lowest priority first. The app hands them to
   `GpuContext::set_mod_shaders` when a disc opens and whenever the mods change.
 - **Prelude.** `mod_shader_prelude` declares the pass's inputs (`gt_uv`), output (`gt_out`), the
-  two pictures it samples (set 2: the previous pass's, the view's own), its uniform block (set 3:
-  `ModShaderUniforms`, 112 bytes) and a `#define` naming each parameter's slot. A `#line 1` before
+  previous pass's colour, original colour and optional depth (set 2, slots 0–2), its uniform block
+  (set 3, `ModShaderUniforms`, 128 bytes) and a `#define` naming each parameter's slot. A `#line 1` before
   the body keeps the compiler's messages on the file's own lines; a `#version` of the body's own
   is blanked.
 - **Building.** `ModShaders` compiles the passes on a thread and, on SDL_GPU, creates their
@@ -264,8 +264,19 @@ the web build); without them the passes are listed but not drawn.
   fades. The prelude wraps the mod's `main` so the last pass can restore the view's coverage or
   transmission from `gt_scene_tex`. A transmission picture adds its colour directly to the page,
   so the shader's change to the colour is weighted by coverage. The floor mirror stays separate.
-- **Cost.** Off: nothing. On: one full-picture draw a pass and up to two picture-sized RGBA8
-  targets a view, plus the pass's own work.
+- **Depth.** SPIRV-Cross reports the samplers reachable from `main`. Keep the binding numbers
+  through the last active sampler. Slot 2 in any successfully built pass makes the chain request
+  depth. `View3D` reuses the auxiliary depth returned by this draw's `CinemaPass::encode` or,
+  at 1×, keeps the scene depth through the last pass that attaches it. With MSAA and no auxiliary
+  depth, `encode_mod_depth` draws the scene once at one sample using the particle depth pipelines
+  and the full scene's mesh selection. It borrows `mod_a_` as a discarded colour attachment.
+  All passes fetch the same depth by pixel within the used rectangle, regardless of target capacity.
+  `gt_depth` converts reversed Z to positive view depth with the projection's p23 / (Z + p22).
+  Photo mode keeps the last displayed sample's depth when showing the accumulated colour again.
+- **Cost.** Each pass draws one full picture. The chain uses up to two picture-sized RGBA8
+  targets per view and, for the MSAA fallback only, a single-sample depth target. Colour-only
+  chains request no depth work. Run `GT3R_TEST_GPU=debug build/gt3r_tests mod_shader` for a
+  readback check with dynamic resolution, glow, MSAA and Cinema.
 
 ## OpenGL ES
 
@@ -659,25 +670,36 @@ copies for turning showroom rims (`DrawItem::spin_turn`).
 
 ## Thermal control
 
-GT3 and GT4 use the engine's `render::ThermalGovernor` on Android phones and tablets.
-The governor takes Android's thermal status and forecast from `platform::ThermalMonitor` and frame times from races and
-replays. The app chooses when to run it and applies the result. A phone without thermal readings can still use frame times.
+GT3, GT4 and TT use the engine's `render::ThermalGovernor` on Android phones and tablets.
+`render/thermal_targets.h` sets the ceiling for Unlimited to the fastest advertised mode at the
+current resolution. This also applies with VSync off. The game requests that mode again after cooling.
+Turning thermal control off removes the ceiling while keeping the refresh request.
 
-GT3 (`app/app_thermal.cpp`) builds its steps from the refresh the display actually reaches and the frame rate
-the player chose. With Limit to 60 fps on, the 60 Hz request stays in place. With it off, a slower step can ask
-for a lower mode or leave the choice to Android. GT3 asks for the fastest mode again when the governor reaches
-the top step or the player turns thermal control off. With VSync off the game keeps a numeric frame limit even
-when the requested mode is active.
+Android's thermal status and forecast come from `platform::ThermalMonitor`. Race and replay frame
+times can lower the rate further only while the phone is warm or hot. Automatic stops at 60 fps
+and leaves fixed 30 and 60 fps targets alone.
 
 GT3 judges the wall time of each race or replay frame at the start of the next iteration. Pauses, menu backdrops,
 previews and photo mode do not count. Film replays fill a deliberate 30 fps slot with several renders and video
 export draws without pacing. Both suspend the governor until ordinary playback resumes. Screenshots, windowless
 runs, `--benchmark` and the Settings benchmark run without it. Use `--visible` with `GT3R_RACE` to test it.
 
-Android can delay or decline a request to change refresh rate. Use `render::thermal_paced_rate` with the actual refresh
-both to limit the game and to judge its pace. For example, 45 fps takes two refreshes at 90 Hz. If the screen stays at
-120 Hz, the game can instead draw 40 fps at three refreshes per frame. Give `DynamicScale` and `DetailBudget` the same
-refresh and frame limit through `set_refresh` so they keep their settings across the switch and count only genuine misses.
+Android can delay or decline a request to change refresh rate. On a slower step the game uses the
+actual refresh to pace frames, with a floor of 60 fps even when a whole number of refreshes per frame
+would put it below that. Give `DynamicScale` and `DetailBudget` the same refresh and frame limit through
+`set_refresh` so they keep their settings across the switch and count only genuine misses.
+
+On Android phones and tablets, check the three-second `Race perf` lines alongside `Thermal:` step changes.
+`present` measures time the CPU spends presenting frames. `GPU fence` gives the mean completion time in ms
+and the sample count in parentheses. Display pacing can contribute to both. Once a second the game samples four
+consecutive frames using the device test’s fence thread. The first establishes a baseline. A gap in the results
+starts a new baseline. OpenGL ES has no fence samples.
+
+The same line includes Android’s thermal status even with thermal control off. Automatic mode also includes the
+governor’s latest forecast headroom when available. CPU and GPU MHz are snapshots taken near the start of the
+interval, for the core running the game thread and the graphics device. Android often restricts access to
+these clocks. Missing measurements are omitted. Compare several intervals at the same resolution and scene
+complexity before attributing a change to throttling.
 
 ## Device test
 

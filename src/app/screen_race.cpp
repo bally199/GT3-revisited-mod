@@ -166,9 +166,10 @@ void RaceScreen::video_settings_changed(App& app) {
 }
 
 void RaceScreen::update(App& app, double dt) {
-    // (the scenery's fades, collect_items; a video exporting: its frame's replay time once, below, not the
-    // time the renders take)
-    frame_dt_ = export_ ? 0.0 : dt, ++frame_serial_;
+    // Fades and motion vectors need the time between drawings, including input-only
+    // updates. Video export supplies its own replay time below.
+    if (export_) frame_dt_ = 0;
+    else frame_dt_ += dt;
     if (benchmark_ && stage_ == Stage::Drive && replaying_) {
         step_.reset();
         dt = frame_dt_ = export_tick_dt();
@@ -267,8 +268,11 @@ void RaceScreen::on_event(App& app, const SDL_Event& e) {
         return;
     }
     if (stage_ == Stage::Drive) camera_.handle_event(e);
-    if (stage_ == Stage::Select) xr_list_.event(e);
-    if (quick_ || paused_) menu_pointer_.event(e); // (none while driving)
+    if (landscape_ui()) {
+        select_pointer_.event(e, true);
+        if (!show_replays_) drive_lists_.event(e);
+    }
+    if (quick_ || paused_ || export_setup_ || export_) menu_pointer_.event(e, pause_more_ || bool(export_setup_)); // (none while driving)
     else menu_pointer_.clear();
     if (stage_ == Stage::Drive && !quick_ && !paused_ && scrub_allowed() && scrubber_.timeline().shown())
         scrub_pointer_.event(e);
@@ -314,8 +318,11 @@ void RaceScreen::on_event(App& app, const SDL_Event& e) {
 // Phones: driving touch controls while racing, menu controls otherwise (the quick menus
 // run over the race stage: a GT race's field behind them is not a replay).
 TouchLayout RaceScreen::touch_layout() const {
+    if (landscape_ui()) return TouchLayout::None;
     if (launch_failed_) return TouchLayout::Menu; // (the camera editor's race too: its buttons answer the message)
+    if (export_setup_ || export_) return TouchLayout::None;
     if (editor_) return TouchLayout::None; // (the editor is tapped and dragged directly)
+    if (paused_ && pause_more_ && !photo_) return TouchLayout::None;
     if (photo_) return TouchLayout::Photo; // (photo mode: its stick, height buttons and gestures)
     // (A demonstration plays like a replay, the Preview is the computer's: the menu buttons end them.)
     return stage_ == Stage::Drive && !paused_ && !replaying_ && !demo_ && !race_preview_ && !quick_ ? TouchLayout::Driving
@@ -343,7 +350,6 @@ bool RaceScreen::follows_aspect() const {
 }
 
 void RaceScreen::render(App& app, Ui& ui) {
-    xr_list_.clear();
     if (launch_failed_) {
         ui.fill(0, 0, ui.width(), ui.height(), Color{0, 0, 0, 255});
         ui.text_center(ui.height() / 2 - 16, "The race cannot start.", colors::kText);
@@ -351,9 +357,11 @@ void RaceScreen::render(App& app, Ui& ui) {
         ui.footer(ui.touch() ? "Tap to return" : "Press any button to return");
         return;
     }
+    ++frame_serial_;
     if (stage_ == Stage::Drive) render_drive(app, ui);
     else if ((from_menu_ || online_) && error_.empty()) render_loading(app, ui);
     else render_select(app, ui);
+    frame_dt_ = 0;
 }
 
 // The loading screen (menus §6): the game keeps drawing the transition it left the menu with
@@ -599,7 +607,7 @@ void RaceScreen::log_perf(bool force) {
     LOG_INFO("Race perf [%s]: frame %.2f ms avg (%.0f fps), worst %.2f ms; scene draw (CPU) %.2f ms; "
              "%d meshes drawn, %d culled, %d draw calls, %zu triangles; %d voices; of the draw: reflections %.2f ms, wet road "
              "%.2f ms, glare and lamps %.2f ms, clipping %.2f ms; GPU %.2f ms; besides the draw: update %.2f ms, "
-             "course animations %.2f ms (%.1f textures; moving scenery %.2f ms, %.1f parts), present %.2f ms, waiting for the display %.2f ms",
+             "course animations %.2f ms (%.1f textures; moving scenery %.2f ms, %.1f parts), present %.2f ms, waiting for the display %.2f ms%s",
              course_name_.c_str(), perf_.avg_frame, 1000.0 / std::max(perf_.avg_frame, 0.01), perf_.peak_frame,
              perf_.avg_draw, ds.meshes_drawn, ds.meshes_culled, ds.draw_calls, ds.triangles,
              app_ ? app_->audio().voices().active_voices() : 0, perf_parts_.env / std::max(perf_parts_.frames, 1),
@@ -608,7 +616,7 @@ void RaceScreen::log_perf(bool force) {
              perf_parts_.update / std::max(perf_parts_.frames, 1), perf_parts_.course / std::max(perf_parts_.frames, 1),
              double(perf_parts_.signs) / std::max(perf_parts_.frames, 1), perf_parts_.moving / std::max(perf_parts_.frames, 1),
              double(perf_parts_.moved) / std::max(perf_parts_.frames, 1), perf_parts_.present / std::max(perf_parts_.frames, 1),
-             perf_parts_.wait / std::max(perf_parts_.frames, 1));
+             perf_parts_.wait / std::max(perf_parts_.frames, 1), app_ ? app_->race_perf_details().c_str() : "");
     perf_parts_ = {};
 }
 

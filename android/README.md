@@ -42,24 +42,27 @@ The APK carries the license, the third-party notices and the licenses for the fo
    others) work immediately. The phone's accelerometer is available as the
    `tilt` binding source for steering.
 
-The Android back button acts as Triangle (back). Without a controller,
-on-screen touch controls appear: a D-pad and face buttons in menus, and a
-Left / Right steering buttons (or drag / tilt with `[touch] steering`), pressure
-pedals and shift buttons while racing. They hide when a controller is used.
-See [docs/INPUT.md](../docs/INPUT.md#touch-controls-phones-and-tablets).
-**Settings → Controls → Phone vibration** (off by default) sends player 1's
+In the Revisited launcher, tap a row to open it. Swipe a list and tap once
+to stop it, or drag a slider sideways to adjust its value. In **Car database**,
+the list and details scroll separately. Choose **Index** for two columns of
+cars. Android Back returns to the previous page.
+
+The game's own menus use the on-screen D-pad and buttons. Racing adds steering
+buttons (or drag or tilt), pedals and shift buttons. These controls hide when
+a controller is used. See [Touch controls](../docs/INPUT.md#touch-controls-phones-and-tablets).
+**Settings → Rumble & FFB → Phone vibration** (off by default) sends player 1's
 rumble to the device's own motor while the controls in use have none (touch,
 or a controller without rumble).
 
 Phones and tablets start with dynamic resolution on and 2× MSAA
 (**Settings → Display**).
 
-**Limit to 60 fps** is on by default. Turn it off to ask for the display's fastest mode.
-**Thermal control** defaults to **Automatic**. If the phone warms up or a race or replay
-consistently misses frames, the game can step down to a rate it can keep. It tries faster
-rates again once the phone has cooled. On a screen running at 60 Hz there may be no lower
-step. Choose **Off** to leave the frame rate to the usual settings. Neither choice changes
-**Limit to 60 fps**.
+**Settings → Display → Frame rate target** defaults to **60 fps**. The 90 and 120 fps targets
+appear when the display offers matching modes at its current resolution. **Unlimited** requests
+the fastest mode. **Thermal control** defaults to **Automatic**, which limits Unlimited to
+that mode's refresh rate. As the phone warms up, Automatic can lower high targets in steps down
+to 60 fps. It tries faster rates again as the phone cools. The 30 and 60 fps targets stay fixed.
+Choose **Off** with **Unlimited** and VSync off to run uncapped.
 
 The performance benchmark, Film replays and video export keep their own timing.
 `gt3r.log` lists the available steps and records each change.

@@ -164,7 +164,7 @@ higher `priority` wins.
   file (`cars/day/am0006/`, `menu/US/gt_mode3.pmb/`...). It takes a minute or two and about
   400 MB. `textures.txt` there lists every key with each file and texture that uses it, so a
   texture shared by several files (saved under the first) can be found from the others.
-- The **Asset browser** (Developer options) shows each texture's key, whether it animates, and
+- The **Asset browser** (Developer tools) shows each texture's key, whether it animates, and
   the mod replacing it; **Square** saves the open file's textures into the same folder.
 - `gt3tool tex-dump <iso> <outdir> [prefix]` saves them from the command line;
   `gt3tool tex-keys <iso> <vol-path>` lists a file's keys (`anim` after the animated ones).
@@ -282,6 +282,9 @@ these before it:
 | `gt_input(uv)` | the picture the pass before drew (for the first pass: the game's), filtered, `uv` 0..1 |
 | `gt_scene(uv)` | the game's own picture, before any pass |
 | `gt_input_texel(ivec2)`, `gt_scene_texel(ivec2)` | one pixel of those, unfiltered (clamped to the edges) |
+| `gt_depth(uv)` | `float`, linear depth along the camera's forward axis in scene units (metres in a race) |
+| `gt_depth_raw(uv)` | `float`, reversed Z from 1 at the near plane to 0 at the far plane or where nothing wrote depth |
+| `gt_has_depth` | `bool`, true when the chain has a depth texture for this view |
 | `gt_resolution` | `vec2`: the picture's size in pixels |
 | `gt_texel_size` | `vec2`: 1 / `gt_resolution` |
 | `gt_time` | `float`: seconds since the passes were loaded |
@@ -301,8 +304,37 @@ void main() {
 }
 ```
 
-The full examples (`vivid_look` with one pass, `soft_glow` with two) are in
-`examples/mods/`.
+See [Vivid look](../examples/mods/vivid_look), [Soft glow](../examples/mods/soft_glow)
+(two passes) and [Distance fog](../examples/mods/distance_fog) for complete examples.
+
+### Scene depth
+
+Call either depth helper to request depth automatically. There is no setting in
+`mod.ini`. Both use the same top-left UVs as `gt_scene` and read the nearest pixel,
+clamped to the picture. For example, to fade distant scenery into fog while leaving
+the sky alone, use
+
+```glsl
+void main() {
+    gt_out = gt_input(gt_uv);
+    if (!gt_has_depth || gt_depth_raw(gt_uv) == 0.0) return;
+    float fog = smoothstep(40.0, 240.0, gt_depth(gt_uv));
+    gt_out.rgb = mix(gt_out.rgb, vec3(0.75, 0.80, 0.85), fog * 0.55);
+}
+```
+
+All passes share the original view's depth. Earlier mods, overlays and effects
+such as motion blur can change the colour without changing depth. Transparent
+surfaces that skip depth writes leave the depth of whatever is behind them.
+If depth is unavailable, `gt_has_depth` is false and `gt_depth_raw` returns 0.
+
+The game checks for depth reads at compile time. A read inside a runtime branch
+still requests depth. Checking `gt_has_depth` alone costs no depth pass. With MSAA,
+depth can cost one extra draw of the scene per view when the built-in effects
+haven't already produced it. At edges, that single depth sample may cover a
+different surface from some of the colour samples.
+
+### Running shader mods
 
 - The passes go over each 3D view: the race, its mirror, the replays and the 3D
   menus, including the cars in the garage and showrooms. You can preview a
@@ -322,7 +354,7 @@ The full examples (`vivid_look` with one pass, `soft_glow` with two) are in
 
 ## Exporting models
 
-The **Car viewer** and **Course viewer** (Developer options) save the model shown as binary
+The **Car viewer** and **Course viewer** (Developer tools) save the model shown as binary
 glTF with **R2** (C on the keyboard): `exports/cars/<model>.glb` or
 `exports/courses/<course>.glb` in the user data folder, at the level of detail shown (all
 levels: one node per level). Blender (File > Import > glTF 2.0) and most 3D programs open it.
@@ -432,8 +464,8 @@ new names), the course's lower-detail texture sets, and the color animations' pa
 
 A car from one of your discs can be exported whole, as a mod your other discs load: a Gran
 Turismo Concept car in Gran Turismo 3, or a car one GT3 release has and another lacks. On the
-**Car database** screen, **Export car** above the car's tabs (**Start**) exports the chosen car,
-and **Export all** above the list (**R2**) every car on the disc. From the command line:
+**Car database** screen, open **Export**. Choose **Export car** (Start) for the selected car,
+or **Export all disc cars** (R2) for every disc car, even with a search active. From the command line:
 
 ```bash
 gt3tool car-export concept.iso r35_gtr_tmv_01 mods/
@@ -1170,7 +1202,7 @@ range...).
 ### Selling a car's stock wheels
 
 Every car comes on rims of its own, which the wheel shop does not sell. On
-the **Car database** screen, **Export wheels to shop** above the car's tabs
+the **Car database** screen, **Export** → **Export wheels to shop**
 (**Select**) puts the chosen car's stock wheels into the wheel shop of that
 disc; the button then reads **Remove wheels from shop**. The car's
 specifications show whether its stock wheels are at the shop. Cars without
@@ -1207,8 +1239,8 @@ disc's (`disc:`) shows a picture of that rim as its tile.
 
 ## Adding courses
 
-`courses/<label>.ini` lists a course of your own next to the disc's, in the custom race and the
-Event creator:
+`courses/<label>.ini` lists a course of your own next to the disc's in custom races, the
+Event creator and Online battle.
 
 ```ini
 [course]
@@ -1227,8 +1259,22 @@ The course itself is a course file ([formats/course.md](formats/course.md)) at
 would: a course whose file is missing, or whose road, AI lines, driver sets or scenery do not read,
 is left out, and the reason is in the mod's errors. A label the disc already has is refused (put a
 replacement for a disc course in `files/` alone), and so is one starting `L_` (the license
-sections' labels, which the course lists leave out). Online battle does not offer these courses: the
-other players may not have them.
+sections' labels, which the course lists leave out).
+
+In **Online battle**, choose a mod course to offer it to the other players. Anyone missing it
+chooses **Download** or **Leave lobby**. The game checks the installed course before the race.
+If two different courses share a label, disable the conflicting mod before rejoining.
+
+For a shareable course, use a unique label of up to 44 letters, digits, underscores or hyphens.
+Keep your course definition, pictures and custom parts together in one mod. Refer to courses on
+the disc by label so each player reads those parts locally. The package includes only this
+course's recipe and the inputs it uses from your mod. The host builds course files from any
+`.glb` inputs first. The mod car rule has no effect on courses.
+
+The finished package can be up to **128 MiB** for a direct download. Keep it within
+**32 MiB** for guests using the relay. Those guests can still race on a larger course
+if they install the same mod before joining. The same download limits apply to cars,
+wheels and liveries, one package at a time.
 
 ### Course recipes
 
@@ -1688,7 +1734,7 @@ finish = 4              ; optional: the car's paint (0 = its first) whose finish
 ```
 
 - **model** is the car's model, the name of its body file `cars/day/<model>`.
-  The **Car viewer** (Developer options) lists every model with the name of a
+  The **Car viewer** (Developer tools) lists every model with the name of a
   car on it (`ni0137  SKYLINE GT-R Vspec`). Several cars share a body (a car
   and its race versions); they all get the colour.
 - For a car added by a mod, **model** is `mod:` and the car's label

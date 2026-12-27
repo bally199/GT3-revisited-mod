@@ -298,6 +298,16 @@ GT3R_POINTER_SCRIPT="wait:40;click:100 191;wait:15;rclick:5 5;wait:10;click:90 3
 GT3R_SHOT_FRAME=120 GT3R_ONLINE="host" ./build/gt3r.app/Contents/MacOS/gt3r disc.iso --screen online --shot out.png
 ```
 
+## Memory in the game log
+
+The game logs memory at startup, when entering a course, after the load frame, every 15 seconds
+and on detecting a lost graphics device. Game RAM is the process's resident memory. On Windows,
+compare the game's local GPU usage with its current DXGI budget. Dedicated VRAM is the capacity
+of that adapter. The log also gives the peak working set, private commit and remaining commit
+capacity. Metal reports allocated resources and the recommended working set. Linux reports
+resident VRAM where the driver exposes it through DRM. GPU memory can overlap game RAM,
+especially on systems with unified memory. Don't add the two together.
+
 ## Build information
 
 The log starts with what the game was built from; `gt3r --version` prints the same, and a crash's note repeats it in
@@ -484,10 +494,11 @@ passed every test):
   triggers and wheel haptics are untested with real devices; the wheel force
   direction may need `[ffb] invert = on` on some wheels.
 - Real Linux desktop sessions are unverified (see the table).
-- **High-refresh displays:** desktops draw every display refresh by
-  default, and so do iPhones and iPads; Android phones and tablets are limited to 60 fps. Settings → Display → Limit to 60 fps (`[video] limit_60fps = on`)
-  draws every Nth refresh on 120 Hz and faster displays (120 Hz → 60 fps,
-  144 → 72) through SDL's main loop rate; checked on a 120 Hz Mac display.
-  A 90 Hz display draws every refresh that way, so on Android the limit also asks
-  for the display's 60 Hz mode, and turning it off asks for the fastest one
-  (`GT3Activity.preferRefreshRate`; the Quest build never asks).
+- **Frame rate target.** Settings → Display offers 30 fps, 60 fps and Unlimited,
+  plus 90 and 120 fps on displays offering matching modes at the current size.
+  Android phones and tablets default to 60 fps. The 30 and 60 fps targets ask for
+  a 60 Hz display mode, higher targets request their matching mode and Unlimited
+  requests the fastest (`GT3Activity.preferRefreshRateHz`).
+  Desktops, iPhones and iPads default to Unlimited. On iOS the display link calls
+  the app at the system's rate, so the app skips early callbacks. Elsewhere SDL
+  paces the main loop. VR follows the headset.
