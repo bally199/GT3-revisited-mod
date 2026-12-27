@@ -80,6 +80,27 @@ std::vector<std::string> draw_opponents(const data::CarDatabase& db, const data:
     return out;
 }
 
+std::vector<std::string> draw_career_opponents(const data::CarDatabase& db, const data::Event& ev, int draws,
+                                               GameRandom& rng, std::vector<u32>* color_ids) {
+    std::vector<std::string> out = draw_opponents(db, ev, draws, rng, color_ids);
+    if (ev.label.empty() || ev.label[0] != 'D' || event_pool(db, ev).size() != 1 || out.size() < 2) return out;
+    const auto wet = [](const data::Event& e) { return e.label.find("wet") != std::string::npos; };
+    const std::string cls = ev.label.substr(std::min(ev.label.rfind('_'), ev.label.size()));
+    std::vector<std::pair<std::string, u32>> others;
+    for (const data::Event& e : db.events()) {
+        if (&e == &ev || e.label == ev.label || e.label.empty() || e.label[0] != 'D' || !e.label.ends_with(cls) || wet(e) != wet(ev)) continue;
+        const std::vector<std::string> pool = event_pool(db, e);
+        if (pool.size() == 1 && pool_entry_available(db, pool[0])) others.emplace_back(pool[0], pool_color_id(e, 0));
+    }
+    // The event's own rival, then the others in a drawn order, all of them before one comes twice.
+    std::vector<int> order = others.empty() ? std::vector<int>{} : draw_pool(rng, std::vector<bool>(others.size()), int(out.size()) - 1);
+    for (size_t i = 0; i < order.size(); ++i) {
+        out[i + 1] = others[size_t(order[i])].first;
+        if (color_ids) (*color_ids)[i + 1] = others[size_t(order[i])].second;
+    }
+    return out;
+}
+
 std::vector<std::string> listed_opponents(const data::CarDatabase& db, const data::Event& ev, int count,
                                           std::vector<u32>* color_ids) {
     const std::vector<std::string> pool = event_pool(db, ev);

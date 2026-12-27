@@ -43,6 +43,12 @@ u32 pool_color_id(const data::Event& ev, int k);
 std::vector<std::string> draw_opponents(const data::CarDatabase& db, const data::Event& ev, int draws,
                                         GameRandom& rng, std::vector<u32>* color_ids = nullptr);
 
+// draw_opponents, for a GT Mode race that may have more opponents than its event (ours, Expert mode > Opponents). GT3's rally
+// races have one rival, the only car of their pool: past it, the rivals of the other rally events of the same class (the
+// number the label ends with) on the same surface, SS Route 5 Wet's apart from the dirt courses'.
+std::vector<std::string> draw_career_opponents(const data::CarDatabase& db, const data::Event& ev, int draws,
+                                               GameRandom& rng, std::vector<u32>* color_ids = nullptr);
+
 // A grid as listed (a mod event race's, data::ModEventRace::grid 1): `count` opponents, the pool's available entries in
 // their order, from its start again past its end; `color_ids` (optional) gets each one's pool_color_id.
 std::vector<std::string> listed_opponents(const data::CarDatabase& db, const data::Event& ev, int count,

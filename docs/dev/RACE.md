@@ -1638,6 +1638,10 @@ too: `race_hash` takes GT3's eight places of the order, or every car of a bigger
 - **Field.** `GameRequest::big_field` (Quick race's custom race) or a mod event's code (`X…`) lets the field take
   31 opponents, and so does Expert mode's Opponents rule (`game::career_opponents`) in the races it rules; GT Mode's
   and the arcade's other races stay at five.
+  "By league" (`ExpertRules::kByLeague`) gives GT Mode's own fields by the race's league: 10 opponents in the
+  beginner league, 15 in the amateur and endurance ones, 31 in the professional one, five in rallies (three on the
+  two Tahiti Maze courses, where a bigger field jams). A rally has one rival on the disc, so its other places come
+  from the other rallies of its class on the same surface (`race::draw_career_opponents`).
 - **Free practice (QUALIFY)** runs the same field, on a made grid where the race's is (`RaceScreen::field_made_grid_`):
   its times set the race's grid only when every car of the race ran it. Past what the lap holds at GT3's 200 m a car
   (300 m + 200 m a car behind the line), the cars start it closer together. The quick menus' six-row lists show the

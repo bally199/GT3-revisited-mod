@@ -30,6 +30,7 @@ TEST(expert_rules_valid) {
     CHECK((ExpertRules{1, -1, 0, true}.valid().wear_x == 0));
     CHECK((ExpertRules{1, 0, 40, true}.valid().opponents == 31));
     CHECK((ExpertRules{1, 0, -2, true}.valid().opponents == 0));
+    CHECK((ExpertRules{1, 0, ExpertRules::kByLeague, true}.valid().opponents == ExpertRules::kByLeague));
 }
 
 TEST(expert_rules_follow_switch) {

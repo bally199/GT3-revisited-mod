@@ -304,7 +304,11 @@ int career_wear_x(int event_laps, const std::string& mode, const std::string& co
 // The opponents a race runs (Opponents): exactly `chosen`, and on GT Mode's Preview ("go_preview": the field the race
 // will have); dirt races (GT Mode's rally, arcade dirt) keep their event field; else `event_opponents`. Counts are
 // opponents: a 6-car event has 5.
+// ExpertRules::kByLeague: league_opponents in GT Mode, rally too.
 int career_opponents(int event_opponents, const std::string& mode, const std::string& code, int chosen);
+// The opponents By league gives a GT Mode race: beginner 10, amateur and endurance 15, professional 31, rally 5 (Tahiti
+// Maze 3); a mod event's own.
+int league_opponents(int event_opponents, const std::string& code);
 // Whether a race runs without its event's rubber band (Catch-up off).
 bool career_no_rubber_band(const std::string& mode, bool catch_up);
 // The grid a race starts on (Shuffle grid): `chosen` on for exactly the races career_no_rubber_band covers (GT Mode and

@@ -2667,13 +2667,16 @@ private:
                "dirt keep theirs. Default: as each event was designed.",
                {"Default", "1x", "2x", "3x", "4x"}, x.wear_x,
                [set](int i) { set([i](game::ExpertRules& r) { r.wear_x = i; }); });
-        std::vector<std::string> counts{"Default"};
+        std::vector<std::string> counts{"Default", "By league"};
         for (int n = 6; n <= 31; ++n) counts.push_back(std::to_string(n));
         choice("Opponents",
-               "Races run this many opponents; cars repeat when the event has fewer. Dirt races keep their own, the course's "
-               "grid can hold fewer, and a championship keeps the field it started with.",
-               counts, x.opponents == 0 ? 0 : std::clamp(x.opponents - 5, 1, 26),
-               [set](int i) { set([i](game::ExpertRules& r) { r.opponents = i == 0 ? 0 : i + 5; }); });
+               "By league: 10 in Beginner, 15 in Amateur and Endurance, 31 in Professional and 5 in Rally (3 on Tahiti Maze); "
+               "arcade races keep theirs. A number: that many, but dirt races keep their own. Cars repeat when the event has "
+               "fewer, and a championship keeps the field it started with.",
+               counts, x.opponents == 0 ? 0 : x.opponents == game::ExpertRules::kByLeague ? 1 : std::clamp(x.opponents - 4, 2, 27),
+               [set](int i) {
+                   set([i](game::ExpertRules& r) { r.opponents = i == 0 ? 0 : i == 1 ? game::ExpertRules::kByLeague : i + 4; });
+               });
         choice("Catch-up",
                "Cars far ahead slow down and cars far behind speed up. Off: no catch-up in GT Mode and arcade races.",
                {"Default", "Off"}, x.catch_up ? 0 : 1,

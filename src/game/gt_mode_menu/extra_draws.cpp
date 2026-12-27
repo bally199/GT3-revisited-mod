@@ -764,7 +764,7 @@ std::string arcade_expert_text(bool dirt) {
     const ExpertRules x = active_expert_rules(s->gt().state());
     std::vector<std::string> parts;
     if (x.laps_x > 1) parts.push_back(std::to_string(x.laps_x) + "x laps");
-    if (x.opponents > 0 && !dirt) parts.push_back(count_text(x.opponents, "opponent", "opponents"));
+    if (x.opponents > 0 && x.opponents != ExpertRules::kByLeague && !dirt) parts.push_back(count_text(x.opponents, "opponent", "opponents"));
     if (x.wear_x > 0) parts.push_back("tire wear " + std::to_string(x.wear_x) + "x");
     if (!x.catch_up) parts.push_back("no catch-up");
     if (x.shuffle_grid) parts.push_back("shuffled grid");

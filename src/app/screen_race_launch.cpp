@@ -328,7 +328,7 @@ void RaceScreen::resolve_launch() {
         const int event_cars = std::max(int(ev->cars_in_race), 1);
         const int cars = game::career_opponents(event_cars - 1, rq.mode, code, rq.expert_opponents) + 1;
         std::vector<u32> ids;
-        std::vector<std::string> field = race::draw_opponents(db_, *ev, cars - (own ? 1 : 0), race_info_random(), &ids);
+        std::vector<std::string> field = race::draw_career_opponents(db_, *ev, cars - (own ? 1 : 0), race_info_random(), &ids);
         if (own) field.insert(field.begin(), rq.car), ids.insert(ids.begin(), 0xFFFFFFFFu);
         if (!field.empty()) {
             attract_slot0 = field[0];

@@ -834,7 +834,7 @@ ExpertRules ExpertRules::valid() const {
     ExpertRules r = *this;
     r.laps_x = laps_x >= 8 ? 8 : laps_x >= 4 ? 4 : laps_x >= 2 ? 2 : 1;
     r.wear_x = std::clamp(wear_x, 0, 4);
-    r.opponents = std::clamp(opponents, 0, 31);
+    r.opponents = opponents == kByLeague ? kByLeague : std::clamp(opponents, 0, 31);
     return r;
 }
 
@@ -1486,7 +1486,7 @@ std::vector<std::string> GtMode::pick_opponents(const std::string& code, const s
         // A mod event race with its grid as listed (not GT3's): the pool's cars in its order.
         out = race::listed_opponents(db(), *ev, opponents, &ids);
     } else {
-        out = race::draw_opponents(db(), *ev, opponents, rng, &ids);
+        out = race::draw_career_opponents(db(), *ev, opponents, rng, &ids);
     }
     if (paints) {
         for (size_t i = 0; i < out.size(); ++i) paints->push_back(pool_paint(out[i], i < ids.size() ? ids[i] : 0xFFFFFFFFu));
@@ -1861,7 +1861,19 @@ int career_wear_x(int event_laps, const std::string& mode, const std::string& co
     return wear_x;
 }
 
+int league_opponents(int event_opponents, const std::string& code) {
+    const std::string league = GtMode::code_league(code);
+    if (league == "beginner") return 10;
+    if (league == "amateur" || league == "end") return 15;
+    if (league == "pro") return 31;
+    // Rally: six cars race cleanly on every course but Tahiti Maze, where six wedged one against the scenery.
+    if (league == "dirt") return code.find("tahitimaze") != std::string::npos ? 3 : 5;
+    return event_opponents; // (a mod event's is its author's, arcade races have no league)
+}
+
 int career_opponents(int event_opponents, const std::string& mode, const std::string& code, int chosen) {
+    if (chosen == ExpertRules::kByLeague)
+        return mode == "go_race" || mode == "go_preview" ? league_opponents(event_opponents, code) : event_opponents;
     return chosen > 0 && (expert_race(mode, code) || mode == "go_preview") && !dirt_race(code)
                ? chosen
                : event_opponents;

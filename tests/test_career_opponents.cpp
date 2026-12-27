@@ -5,7 +5,14 @@
 #include "game/gt_mode.h"
 #include "gtmode_synth.h"
 
+#include "base/game_random.h"
+#include "disc/disc.h"
+#include "disc/volume.h"
+#include "game/data/car_database.h"
+#include "race/pool_draw.h"
+
 #include <memory>
+#include <set>
 #include <string>
 
 using namespace gt3r;
@@ -32,6 +39,45 @@ TEST(career_opponents_scope) {
     CHECK(game::career_opponents(5, "go_race", "Gff_e_0001", 0) == 5);
     // The chosen number rules even over a bigger event field (a mod with 19 opponents, chosen 8 -> 8).
     CHECK(game::career_opponents(19, "go_race", "Xmy_events_sunday_morning_cup_0001", 8) == 8);
+}
+
+TEST(career_opponents_by_league) {
+    const int k = game::ExpertRules::kByLeague;
+    CHECK(game::career_opponents(5, "go_race", "Gsunday_e_0001", k) == 10);
+    CHECK(game::career_opponents(5, "go_race", "Gjapan_n_0501", k) == 15);
+    CHECK(game::career_opponents(5, "go_race", "Ggtworld_h_1001", k) == 31);
+    CHECK(game::career_opponents(5, "go_race", "Eroute11_n_0001", k) == 15); // (endurance, for all its _n_)
+    CHECK(game::career_opponents(1, "go_race", "Dsmokymt_0001", k) == 5);
+    CHECK(game::career_opponents(1, "go_race", "Dr_tahitimaze_0002", k) == 3);
+    CHECK(game::career_opponents(1, "go_preview", "Dsmokymt_0001", k) == 5);
+    // A mod event's field is its author's; arcade races, licenses and Quick race keep theirs.
+    CHECK(game::career_opponents(19, "go_race", "Xmy_events_sunday_morning_cup_0001", k) == 19);
+    CHECK(game::career_opponents(5, "single_race", "AHST0001", k) == 5);
+    CHECK(game::career_opponents(1, "single_race", "AEAD0001", k) == 1);
+    CHECK(game::career_opponents(5, "single_race", "Gsunday_e_0001", k) == 5);
+    CHECK(game::career_opponents(0, "go_license", "L0A0001", k) == 0);
+}
+
+// Rally by league: the event's own rival, then the others of its class, none twice, on the same surface.
+TEST(career_rally_rivals_disc) {
+    Disc* d = test::test_disc();
+    data::CarDatabase db;
+    if (!d || !db.load(d->volume())) SKIP("needs GT3R_DISC");
+    for (const char* code : {"Dsmokymt_0001", "Dr_swiss_0002", "Dtahitimaze_0003", "Droute5wet_0001"}) {
+        const data::Event* ev = db.event(code);
+        CHECK(ev != nullptr);
+        if (!ev) continue;
+        GameRandom rng;
+        std::vector<u32> ids;
+        const std::vector<std::string> f = race::draw_career_opponents(db, *ev, 5, rng, &ids);
+        CHECK(f.size() == 5 && ids.size() == 5);
+        if (f.size() != 5) continue;
+        CHECK(f[0] == ev->entries[0]);
+        const bool wet = std::string(code).find("wet") != std::string::npos;
+        CHECK(std::set<std::string>(f.begin(), f.end()).size() == (wet ? 2u : 5u));
+        for (const std::string& car : f) CHECK((car.rfind("ss5w", 0) == 0) == wet);
+        CHECK(race::draw_career_opponents(db, *ev, 1, rng).size() == 1); // (the race as GT3 has it)
+    }
 }
 
 TEST(career_opponents_field) {
