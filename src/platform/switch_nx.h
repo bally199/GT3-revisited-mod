@@ -20,16 +20,16 @@ bool switch_applet_mode();
 std::string switch_describe();
 // Disc images (.iso, .chd) in the game's folder and the SD card's root.
 std::vector<std::string> switch_find_discs();
+// Puts back what an interrupted save left as "<file>.old" with no "<file>", in `dir` (ending in '/') and `depth` folders down.
+void switch_recover(const std::string& dir, int depth);
 // Called by a worker thread as it starts: lets it run on any of the cores the game may use
 // (a new thread otherwise shares the main thread's core), preferring core `index` mod their count.
 void switch_spread_thread(int index);
 // Cores the game may run threads on.
-// The console's own reading of player 1's buttons (libnx HidNpadButton bits), past SDL: for gt3r.log.
-unsigned long long switch_pad_buttons();
+int switch_cores();
 // Memory in use, MB: the process's (the system's count) and the C heap's share of it: for gt3r.log (a leak).
 unsigned switch_memory_used_mb();
 unsigned switch_heap_used_mb();
-int switch_cores();
 
 } // namespace gt3r::platform
 

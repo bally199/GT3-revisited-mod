@@ -658,17 +658,16 @@ SDL_Gamepad* InputManager::gamepad(int player) const {
     return d ? d->gamepad : nullptr;
 }
 
-#if GT3R_SWITCH
+#if GT3R_UWP || GT3R_SWITCH
 namespace {
-int g_diag_events = 0, g_diag_pad_events = 0; // gt3r.log's input check (update())
+// gt3r.log: each pad button and who drives the motors, only with GT3R_PAD_LOG=1 (args.txt: --env GT3R_PAD_LOG=1).
+bool pad_log() {
+    static const bool on = [] { const char* e = SDL_getenv("GT3R_PAD_LOG"); return e && *e && *e != '0'; }();
+    return on;
 }
+} // namespace
 #endif
-
 void InputManager::handle_event(const SDL_Event& e) {
-#if GT3R_SWITCH
-    ++g_diag_events;
-    if (e.type >= SDL_EVENT_JOYSTICK_AXIS_MOTION && e.type <= SDL_EVENT_GAMEPAD_STEAM_HANDLE_UPDATED) ++g_diag_pad_events;
-#endif
     switch (e.type) { // last_input_was_key
     case SDL_EVENT_KEY_DOWN: // not a phone's or remote's system keys (Back, volume, media)
         if (!e.key.repeat && (e.key.scancode < SDL_SCANCODE_MUTE ||
@@ -718,8 +717,9 @@ void InputManager::handle_event(const SDL_Event& e) {
     case SDL_EVENT_GAMEPAD_BUTTON_DOWN:
 #if GT3R_UWP || GT3R_SWITCH
         // gt3r.log: each pad button as the game receives it (Xbox: checking what arrives).
-        LOG_INFO("Pad %u button %s", unsigned(e.gbutton.which),
-                 SDL_GetGamepadStringForButton(SDL_GamepadButton(e.gbutton.button)));
+        if (pad_log())
+            LOG_INFO("Pad %u button %s", unsigned(e.gbutton.which),
+                     SDL_GetGamepadStringForButton(SDL_GamepadButton(e.gbutton.button)));
 #endif
         if (capturing_) {
             InputSource s{InputSource::Kind::PadButton, int(e.gbutton.button)};
@@ -1150,28 +1150,6 @@ void InputManager::update(double dt) {
     }
     std::fill(key_latch_.begin(), key_latch_.end(), false);
 
-#if GT3R_SWITCH
-    { // gt3r.log, every 3 s: what the console, SDL and the game each see of player 1's pad (a race with dead controls)
-        static double last = 0;
-        static unsigned long long raw = 0;
-        static unsigned sdl = 0, menu = 0, race = 0;
-        const Device* d = find_device(players_[0].device);
-        raw |= platform::switch_pad_buttons();
-        if (d && d->gamepad)
-            for (int b = 0; b < SDL_GAMEPAD_BUTTON_COUNT; ++b)
-                if (SDL_GetGamepadButton(d->gamepad, SDL_GamepadButton(b))) sdl |= 1u << b;
-        menu |= players_[0].state.buttons, race |= players_[0].race_state.buttons;
-        if (time_ - last >= 3.0) {
-            LOG_INFO("Input check: console 0x%llx, SDL 0x%x, menu pad 0x%x, race pad 0x%x; %d events (%d pad); device %u%s%s, "
-                     "%zu devices, capture %d; memory %u MB (heap %u MB)",
-                     raw, sdl, menu, race, g_diag_events, g_diag_pad_events, unsigned(players_[0].device),
-                     d ? "" : " (none)", d && d->gamepad && !SDL_GamepadConnected(d->gamepad) ? " (not connected)" : "",
-                     devices_.size(), int(capturing_), platform::switch_memory_used_mb(),
-                     platform::switch_heap_used_mb());
-            last = time_, raw = 0, sdl = menu = race = 0, g_diag_events = g_diag_pad_events = 0;
-        }
-    }
-#endif
     time_ += dt;
     if (rumble_resend_at_ && SDL_GetTicks() >= rumble_resend_at_) {
         rumble_resend_at_ = 0;
@@ -1193,7 +1171,7 @@ void InputManager::update(double dt) {
 
 void InputManager::set_force_feedback(int player, const ForceFeedbackState& state) {
 #if GT3R_UWP || GT3R_SWITCH
-    { // gt3r.log: who drives the pad's motors (vibration in replays)
+    if (pad_log()) { // who drives the pad's motors (vibration in replays)
         static double last = -10;
         if (time_ - last > 2.0) last = time_, LOG_INFO("Force feedback: player %d", player + 1);
     }
@@ -1324,7 +1302,7 @@ PadState merge_pads(const std::vector<PadState>& pads) {
 
 void InputManager::set_rumble(int player, const PadRumble& r) {
 #if GT3R_UWP || GT3R_SWITCH
-    if (r.large || r.small) { // gt3r.log: who drives the pad's motors (vibration in replays)
+    if (pad_log() && (r.large || r.small)) { // who drives the pad's motors (vibration in replays)
         static double last = -10;
         if (time_ - last > 2.0) last = time_, LOG_INFO("Rumble: player %d, %u / %u", player + 1, unsigned(r.large), unsigned(r.small));
     }

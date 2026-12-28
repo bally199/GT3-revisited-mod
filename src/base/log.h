@@ -6,6 +6,8 @@ namespace gt3r {
 
 enum class LogLevel { Debug, Info, Warn, Error };
 
+// Xbox, Switch: the log file (base/log_file.h) is open and has the lines from here on; nothing elsewhere.
+void stop_start_log();
 void log_set_level(LogLevel level);
 void log_message(LogLevel level, const char* fmt, ...)
 #if defined(__MINGW32__) // MinGW's libstdc++ uses its C99 printf: %zu is fine

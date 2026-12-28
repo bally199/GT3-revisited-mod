@@ -36,6 +36,7 @@
 #include "app/screen_movies.h"
 #include "app/screen_registry.h"
 #include "base/log.h"
+#include "platform/load_boost.h"
 #include "race/suspend_gt_mode.h"
 #include "race/suspend_saves.h"
 #include "race/course_ahead.h"
@@ -162,6 +163,8 @@ public:
     bool follows_aspect() const override { return true; }
 
     void update(App& app, double dt) override {
+        // (the page's file, or the first ones, load in this call)
+        const platform::LoadBoost boost(!flow_ || (flow_->switching() && flow_->switch_frames_left() <= 1));
         if (!flow_ && !init_tried_) {
             init_tried_ = true, init(app); // once: a failure shows its error (no retry every frame)
             if (flow_ && in_game_) return;  // (a script that started a race at once: back here when it ends)

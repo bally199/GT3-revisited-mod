@@ -40,6 +40,7 @@
 #include "platform/launcher.h"
 #include "platform/music_folder.h"
 #include "platform/recent_discs.h"
+#include "platform/load_boost.h"
 #include "platform/switch_nx.h"
 #include "platform/render_scale.h"
 #include "platform/mac_layer.h"
@@ -285,6 +286,9 @@ bool App::init(int argc, char** argv) {
         std::abort();
     });
     platform::switch_start();
+    platform::switch_recover(platform::switch_data_dir() + "saves/", 3);
+    platform::switch_recover(platform::switch_data_dir() + "replays/", 3);
+    const platform::LoadBoost boost; // (until the first screen)
     LOG_INFO("Switch: %s", platform::switch_describe().c_str());
     if (platform::switch_applet_mode())
         LOG_WARN("Switch: launched from the album, which leaves the game too little memory: hold R while "
@@ -834,6 +838,7 @@ void App::measure_disc_music() {
 }
 
 std::string App::open_disc(const std::string& path) {
+    const platform::LoadBoost boost;
     const std::string full = absolute_disc_path(path);
     try {
         auto disc = Disc::open(full);

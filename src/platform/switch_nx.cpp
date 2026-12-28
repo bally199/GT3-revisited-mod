@@ -3,6 +3,7 @@
 // global u8 .. u64 of its own.
 #include <switch.h>
 
+#include "platform/load_boost.h"
 #include "platform/switch_nx.h"
 
 #include <dirent.h>
@@ -18,6 +19,7 @@ namespace gt3r::platform {
 namespace {
 
 bool g_sockets = false;
+int g_boosts = 0; // LoadBoosts alive
 
 u32 core_mask() {
     u64 mask = 0;
@@ -59,6 +61,36 @@ void switch_stop() {
     g_sockets = false;
 }
 
+// The files a rename left stepped aside (base/file.cpp host_rename: the card's rename does not replace, so the old file is
+// out of the way for a moment): back under their names where the power went before the new one was in place.
+void switch_recover(const std::string& dir, int depth) {
+    DIR* d = opendir(dir.c_str());
+    if (!d) return;
+    std::vector<std::string> folders, old;
+    while (const dirent* e = readdir(d)) {
+        const std::string name = e->d_name;
+        if (name == "." || name == "..") continue;
+        if (e->d_type == DT_DIR) folders.push_back(dir + name + "/");
+        else if (name.size() > 4 && name.compare(name.size() - 4, 4, ".old") == 0) old.push_back(dir + name);
+    }
+    closedir(d);
+    for (const std::string& path : old) {
+        const std::string to = path.substr(0, path.size() - 4);
+        struct stat st;
+        if (stat(to.c_str(), &st) != 0) std::rename(path.c_str(), to.c_str());
+    }
+    if (depth > 0)
+        for (const std::string& f : folders) switch_recover(f, depth - 1);
+}
+
+LoadBoost::LoadBoost(bool on) : on_(on) {
+    if (on_ && g_boosts++ == 0) appletSetCpuBoostMode(ApmCpuBoostMode_FastLoad); // (refused in applet mode: no matter)
+}
+
+LoadBoost::~LoadBoost() {
+    if (on_ && --g_boosts == 0) appletSetCpuBoostMode(ApmCpuBoostMode_Normal);
+}
+
 bool switch_applet_mode() {
     const AppletType t = appletGetAppletType();
     return t != AppletType_Application && t != AppletType_SystemApplication;
@@ -92,15 +124,6 @@ unsigned switch_memory_used_mb() {
 }
 
 unsigned switch_heap_used_mb() { return unsigned(size_t(mallinfo().uordblks) >> 20); }
-
-unsigned long long switch_pad_buttons() {
-    // (A pad state of its own, beside SDL's: reading one does not take from the other.)
-    static PadState pad;
-    static bool ready = false;
-    if (!ready) padInitializeDefault(&pad), ready = true;
-    padUpdate(&pad);
-    return padGetButtons(&pad);
-}
 
 int switch_cores() {
     const u32 mask = core_mask();

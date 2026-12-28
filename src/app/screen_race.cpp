@@ -25,6 +25,8 @@
 #include "base/frame_clock.h"
 #include "game/gt_catalog.h"
 #include "game/language_rules.h"
+#include "platform/load_boost.h"
+#include "platform/switch_nx.h"
 #include "platform/render_scale.h"
 #include "formats/db/gt_db.h"
 
@@ -564,6 +566,7 @@ void RaceScreen::init(App& app) {
 }
 
 void RaceScreen::begin(App& app) {
+    const platform::LoadBoost boost;
     if (!preset_.replay.empty()) {
         if (host_path_exists(preset_.replay)) {
             const size_t slash = preset_.replay.find_last_of("/\\");
@@ -586,6 +589,9 @@ void RaceScreen::begin(App& app) {
         return;
     }
     if (preset_.have && !courses_.empty() && !cars_.empty()) start(app);
+#if GT3R_SWITCH
+    LOG_INFO("Race: loaded; memory %u MB (heap %u MB)", platform::switch_memory_used_mb(), platform::switch_heap_used_mb());
+#endif
     if (editor_ && stage_ == Stage::Drive) start_camera_editor(app);
     if ((from_menu_ || online_) && stage_ != Stage::Drive) { // (it says why, then back to the menus)
         LOG_WARN("Race: could not start the menu's race: %s", error_.c_str());

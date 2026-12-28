@@ -4,8 +4,8 @@ GT3 Revisited as a homebrew application (`gt3r.nro`) for a Switch running custom
 (Atmosphère), built with the open devkitPro toolchain (devkitA64, libnx, switch-mesa). No
 Nintendo SDK is involved, and no game data: you need your own disc image.
 
-**Status: first build.** Nothing here has run on a console yet. This page says how it is put
-together and what to check first.
+**Status: played.** It runs on a Mariko console (Atmosphère, emuMMC): 50 to 60 fps in races, replays
+at 30. This page says how it is put together.
 
 ## Running it
 
@@ -53,6 +53,12 @@ cmake --build build-switch --target gt3r_nro      # build-switch/gt3r.nro
 - **Threads.** libnx starts a new thread on the main thread's core; the decoding pools
   (`base/threads.h`), the movie decoder and SDL's own threads move themselves to the cores the
   process may use.
+- **Loading** runs at the system's loading speed (`platform/load_boost.h`: the processor at 1785 MHz while the disc, a
+  menu's file or a race loads).
+- **Saves**: the card's rename does not replace a file, so `host_rename` moves the old one aside as `<file>.old` first;
+  the start puts back any that an interrupted save left (`switch_recover`).
+- **Log**: lines from before `gt3r.log` opens are in `gt3r.start.log`. `args.txt` with `--env GT3R_PAD_LOG=1` logs every
+  button and motor.
 - **Defaults**: 720p, render scale 100%, no MSAA, reflections at half size, replays at 30 fps,
   the program cache on. They are starting points, to be set from measurements on the console.
 
@@ -63,4 +69,4 @@ cmake --build build-switch --target gt3r_nro      # build-switch/gt3r.nro
 - The system keyboard (text is typed on the game's own pad keyboard).
 - A file browser for the disc image (it is found in the game's folder or the card's root).
 - The LAN address in the online lobby (libnx has no `getifaddrs`); online play is untested.
-- CPU boost while loading, and anything measured: frame rates, memory, loading times.
+- Anything measured beyond the "Race perf" lines of `gt3r.log`.

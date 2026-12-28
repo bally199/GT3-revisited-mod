@@ -302,6 +302,7 @@ bool open(const std::string& dir) {
         SDL_SetLogOutputFunction(output, nullptr);
         append_locked(header, true); // (not through the limiter: always whole)
     }
+    stop_start_log();
     platform::install_crash_handlers();
     return true;
 }
