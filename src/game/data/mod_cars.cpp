@@ -1159,6 +1159,7 @@ bool add_mod_car(CarDatabase& db, const ModCarDef& def, std::string* error, cons
         choose_arcade_class(def, float(weight), peak_kw * 1.35962f * float(output_pct) / 100.0f, m);
     }
     m.wheel = def.wheel_front.empty() ? def.wheel : def.wheel_front;
+    if (!def.sound_bank.empty() && !def.electric) m.sound_dir = mod_path(def.file, def.sound_bank); // (sound_id names its files)
     m.wheel_rear = def.wheel_rear.empty() ? def.wheel : def.wheel_rear;
     m.tire = tire_used(def) ? mod_path(def.file, def.tire) : std::string(); // (unused beside both axles' own)
     m.tire_front = mod_path(def.file, def.tire_front);

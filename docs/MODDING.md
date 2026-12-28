@@ -581,7 +581,7 @@ regen_g = 0.2                  ; electric: one-pedal lift-off deceleration (defa
 ; regen_kw = 80                ; power limit (default: enough for regen_g up to 70 km/h, <= 70 % of power)
 ; regen_torque_nm = 170        ; motor torque instead of regen_g
 layout = Dual Motor            ; display text
-; engine cars: idle_rpm, sound_id (a disc engine sound bank), aspiration, displacement
+; engine cars: idle_rpm, sound_id (a disc engine sound bank, or one of the mod's own: [sound] bank), aspiration, displacement
 
 [drivetrain]
 drive = AWD                    ; FF | FR | MR | RR | AWD
@@ -599,6 +599,9 @@ grip_pct = 98                  ; optional: the street compounds' grip, %
 whine_order = 1.15             ; pitch multiplier
 whine_level = 1.0
 inverter_level = 1.0
+; bank = sounds                ; engine cars: a folder of the mod's own engine sounds, in the disc's layout
+                               ; (sounds/engine/<id>, sounds/normal0-3/<id>, sounds/turbo0-3/<id>, <id> = sound_id in five digits;
+                               ; an exhaust it lacks falls back to the nearest it has)
 
 [dealer]                       ; GT Mode (all optional)
 for_sale = yes                 ; sold at its maker's dealer for [car] price
@@ -1749,6 +1752,19 @@ races = Gff_h                 ; prize sets, by how their names start
 also = my_hatch_02            ; each given once beside the disc's prize; a save that has won it gets it at the next win
 cars = my_other_car_01        ; or: in place of the disc's prize cars (up to 4: the roulette)
 ```
+
+`[course1]`, `[course2]` ... move the disc's races to another course, a mod's or the disc's:
+
+```ini
+[course1]
+races = Gpolyphony_h          ; race codes, by how they start
+from = r_midfield             ; optional: only those on this course (a list too)
+course = my_circuit
+laps = 18                     ; optional: its laps (a race run against the clock keeps its time)
+```
+
+The race pages show the new course's name and sign. Road races stay on tarmac and dirt races on dirt; the rest of the
+race (its cars, prizes and rules) is as it was.
 
 A race's pool holds 32 cars; the ones past that are left out with a warning. `gt3tool db` lists the race codes.
 

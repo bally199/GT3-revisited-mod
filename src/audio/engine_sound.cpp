@@ -80,6 +80,13 @@ bool EngineSound::load(Vfs& vfs, int sound_id, int variant, std::string* error, 
         try { // (an unreadable file is an error, as a bad one is)
             if (dir.empty()) { banks[i] = load_bank(vfs, paths[i], shared); continue; }
             auto bytes = read_host_file(dir + "/" + paths[i].substr(6)); // (past "sound/")
+            // A mod's folder may hold only the exhaust its stock car has: a fitted muffler or turbo kit it has no bank for
+            // keeps the nearest one there is, those of the same aspiration first.
+            for (int k = 1; i == 1 && !bytes && k < 8; ++k) {
+                const int v = std::clamp(variant, 0, 7), n = v & 3;
+                static constexpr int kNear[4][4] = {{0, 1, 2, 3}, {1, 0, 2, 3}, {2, 1, 3, 0}, {3, 2, 1, 0}};
+                bytes = read_host_file(dir + "/" + variant_dir(((v ^ (k & 4)) & 4) + kNear[n][k & 3]) + "/" + id);
+            }
             if (!bytes) continue; // a car may lack one bank (e.g. engine-only ids)
             banks[i] = std::make_shared<const sound::EngineBank>(sound::EngineBank::parse(*bytes));
         } catch (const std::exception& e) {

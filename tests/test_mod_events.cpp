@@ -606,6 +606,32 @@ TEST(mod_event_disc_gear_record) {
     CHECK(std::fabs(k.down.host() - 1.5f) < 1e-4f && std::fabs(k.up.host() - 1.0f) < 1e-4f);
 }
 
+// [course<N>]: a disc's races on another course, by code and by the course they were on.
+TEST(mod_event_disc_course_swap) {
+    Disc* disc = test_disc();
+    if (!disc) SKIP("needs GT3R_DISC");
+    EventWorld w = event_world(*disc);
+    data::CarDatabase& db = w.data->db;
+    const std::string path = (std::filesystem::temp_directory_path() / "gt3r_swap_test.ini").string();
+    {
+        std::ofstream f(path);
+        f << "[course1]\nraces = Gff_n\nfrom = r_rome\ncourse = laguna\nlaps = 4\n[course2]\nraces = Dsmokymt\ncourse = laguna\n"
+             "[course3]\nraces = Gff_n\ncourse = nowhere\n";
+    }
+    int before = 0, moved = 0, rome = 0;
+    for (const data::Event& e : db.events())
+        if (e.label.rfind("Gff_n", 0) == 0) before += e.course == "r_rome";
+    CHECK(before == 1);
+    data::load_mod_event_files(db, {path}, "swap");
+    db.rebuild();
+    for (const data::Event& e : db.events()) {
+        if (e.label.rfind("Gff_n", 0) == 0) moved += e.course == "laguna" && e.laps == 4, rome += e.course == "r_rome";
+        if (e.label.rfind("Dsmokymt", 0) == 0) CHECK(e.course == "smtnorth"); // (a dirt race stays on dirt)
+    }
+    CHECK(moved == 1 && rome == 0);
+    CHECK(db.mod_car_warnings().size() >= 2);
+}
+
 // A race's stop area (stops =, Gran Turismo Concept's pod race rule): read, written back, and in the event's record past the
 // game's own size, from where the race configuration takes it.
 TEST(mod_event_disc_stops) {

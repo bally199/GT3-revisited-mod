@@ -463,6 +463,32 @@ TEST(modcar_disc_end_to_end) {
     CHECK(!data::add_mod_car(db, *def, &err));
 }
 
+// [sound] bank on a car made from a donor: its sound_id names files in the mod's own folder; a disc car's stay the disc's.
+TEST(modcar_disc_own_sounds) {
+    Disc* disc = test_disc();
+    if (!disc) SKIP("GT3R_DISC not set");
+    data::CarDatabase db;
+    CHECK(db.load(disc->volume()));
+    std::string err;
+    std::string text = "[car]\nlabel = x\nname = Own Sound\nmaker = subaru\nyear = 2003\ndonor = legacy_gtb_96\n"
+                       "[powertrain]\nsound_id = 52601\n";
+    for (const bool own : {true, false}) {
+        auto def = data::parse_mod_car(text + (own ? "[sound]\nbank = sounds\n" : ""), &err);
+        if (!def) std::printf("  %s\n", err.c_str());
+        CHECK(def.has_value());
+        if (!def) return;
+        def->label = own ? "own_sound" : "disc_sound", def->file = "/mods/x/cars/" + def->label + ".ini";
+        CHECK(data::add_mod_car(db, *def, &err));
+        db.rebuild();
+        const data::Car* c = db.car(def->label);
+        CHECK(c != nullptr);
+        if (!c) return;
+        const data::CarDatabase::EngineSound s = db.engine_sound(*c);
+        CHECK(s.id == 52601 && s.dir == (own ? "/mods/x/sounds" : ""));
+    }
+    CHECK(db.engine_sound(*db.car("legacy_gtb_96")).dir.empty());
+}
+
 TEST(modcar_regen_not_negative) {
     std::string err;
     std::string bad = std::string(kMinimal) + "\n[powertrain]\nregen_g = -0.2\n";

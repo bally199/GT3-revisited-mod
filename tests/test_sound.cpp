@@ -9,6 +9,8 @@
 #include "formats/sound/inst.h"
 #include "vfs/vfs.h"
 
+#include <fstream>
+#include <filesystem>
 #include <algorithm>
 #include <atomic>
 #include <chrono>
@@ -425,6 +427,39 @@ TEST(sound_mixer_block_size_keeps_output) {
             CHECK(whole_playing == split_playing);
             CHECK(whole_playing[5] == 0 && whole_playing[6] == 0); // the release and the one-shot ended
         }
+}
+
+// A mod's own bank folder with one exhaust in it: every muffler and turbo kit still has a sound (the nearest), and a car
+// without any stays silent.
+TEST(sound_mod_bank_exhaust_fallback) {
+    Disc* disc = test::test_disc();
+    if (!disc) SKIP("needs GT3R_DISC");
+    Volume& vol = disc->volume();
+    std::string id;
+    for (const auto& e : vol.entries())
+        if (e.path.rfind("sound/normal3/", 0) == 0 && e.size && vol.find("sound/engine/" + e.path.substr(14))) {
+            id = e.path.substr(14);
+            break;
+        }
+    CHECK(id.size() == 5);
+    if (id.size() != 5) return;
+    namespace fs = std::filesystem;
+    const fs::path dir = fs::temp_directory_path() / "gt3r_test_mod_bank";
+    fs::remove_all(dir);
+    for (const char* sub : {"engine", "normal3"}) {
+        fs::create_directories(dir / sub);
+        const Bytes d = vol.read(*vol.find(std::string("sound/") + sub + "/" + id));
+        std::ofstream(dir / sub / id, std::ios::binary).write(reinterpret_cast<const char*>(d.data()), std::streamsize(d.size()));
+    }
+    Vfs vfs(&vol);
+    for (int v = 0; v < 8; ++v) {
+        EngineSound s;
+        CHECK(s.load(vfs, std::atoi(id.c_str()), v, nullptr, dir.string()));
+        CHECK(s.engine_bank() && s.exhaust_bank());
+    }
+    EngineSound none;
+    CHECK(!none.load(vfs, 99999, 0, nullptr, dir.string()));
+    fs::remove_all(dir);
 }
 
 TEST(sound_banks_on_disc) {

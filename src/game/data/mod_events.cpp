@@ -865,6 +865,42 @@ int join_races(CarDatabase& db, const IniDocument& ini, const std::string& prefi
             ++joined;
         }
     }
+    // [course1] .. [course99]: races of the disc run on another course.
+    for (int n = 1; n <= 99; ++n) {
+        const std::string sec = "course" + std::to_string(n);
+        if (!ini.find(sec)) continue;
+        const std::vector<std::string> races = list(sec, "races"), from = list(sec, "from");
+        const std::string to(trim(ini.get(sec, "course").value_or("")));
+        const long laps = integer(ini.get(sec, "laps").value_or("")).value_or(0);
+        auto surface = [&](const std::string& label) {
+            for (const Course& c : db.courses())
+                if (c.label == label) return int(c.surface);
+            return -1;
+        };
+        const int want = surface(to);
+        if (want < 0) {
+            if (warnings) warnings->push_back("[" + sec + "] course: no course '" + to + "' here");
+            continue;
+        }
+        std::vector<Bytes> changed;
+        bool other = false;
+        for (const Event& e : db.events()) {
+            if (e.label.empty() || std::string_view("GED").find(e.label[0]) == std::string_view::npos || db.mod_event(e.label)) continue;
+            if (std::none_of(races.begin(), races.end(), [&](const std::string& p) { return e.label.rfind(p, 0) == 0; })) continue;
+            if (!from.empty() && std::find(from.begin(), from.end(), e.course) == from.end()) continue;
+            if ((surface(e.course) == kSurfaceDirt) != (want == kSurfaceDirt)) { // (its field has the other tires)
+                other = true;
+                continue;
+            }
+            Bytes b(e.bytes.begin(), e.bytes.end());
+            put64(b, kCourse, db::id_hash(to));
+            if (laps > 0 && b[kLaps] != 0) put8(b, kLaps, u8(std::min(laps, 255L)));
+            changed.push_back(std::move(b));
+        }
+        if (warnings && other) warnings->push_back("[" + sec + "]: a dirt race stays on dirt, and a road race on tarmac: left as it was");
+        if (warnings && !other && changed.empty()) warnings->push_back("[" + sec + "] races: none of this disc's races");
+        for (Bytes& b : changed) db.put_record(TableId::Event, std::move(b)), ++joined;
+    }
     // [prize1] .. [prize99]: a championship's or series' own prize cars in place of the disc's.
     for (int n = 1; n <= 99; ++n) {
         const std::string sec = "prize" + std::to_string(n);
@@ -898,7 +934,7 @@ void load_mod_event_files(CarDatabase& db, const std::vector<std::string>& files
         std::vector<std::string> warns;
         const std::string_view text(reinterpret_cast<const char*>(bytes->data()), bytes->size());
         // (a file of [join<N>] sections, without an [event], only adds cars to the disc's races)
-        if (IniDocument ini = IniDocument::parse(text); !ini.find("event") && text.find("[join") != std::string_view::npos) {
+        if (IniDocument ini = IniDocument::parse(text); !ini.find("event") && (text.find("[join") != std::string_view::npos || text.find("[course") != std::string_view::npos || text.find("[prize") != std::string_view::npos)) {
             if (const int n = join_races(db, ini, "J" + mod + "_" + name, &warns)) {
                 LOG_INFO("Mod races %s: cars joined %d of the disc's races", f.c_str(), n);
                 db.rebuild(); // (the next file sees them)
