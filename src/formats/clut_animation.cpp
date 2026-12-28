@@ -1,34 +1,37 @@
 #include "formats/clut_animation.h"
 
 #include <algorithm>
+#include <utility>
 #include <cmath>
 #include <cstring>
 
 namespace gt3r {
 
-ClutPlayer::ClutPlayer(std::vector<Tex1::ClutAnimation> animations) : anims_(std::move(animations)) { reset(); }
+ClutPlayer::ClutPlayer(std::vector<Tex1::ClutAnimation> animations) : anims_(std::make_shared<const std::vector<Tex1::ClutAnimation>>(std::move(animations))) {
+    reset();
+}
 
 void ClutPlayer::reset() { reset(-1); }
 
 void ClutPlayer::reset(int group) {
-    state_.resize(anims_.size());
-    for (size_t i = 0; i < anims_.size(); ++i) {
-        if (group >= 0 && anims_[i].group != group) continue;
+    state_.resize(animations().size());
+    for (size_t i = 0; i < animations().size(); ++i) {
+        if (group >= 0 && animations()[i].group != group) continue;
         State& s = state_[i];
         s = State{};
-        s.next = anims_[i].frames.size() > 1 ? 1 : 0;
-        s.hold = anims_[i].frames[0].seconds < 0 ? 1 : 0;
+        s.next = animations()[i].frames.size() > 1 ? 1 : 0;
+        s.hold = animations()[i].frames[0].seconds < 0 ? 1 : 0;
     }
 }
 
 void ClutPlayer::update(float seconds, int group) {
-    for (size_t i = 0; i < anims_.size(); ++i)
-        if ((group < 0 || anims_[i].group == group) && state_[i].hold <= 0) advance(i, seconds);
+    for (size_t i = 0; i < animations().size(); ++i)
+        if ((group < 0 || animations()[i].group == group) && state_[i].hold <= 0) advance(i, seconds);
 }
 
 void ClutPlayer::release(int group) {
-    for (size_t i = 0; i < anims_.size(); ++i)
-        if (group < 0 || anims_[i].group == group) --state_[i].hold;
+    for (size_t i = 0; i < animations().size(); ++i)
+        if (group < 0 || animations()[i].group == group) --state_[i].hold;
 }
 
 void ClutPlayer::start_signal(float seconds) {
@@ -39,7 +42,7 @@ void ClutPlayer::start_signal(float seconds) {
 }
 
 void ClutPlayer::advance(size_t i, float seconds) {
-    const Tex1::ClutAnimation& a = anims_[i];
+    const Tex1::ClutAnimation& a = animations()[i];
     State& s = state_[i];
     const u32 n = u32(a.frames.size());
     auto secs = [&](u32 f) { return a.frames[std::min(f, n - 1)].seconds; };
@@ -103,7 +106,7 @@ void ClutPlayer::advance(size_t i, float seconds) {
 }
 
 void ClutPlayer::colours(size_t i, u32* out) const {
-    const Tex1::ClutAnimation& a = anims_[i];
+    const Tex1::ClutAnimation& a = animations()[i];
     const State& s = state_[i];
     const u32 n = u32(a.frames.size());
     const u32* c0 = &a.colours[size_t(std::min(s.cur, n - 1)) * a.words];
@@ -226,15 +229,47 @@ u32 ClutTextures::min_alpha(u32 index) const {
     return 255;
 }
 
-void ClutTextures::recolour(Record& r) const {
-    u32 pal[256];
+void ClutTextures::palette(const Record& r, u32 (&out)[256]) const {
     for (u32 i = 0; i < 256; ++i) {
         u32 c = r.palette[i];
         if (r.source[i] >= 0) c = clut_rgba(colours_[size_t(r.source[i] >> 16)][size_t(r.source[i] & 0xFFFF)], r.cpsm);
-        pal[i] = r.tcc ? c : (c | 0xFF000000u);
+        out[i] = r.tcc ? c : (c | 0xFF000000u);
     }
+}
+
+std::vector<std::vector<u8>> ClutTextures::take_texels() {
+    std::vector<std::vector<u8>> out;
+    for (Record& r : records_) {
+        out.push_back(std::move(r.texels));
+        r.texels = {}, r.rgba = {};
+    }
+    return out;
+}
+
+void ClutTextures::recolour(Record& r) const {
+    u32 pal[256];
+    palette(r, pal);
     r.rgba.resize(r.texels.size());
     for (size_t k = 0; k < r.texels.size(); ++k) r.rgba[k] = pal[r.texels[k]];
+}
+
+std::vector<u32> ClutTextures::refresh() {
+    mark_changed();
+    std::vector<u32> out;
+    for (size_t k = 0; k < records_.size(); ++k) {
+        if (!records_[k].stale) continue;
+        recolour_record(k);
+        out.push_back(records_[k].index);
+    }
+    return out;
+}
+
+std::vector<const ClutTextures::Record*> ClutTextures::refresh_palettes() {
+    mark_changed();
+    std::vector<const Record*> out;
+    for (Record& r : records_)
+        if (std::exchange(r.stale, false)) out.push_back(&r);
+    return out;
 }
 
 void ClutTextures::mark_changed() {
@@ -255,17 +290,6 @@ void ClutTextures::mark_changed() {
 void ClutTextures::recolour_record(size_t k) {
     recolour(records_[k]);
     records_[k].stale = false;
-}
-
-std::vector<u32> ClutTextures::refresh() {
-    mark_changed();
-    std::vector<u32> out;
-    for (size_t k = 0; k < records_.size(); ++k) {
-        if (!records_[k].stale) continue;
-        recolour_record(k);
-        out.push_back(records_[k].index);
-    }
-    return out;
 }
 
 } // namespace gt3r

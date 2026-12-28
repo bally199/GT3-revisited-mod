@@ -2,8 +2,9 @@
 
 // The CLUT animations of a race's course models (formats/clut_animation.h), played as the game
 // plays them: every animation back to its first frame when a run starts, then the start signal
-// for the run's countdown; advanced by 1/60 s per race step (not while paused); the recoloured
-// textures uploaded once per drawn frame. The game plays those of the scenery, the slot 5
+// for the run's countdown; advanced by 1/60 s per race step (not while paused); the new
+// colours handed to the models once per drawn frame (GpuModel::update_palettes: only the textures
+// something samples are uploaded). The game plays those of the scenery, the slot 5
 // scenery, the wet-road reflection, the backdrop and the billboards.
 
 #include "formats/model/gtm1.h"
@@ -22,7 +23,7 @@ public:
     // A run's start; `countdown` seconds of start hold (0 without one).
     void restart(float countdown);
     void animate(float seconds);
-    // Uploads the textures recoloured since the last call.
+    // Hands the models the colours changed since the last call.
     void upload();
     // The same for the processors of the Xbox and the Switch: only the textures a draw has used in the last frames (the
     // others keep their old colours until they are seen again), for about `budget_ms`; the rest wait for the next frames,
@@ -49,6 +50,7 @@ private:
         u8 min_alpha = 0;
     };
     std::vector<Work> work_; // (kept: its vectors)
+    std::vector<render::GpuModel::PaletteUpdate> palettes_; // (upload()'s, reused)
 };
 
 } // namespace gt3r::race

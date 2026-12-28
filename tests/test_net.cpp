@@ -35,17 +35,22 @@
 #include <cstring>
 #include <deque>
 #include <filesystem>
+#include <fstream>
 #include <functional>
 #include <map>
 #include <memory>
 #include <set>
 #include <thread>
 
+#ifndef _WIN32
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#endif
 #if defined(__APPLE__)
 #include <netinet/in.h>
 #include <sys/resource.h>
 #include <sys/socket.h>
-#include <unistd.h>
 #endif
 
 using namespace gt3r;
@@ -660,6 +665,36 @@ TEST(net_clock_sync_before_first_pong) {
     clock.advance(300);
     CHECK(pump({&host, &client}, [&] { return FakeClock::read() >= 1000; }));
     CHECK(!has(drain(client), net::Event::Kind::Go));
+}
+
+// The start signal goes to a guest again with every frame until it answers: a lost one is made up for within a frame, and
+// the guest starts once.
+TEST(net_start_signal_copies) {
+    FakeClock clock;
+    net::Session host, client;
+    if (!host.host(0, "Host", "a", 0)) SKIP("no UDP sockets here");
+    client.join("127.0.0.1:" + std::to_string(host.port()), "One", "b", 0);
+    CHECK(pump({&host, &client}, [&] { return client.my_id() == 1; }));
+    pump({&host, &client}, [&] { return client.link(0).known && FakeClock::read() > 1e6 + 1000; });
+    host.load();
+    CHECK(pump({&host, &client}, [&] { return !client.in_lobby(); }));
+    host.loaded(), client.loaded();
+    CHECK(pump({&host, &client}, [&] { return host.all_loaded(); }));
+    drain(client);
+    host.go(600);
+    host.set_loss(1); // the signal itself is lost
+    host.poll();
+    host.set_loss(0);
+    clock.advance(20); // (the next resend of the reliable channel is 100 ms away)
+    host.poll();
+    CHECK(settle([&] { client.poll(); return client.race_start_ms() > 0; }));
+    CHECK(client.race_start_ms() == host.race_start_ms());
+    int starts = 0;
+    CHECK(pump({&host, &client}, [&] {
+        for (auto& e : drain(client)) starts += e.kind == net::Event::Kind::Go;
+        return FakeClock::read() > host.race_start_ms() + 500;
+    }));
+    CHECK(starts == 1);
 }
 
 TEST(net_clock_sync) {
@@ -2366,6 +2401,55 @@ TEST(net_settings_carry_rules) {
           c1.settings().aspiration == 2);
 }
 
+TEST(net_hud_overlays_follow_the_host_for_one_round) {
+    using net::HudPolicy;
+    FakeClock clock;
+    net::Session host, guest;
+    if (!host.host(0, "Host", "a", 0)) SKIP("no UDP sockets here");
+    net::Settings st;
+    CHECK(st.hud_overlays == HudPolicy::Off);
+    st.course = "trialmt";
+    st.allow_mods = false;
+    st.hud_overlays = HudPolicy::Player;
+    host.set_settings(st);
+    CHECK(guest.join("127.0.0.1:" + std::to_string(host.port()), "Guest", "b", 0));
+    const std::vector<net::Session*> both{&host, &guest};
+    CHECK(pump(both, [&] { return guest.joined() && guest.settings().hud_overlays == HudPolicy::Player; }));
+    CHECK(!guest.settings().allow_mods);
+    st.hud_overlays = HudPolicy::Full;
+    guest.set_settings(st);
+    CHECK(guest.settings().hud_overlays == HudPolicy::Player);
+    for (auto policy : {HudPolicy::Player, HudPolicy::Full, HudPolicy::Off}) {
+        st.allow_mods = policy != HudPolicy::Full;
+        st.hud_overlays = policy;
+        host.set_settings(st);
+        CHECK(pump(both, [&] {
+            return guest.settings().hud_overlays == policy && guest.settings().allow_mods == st.allow_mods;
+        }));
+        CHECK(guest.race_hud_policy() == HudPolicy::Off);
+        host.load();
+        CHECK(pump(both, [&] { return !guest.in_lobby(); }));
+        CHECK(guest.race_hud_policy() == HudPolicy::Off);
+        host.loaded();
+        guest.loaded();
+        CHECK(pump(both, [&] { return host.all_loaded(); }));
+        host.go(1000);
+        CHECK(pump(both, [&] { return has(drain(guest), net::Event::Kind::Go); }));
+        CHECK(host.race_hud_policy() == policy && guest.race_hud_policy() == policy);
+        // Late settings must not change the policy both peers loaded.
+        st.hud_overlays = policy == HudPolicy::Full ? HudPolicy::Off : HudPolicy::Full;
+        host.set_settings(st);
+        CHECK(pump(both, [&] { return guest.settings().hud_overlays == st.hud_overlays; }));
+        CHECK(host.race_hud_policy() == policy && guest.race_hud_policy() == policy);
+        host.lobby();
+        CHECK(pump(both, [&] { return guest.in_lobby(); }));
+        CHECK(host.race_hud_policy() == HudPolicy::Off && guest.race_hud_policy() == HudPolicy::Off);
+    }
+    st.hud_overlays = HudPolicy(3);
+    host.set_settings(st);
+    CHECK(pump(both, [&] { return guest.settings().hud_overlays == HudPolicy::Off; }));
+}
+
 TEST(net_hello_caps) {
     // The host knows what each player's game supports (tire wear): a game from before it sends nothing.
     FakeClock clock;
@@ -3599,6 +3683,115 @@ TEST(net_geoip_ranges) {
     // A failed load keeps the list it had.
     CHECK(!geo.load("/nonexistent/gt3r-geoip.csv") && geo.ranges() == 4);
 }
+
+#ifndef _WIN32
+// The relay's country list on a reload: read off the calling thread, only when the file is another
+// one, and again when a reload comes during a read. A pipe in the file's place holds a read open.
+TEST(net_geoip_file_reload) {
+    namespace fs = std::filesystem;
+    const fs::path dir = test::temp_dir("geoip-reload"), file = dir / "country.csv", next = dir / "next.csv";
+    const std::string path = file.string();
+    auto write = [](const fs::path& p, const std::string& text) { std::ofstream(p, std::ios::binary) << text; };
+    std::vector<std::string> log;
+    net::GeoIpFile geo(path, [&](const std::string& s) { log.push_back(s); });
+    net::Address ip;
+    CHECK(net::resolve("1.0.0.7", 1, ip));
+    auto at = [&] { return geo.list().country(ip); };
+    auto settle = [&] { // every read done and taken
+        for (int i = 0; geo.loading() && i < 10000; ++i) {
+            geo.poll();
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        CHECK(!geo.loading());
+    };
+    // A read of the pipe, held open: the descriptor that ends it once written to and closed.
+    auto hold = [&](net::GeoIpFile& geo) {
+        CHECK(::mkfifo(next.c_str(), 0600) == 0);
+        fs::rename(next, file);
+        geo.reload();
+        int fd = -1;
+        for (int i = 0; fd < 0 && i < 10000; ++i) { // opens once the reader has it open
+            fd = ::open(path.c_str(), O_WRONLY | O_NONBLOCK);
+            if (fd < 0) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        CHECK(fd >= 0 && geo.loading());
+        return fd;
+    };
+    auto finish = [](int fd, const std::string& text) {
+        CHECK(::write(fd, text.data(), text.size()) == ssize_t(text.size()));
+        ::close(fd);
+    };
+    const std::string from = " ranges from " + path;
+
+    geo.load(); // no file yet
+    CHECK(at().empty() && log.back() == "geoip: " + path + " not found (countries show as \"\?\?\")");
+    write(file, "1.0.0.0,1.0.0.255,AU\n");
+    geo.reload();
+    settle();
+    CHECK(at() == "AU" && log.size() == 2 && log.back() == "geoip: 1" + from);
+
+    // The same file: nothing to read.
+    geo.reload();
+    CHECK(!geo.loading() && log.size() == 3 && log.back() == "geoip: 1" + from + " (unchanged)");
+    // Another file of the same size and date, moved into place, and one written over in place.
+    const auto date = fs::last_write_time(file);
+    write(next, "1.0.0.0,1.0.0.255,BR\n");
+    fs::last_write_time(next, date);
+    fs::rename(next, file);
+    geo.reload();
+    settle();
+    CHECK(at() == "BR" && fs::last_write_time(file) == date);
+    std::this_thread::sleep_for(std::chrono::milliseconds(50)); // past the file system's clock step
+    write(file, "1.0.0.0,1.0.0.255,CN\n");
+    fs::last_write_time(file, date);
+    geo.reload();
+    settle();
+    CHECK(at() == "CN");
+
+    // Missing and broken lists keep the one there is, and are tried again at the next reload.
+    fs::remove(file);
+    geo.reload();
+    settle();
+    CHECK(at() == "CN" && log.back() == "geoip: " + path + " not found (kept the previous list)");
+    write(file, "garbage\n");
+    for (int i = 0; i < 2; ++i) {
+        log.clear();
+        geo.reload();
+        settle();
+        CHECK(at() == "CN" && log.size() == 1);
+        CHECK(log.back() == "geoip: " + path + ": no IP ranges (1 lines unreadable) (kept the previous list)");
+    }
+
+    // The old list answers during a read; reloads meanwhile add up to one more look at the file.
+    int fd = hold(geo);
+    geo.poll();
+    CHECK(at() == "CN" && geo.loading());
+    write(next, "1.0.0.0,1.0.0.255,FR\n");
+    fs::rename(next, file);
+    log.clear();
+    for (int i = 0; i < 5; ++i) geo.reload();
+    CHECK(at() == "CN" && log.empty());
+    finish(fd, "1.0.0.0,1.0.0.255,DE\n1.0.1.0,1.0.1.255,DK\n");
+    settle();
+    CHECK(at() == "FR" && log == (std::vector<std::string>{"geoip: 2" + from, "geoip: 1" + from}));
+
+    // Ending during a read waits for that read.
+    std::atomic<bool> ended{false}, ended_early{false};
+    std::thread writer;
+    {
+        net::GeoIpFile other(path, [](const std::string&) {});
+        fd = hold(other);
+        writer = std::thread([&] {
+            std::this_thread::sleep_for(std::chrono::milliseconds(20));
+            ended_early = ended.load();
+            finish(fd, "1.0.0.0,1.0.0.255,JP\n");
+        });
+    }
+    ended = true;
+    writer.join();
+    CHECK(!ended_early);
+}
+#endif
 
 TEST(net_relay_min_online_enforced) {
     // Every request that creates state carries the game's version; below min_online it gets

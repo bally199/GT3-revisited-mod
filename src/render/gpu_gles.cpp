@@ -332,14 +332,11 @@ struct SDL_GPUSampler {
 struct SDL_GPUShader {
     GLuint shader = 0;
     Uint64 source_hash = 0; // of its GLSL (the program cache's key)
-    SDL_GPUShaderStage stage = SDL_GPU_SHADERSTAGE_VERTEX;
     std::vector<std::string> blocks, samplers; // names in slot order
     Uint32 num_uniform_buffers = 0, num_samplers = 0;
 };
 
-struct SDL_GPUFence {
-    int unused = 0;
-};
+struct SDL_GPUFence {};
 
 namespace {
 
@@ -375,7 +372,6 @@ struct SDL_GPUGraphicsPipeline {
 };
 
 struct SDL_GPUDevice {
-    SDL_Window* window = nullptr;
     SDL_Renderer* renderer = nullptr; // SDL's GLES2 renderer: owns the OpenGL ES context
     bool debug = false;               // GL error checks (off: a no-error context where offered)
     bool angle = true;                // Windows: ANGLE when bundled (off: the driver's OpenGL ES)
@@ -1229,7 +1225,6 @@ SDL_Renderer* gt3r_gl_CreateGPURenderer(SDL_GPUDevice* device, SDL_Window* windo
     SDL_Renderer* r = create_es3_renderer(window, device->debug);
     if (!r) return nullptr;
     const char* version = reinterpret_cast<const char*>(glGetString(GL_VERSION));
-    device->window = window;
     device->renderer = r;
     SDL_FlushRenderer(r);
     glGetIntegerv(GL_UNIFORM_BUFFER_OFFSET_ALIGNMENT, &device->ubo_align);
@@ -1353,7 +1348,6 @@ SDL_GPUShader* gt3r_gl_CreateGPUShader(SDL_GPUDevice* device, const SDL_GPUShade
     auto* s = new SDL_GPUShader();
     s->shader = sh;
     s->source_hash = fnv64(info->code, info->code_size, 0xcbf29ce484222325ull);
-    s->stage = info->stage;
     s->num_uniform_buffers = info->num_uniform_buffers;
     s->num_samplers = info->num_samplers;
     s->blocks = split_names(SDL_GetStringProperty(info->props, GT3R_GL_PROP_SHADER_UNIFORM_BLOCKS, ""));

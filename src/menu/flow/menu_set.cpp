@@ -42,9 +42,9 @@ std::unique_ptr<MenuScene> MenuSet::load_scene(const FileReader& reader, const s
     try {
         const u64 t0 = SDL_GetTicksNS();
         if (auto data = reader(path)) {
-            auto s = std::make_unique<MenuScene>(MenuScene::load(*data, path));
+            auto s = std::make_unique<MenuScene>(MenuScene::load(std::move(*data), path));
             LOG_INFO("menu: %s loaded in %.0f ms (%zu images)", path.c_str(), double(SDL_GetTicksNS() - t0) / 1e6,
-                     s->images().size());
+                     s->image_count());
             return s;
         }
         LOG_WARN("menu: cannot load [%s]", path.c_str());

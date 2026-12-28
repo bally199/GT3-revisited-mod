@@ -10,7 +10,9 @@
 #include <chrono>
 #include <condition_variable>
 #include <deque>
+#include <functional>
 #include <mutex>
+#include <numeric>
 #include <thread>
 #include "text/game_font.h"
 
@@ -126,6 +128,7 @@ struct MenuRenderer::HdLoader {
         u64 batch; // 0: a head start (no result wanted)
         u32 image;
         MenuImage original; // (a copy: the scene may go before the job runs)
+        std::function<MenuImage()> decode; // a head start: what makes `original` (MenuScene::picture_job)
     };
     struct Done {
         u64 batch;
@@ -184,7 +187,10 @@ struct MenuRenderer::HdLoader {
             lock.unlock();
             std::optional<MenuImage> hd;
             try {
-                if (std::shared_ptr<const ImagePack> pack = image_pack_ref(); *pack) hd = (*pack)(job.original);
+                if (std::shared_ptr<const ImagePack> pack = image_pack_ref(); *pack) {
+                    if (job.decode) job.original = job.decode();
+                    if (!job.original.rgba.empty()) hd = (*pack)(job.original);
+                }
             } catch (...) {
             }
             lock.lock();
@@ -227,22 +233,26 @@ void MenuRenderer::stop_loader() { HdLoader::get().stop_threads(); }
 void MenuRenderer::warm(const MenuScene& scene) {
     if (!image_pack()) return;
     // The largest first (a full-screen picture's replacement is the slowest to decode: ~150 ms
-    // at 4x on an Xbox), up to about 160 MB of replacements at 4x.
-    const std::vector<MenuImage>& images = scene.images();
-    std::vector<u32> order;
-    for (u32 i = 0; i < images.size(); ++i)
-        if (!images[i].rgba.empty()) order.push_back(i);
-    std::stable_sort(order.begin(), order.end(),
-                     [&](u32 a, u32 b) { return images[a].rgba.size() > images[b].rgba.size(); });
+    // at 4x on an Xbox), by their size in the file. The loader's threads decode the originals too.
+    std::vector<u32> order(scene.file().images.size());
+    std::iota(order.begin(), order.end(), 0u);
+    const auto bytes = [&](u32 k) { return scene.file().images[k].size; };
+    std::stable_sort(order.begin(), order.end(), [&](u32 a, u32 b) { return bytes(a) > bytes(b); });
+    std::vector<HdLoader::Job> head;
+    size_t total = 0;
+    for (u32 i : order) {
+        // (up to about 160 MB of replacements at 4x; a file's bytes a pixel are 1 with a palette, 4 without)
+        if (head.size() == 16 || (total + bytes(i) > 1'250'000 && total)) break;
+        try {
+            if (std::function<MenuImage()> job = scene.picture_job(i)) total += bytes(i), head.push_back({0, i, {}, std::move(job)});
+        } catch (const std::exception&) { // (said when it is drawn)
+        }
+    }
+    if (head.empty()) return;
     HdLoader& L = HdLoader::get();
-    size_t pixels = 0;
     {
         std::lock_guard lock(L.mutex);
-        for (u32 i : order) {
-            if (pixels + images[i].rgba.size() > 2'500'000 && pixels) break;
-            pixels += images[i].rgba.size();
-            L.warm_jobs.push_back({0, i, images[i]});
-        }
+        for (HdLoader::Job& j : head) L.warm_jobs.push_back(std::move(j));
         while (L.warm_jobs.size() > 128) L.warm_jobs.pop_front(); // (pages loaded and never shown)
         L.start();
     }
@@ -292,7 +302,7 @@ void MenuRenderer::clear_cache() {
 // (request_art).
 std::vector<SDL_Texture*> MenuRenderer::upload(const MenuScene* scene) {
     forget_art(scene);
-    std::vector<SDL_Texture*> out(scene->images().size(), nullptr);
+    std::vector<SDL_Texture*> out(scene->image_count(), nullptr);
     if (image_pack() && !out.empty()) {
         HdLoader& L = HdLoader::get();
         SceneArt art;
@@ -326,22 +336,22 @@ void MenuRenderer::forget_art(const MenuScene* scene) {
 SDL_Texture* MenuRenderer::texture_at(const MenuScene* scene, std::vector<SDL_Texture*>& list, u32 image) {
     if (image >= list.size()) return nullptr;
     if (list[image] || !scene) return list[image];
-    const std::vector<MenuImage>& images = scene->images();
-    if (image >= images.size() || images[image].rgba.empty() || art_failed_.count({scene, image})) return nullptr;
+    if (art_failed_.count({scene, image})) return nullptr;
+    const MenuImage img = scene->decode_image(image);
     // Its replacement asked for, if it has not been (an element drawn outside a draw list).
-    if (auto a = art_.find(scene); a != art_.end() && a->second.state[image] == kArtNew) {
+    if (auto a = art_.find(scene); !img.rgba.empty() && a != art_.end() && image < a->second.state.size() && a->second.state[image] == kArtNew) {
         a->second.state[image] = kArtAsked;
         HdLoader& L = HdLoader::get();
         {
             std::lock_guard lock(L.mutex);
             ++L.outstanding[a->second.batch];
-            L.jobs.push_back({a->second.batch, image, images[image]});
+            L.jobs.push_back({a->second.batch, image, img, {}});
             L.start();
         }
         L.wake.notify_one();
     }
     // The disc's picture meanwhile (and for good without a replacement).
-    list[image] = make_menu_texture(r_, images[image]);
+    list[image] = img.rgba.empty() ? nullptr : make_menu_texture(r_, img);
     if (!list[image]) art_failed_.insert({scene, image});
     return list[image];
 }
@@ -353,58 +363,76 @@ SDL_Texture* MenuRenderer::texture_at(const MenuScene* scene, std::vector<SDL_Te
 void MenuRenderer::request_art(const std::vector<ElementDraw>& list, const RenderOptions& ro) {
     apply_hd(8.0);
     if (!ro.images) return;
-    std::vector<HdLoader::Job> ask;
-    std::vector<u64> batches;
+    // The pictures without a texture yet: the scenes keep their files, and a picture is decoded here, when it is first shown.
+    struct Shown {
+        const MenuScene* scene;
+        std::vector<SDL_Texture*>* textures;
+        SceneArt* art; // (null: no image pack)
+        u32 image;
+        MenuImage picture;
+    };
+    std::vector<Shown> fresh;
     bool opened = false;
     const MenuScene* last = nullptr;
+    std::vector<SDL_Texture*>* textures = nullptr;
     SceneArt* art = nullptr;
     for (const ElementDraw& d : list) {
-        if (d.alpha <= 0.0f || d.kind != ElementDraw::Kind::Element || !d.element || !d.element->image) continue;
+        if (d.alpha <= 0.0f || d.hide_parts || d.kind != ElementDraw::Kind::Element || !d.element || !d.element->image) continue;
         const MenuScene* scene = d.scene ? d.scene : scene_;
         if (!scene) continue;
         if (scene != last) {
             last = scene;
-            (void)textures_for(d.scene); // (a scene first seen here gets its list, and its art_ entry)
+            textures = &textures_for(d.scene); // (a scene first seen here gets its list, and its art_ entry)
             auto it = art_.find(scene);
             art = it == art_.end() ? nullptr : &it->second;
             if (art && !art->opened) art->opened = opened = true;
         }
         const u32 i = d.element->image->image;
-        if (!art || i >= art->state.size() || art->state[i] != kArtNew) continue;
-        const MenuImage& img = scene->images()[i];
-        if (img.rgba.empty()) {
-            art->state[i] = kArtDone;
-            continue;
-        }
-        art->state[i] = kArtAsked;
-        ask.push_back({art->batch, i, img});
-        if (batches.empty() || batches.back() != art->batch) batches.push_back(art->batch);
+        if (i >= textures->size() || (*textures)[i] || art_failed_.count({scene, i})) continue;
+        if (std::any_of(fresh.begin(), fresh.end(), [&](const Shown& f) { return f.scene == scene && f.image == i; })) continue;
+        fresh.push_back({scene, textures, art, i, {}});
     }
-    if (ask.empty()) return;
-    HdLoader& L = HdLoader::get();
+    if (fresh.empty()) return;
     const u64 t0 = SDL_GetTicksNS();
-    const size_t asked = ask.size();
+    frame_parallel(fresh.size(), [&](size_t k) { fresh[k].picture = fresh[k].scene->decode_image(fresh[k].image); });
+    const u64 t1 = SDL_GetTicksNS();
+    std::vector<u64> batches;
+    size_t asked = 0;
+    HdLoader& L = HdLoader::get();
     {
         std::unique_lock lock(L.mutex);
-        for (HdLoader::Job& j : ask) {
-            ++L.outstanding[j.batch];
-            L.jobs.push_back(std::move(j));
+        for (Shown& f : fresh) {
+            if (!f.art || f.image >= f.art->state.size() || f.art->state[f.image] != kArtNew) continue;
+            f.art->state[f.image] = f.picture.rgba.empty() ? kArtDone : kArtAsked;
+            if (f.picture.rgba.empty()) continue;
+            if (batches.empty() || batches.back() != f.art->batch) batches.push_back(f.art->batch);
+            ++L.outstanding[f.art->batch], ++asked;
+            L.jobs.push_back({f.art->batch, f.image, f.picture, {}});
         }
-        L.start();
-        L.wake.notify_all();
-        L.finished.wait_for(lock, std::chrono::milliseconds(opened ? 120 : 6), [&] {
-            return std::all_of(batches.begin(), batches.end(), [&](u64 b) {
-                auto it = L.outstanding.find(b);
-                return it == L.outstanding.end() || it->second <= 0;
+        if (asked) {
+            L.start();
+            L.wake.notify_all();
+            L.finished.wait_for(lock, std::chrono::milliseconds(opened ? 120 : 6), [&] {
+                return std::all_of(batches.begin(), batches.end(), [&](u64 b) {
+                    auto it = L.outstanding.find(b);
+                    return it == L.outstanding.end() || it->second <= 0;
+                });
             });
-        });
+        }
     }
-    const u64 t1 = SDL_GetTicksNS();
+    const u64 t2 = SDL_GetTicksNS();
     const size_t hd_before = hd_.size();
-    apply_hd(opened ? 1000.0 : 8.0);
-    if (opened)
-        LOG_INFO("menu art: %zu pictures on screen, %zu HD (%.0f ms waiting, %.0f ms textures)", asked,
-                 hd_.size() - hd_before, double(t1 - t0) / 1e6, double(SDL_GetTicksNS() - t1) / 1e6);
+    if (asked) apply_hd(opened ? 1000.0 : 8.0);
+    // The disc's picture for the rest (for good, or until its replacement comes).
+    for (const Shown& f : fresh) {
+        SDL_Texture*& slot = (*f.textures)[f.image];
+        if (slot) continue;
+        if (!f.picture.rgba.empty()) slot = make_menu_texture(r_, f.picture);
+        if (!slot) art_failed_.insert({f.scene, f.image});
+    }
+    if (opened || fresh.size() >= 16)
+        LOG_INFO("menu art: %zu pictures, %zu HD (%.0f ms decoding, %.0f ms waiting, %.0f ms textures)", fresh.size(),
+                 hd_.size() - hd_before, double(t1 - t0) / 1e6, double(t2 - t1) / 1e6, double(SDL_GetTicksNS() - t2) / 1e6);
 }
 
 void MenuRenderer::apply_hd(double budget_ms) {
@@ -442,9 +470,10 @@ void MenuRenderer::apply_hd(double budget_ms) {
 void MenuRenderer::set_scene(const MenuScene* scene) {
     // (The race's pause menu and replay options set theirs before each draw: the same scene
     // keeps its textures, unless it gained images.)
-    if (scene && scene == scene_ && textures_.size() == scene->images().size()) return;
+    const u64 load = scene ? scene->load_id() : 0;
+    if (scene && scene == scene_ && load == scene_load_ && textures_.size() == scene->image_count()) return;
     release();
-    scene_ = scene;
+    scene_ = scene, scene_load_ = load;
     if (scene) textures_ = upload(scene);
 }
 
@@ -580,7 +609,7 @@ void MenuRenderer::draw_element(const Element& e, std::vector<SDL_Texture*>& tex
         widget_(r_, e, SDL_FRect{left, top, right - left, bottom - top}, t.alpha);
 
     SDL_Texture* tex = nullptr;
-    if (e.image && ro.images) tex = texture_at(drawing_ ? drawing_ : scene_, textures, e.image->image);
+    if (e.image && ro.images) tex = t.hide_parts ? nullptr : texture_at(drawing_ ? drawing_ : scene_, textures, e.image->image);
     if ((e.colors || tex || t.has_colors) && !t.hide_parts) {
         SDL_Vertex v[4];
         for (int i = 0; i < 4; ++i) {

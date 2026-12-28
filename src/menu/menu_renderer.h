@@ -118,7 +118,7 @@ public:
     MenuRenderer(const MenuRenderer&) = delete;
     MenuRenderer& operator=(const MenuRenderer&) = delete;
 
-    // Uploads the scene's images. The scene must outlive draw calls.
+    // The scene draw() shows and draw_elements() takes for draws without one. It must outlive draw calls.
     void set_scene(const MenuScene* scene);
     const MenuScene* scene() const { return scene_; }
     // While a widget drawer runs: the scene that owns the element being drawn (its images).
@@ -165,8 +165,8 @@ public:
     void draw(int page, const SceneOptions& so, const RenderOptions& ro, const SDL_FRect& dst);
 
     // Draws elements in the given order (back to front). Images of scenes
-    // other than set_scene()'s are uploaded on first use and kept until
-    // clear_cache() or destruction; the scenes must outlive that.
+    // other than set_scene()'s are kept until clear_cache() or destruction;
+    // the scenes must outlive that.
     void draw_elements(const std::vector<ElementDraw>& list, const RenderOptions& ro, const SDL_FRect& dst);
     void clear_cache();
 
@@ -192,6 +192,7 @@ private:
 
     SDL_Renderer* r_;
     const MenuScene* scene_ = nullptr;
+    u64 scene_load_ = 0; // its load_id()
     const MenuScene* drawing_ = nullptr; // drawing_scene()
     std::vector<SDL_Texture*> textures_; // (null: not drawn yet, or no picture)
     std::map<const MenuScene*, std::vector<SDL_Texture*>> cache_;

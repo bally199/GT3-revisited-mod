@@ -11,31 +11,52 @@
 #include "render/math3d.h"
 
 #include <array>
+#include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <unordered_map>
+#include <utility>
 
 namespace gt3r::race {
 
 class OcclusionHistory {
 public:
     static constexpr int kCycle = 8;
+    static constexpr int kAhead = 8;
     // Starts a frame of the view with eye `eye` and world -> eye `view`: the next grid place. A
     // jump of the eye over 10 m or a turn over 30 degrees since the last frame is a cut: every
     // light starts over.
     void begin(const render::Vec3& eye, const render::Mat4& view);
-    // This frame's grid shift, in grid cells (-0.5..0.5 each way).
-    std::array<float, 2> shift() const;
+    // This frame's grid shift, in grid cells (-0.5..0.5 each way), or that of the frame `ahead` frames on.
+    std::array<float, 2> shift(int ahead = 0) const;
     // A third of the rays (the Xbox and the Switch, whose processors a night course's hundred lamps
     // held up): each frame casts three of the nine, one in each row and column, other ones the next,
     // so the mean over the cycle still covers the box (24 points). A light new to the test gets all nine.
     void set_thin(bool on) { thin_ = on; }
-    // Whether the ray in cell (gx, gy), each -1..1, is cast this frame for the light `key`.
-    bool casts(const void* key, int gx, int gy) const {
-        return !thin_ || (gx + gy + 2 + int(frame_ % kCycle)) % 3 == 0 || !known(key);
+    // Whether the ray in cell (gx, gy), each -1..1, is cast this frame for the light `key` of car `car`.
+    bool casts(const void* key, int car, int gx, int gy) const {
+        return !thin_ || (gx + gy + 2 + int(frame_ % kCycle)) % 3 == 0 || !known(key, car);
     }
-    // Adds this frame's open fraction (0..1) for the light `key` (stable while it exists) and
-    // returns the mean over its last kCycle frames (fewer since it came into the test).
-    float add(const void* key, float open);
+    // Adds this frame's open fraction (0..1) for the light `key` (stable while it exists; of car `car`: cars of one
+    // model and paint share their lamps' records) and returns the mean over its last kCycle frames (fewer since it
+    // came into the test).
+    float add(const void* key, float open, int car = 0);
+    // As add(), with `grid(shift)` the open fraction of a grid shifted so. A grid all covered (or all open) that the
+    // mean does not show yet: something has just come in front of the light, or gone. When the cycle's other grids
+    // agree, the light starts over with this frame, so nothing shines on through a passing car. A light at rest never
+    // starts over: its mean is the cycle's. At most kAhead lights a frame look at the other grids, so that many cars
+    // crossing at once cost no more: the next ones keep their mean and look the frame after.
+    template <class Grid> float test(const void* key, int car, const Grid& grid) {
+        const float open = grid(shift());
+        const float mean = add(key, open, car);
+        if (mean == open || (open != 0 && open != 1) || ahead_ >= kAhead * (kCycle - 1)) return mean;
+        for (int i = 1; i < kCycle; ++i) {
+            ++ahead_;
+            if (grid(shift(i)) != open) return mean;
+        }
+        lights_[{key, car}].count = 0;
+        return add(key, open, car);
+    }
 
 private:
     struct Entry {
@@ -43,11 +64,18 @@ private:
         int count = 0;
         uint32_t seen = 0; // the frame it was last added in
     };
-    std::unordered_map<const void*, Entry> lights_;
+    using Key = std::pair<const void*, int>;
+    struct KeyHash {
+        size_t operator()(const Key& k) const {
+            return std::hash<const void*>()(k.first) ^ (size_t(k.second) * size_t(0x9E3779B1u));
+        }
+    };
+    std::unordered_map<Key, Entry, KeyHash> lights_;
     uint32_t frame_ = 0;
+    int ahead_ = 0; // the grids of other frames looked at in this one (test)
     bool started_ = false, thin_ = false;
-    bool known(const void* key) const {
-        auto it = lights_.find(key);
+    bool known(const void* key, int car) const {
+        auto it = lights_.find({key, car});
         return it != lights_.end() && it->second.count > 0 && it->second.seen + 1 >= frame_;
     }
     render::Vec3 eye_{};
