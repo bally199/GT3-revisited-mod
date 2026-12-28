@@ -394,6 +394,10 @@ class CarDatabase {
 public:
     using Reader = std::function<std::optional<Bytes>(const std::string&)>;
     bool load(const Reader& read, std::optional<std::string> suffix = std::nullopt);
+    // Through a Vfs the database last loaded is kept and handed out again while nothing it was read from changed (the disc,
+    // the language, the active mods, their files): a race loads one, and with a few hundred mod cars and events reading
+    // them all again took longer than the race's models. A PC looks at every file's size and time; a console, whose files
+    // only the game writes, at the events' (the event creator).
     bool load(const Vfs& vfs, std::optional<std::string> suffix = std::nullopt);
     bool load(const Volume& vol, std::optional<std::string> suffix = std::nullopt);
     const std::string& error() const { return error_; }
@@ -560,6 +564,7 @@ private:
     mutable std::vector<std::string> mod_car_warnings_;
     std::string error_;
     bool unsupported_ = false;
+    std::shared_ptr<const CarDatabase> source_; // a copy of the kept database: the records its tables point into
 };
 
 } // namespace gt3r::data

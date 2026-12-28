@@ -16,6 +16,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <filesystem>
 #include <mutex>
 #include <unordered_set>
 
@@ -105,9 +106,68 @@ DriverSide country_driver_side(std::string_view maker_country) {
     return country_drives_on_left(maker_country) ? DriverSide::Right : DriverSide::Left;
 }
 
+namespace {
+
+// What a load through `vfs` reads: the same text, the same database.
+std::string load_key(const Vfs& vfs, const CarDatabase::Reader& read, const std::optional<std::string>& suffix) {
+    std::string key = suffix.value_or("*");
+    if (const Volume* v = vfs.base()) { // (two discs of one region: their files' sizes)
+        u64 sum = v->entries().size();
+        for (const Volume::Entry& e : v->entries()) sum = sum * 1099511628211ull + e.size;
+        key += " " + std::to_string(sum);
+    }
+    for (const char* f : {Vfs::kDiscKeyFile, Vfs::kLanguageFile, Vfs::kModCarsList})
+        if (const std::optional<Bytes> b = read(f)) key += "\n", key.append(b->begin(), b->end());
+    for (const ModInfo& m : vfs.mods())
+        if (m.active()) {
+            key += "\n" + m.id + " " + m.root;
+            for (const auto* files : {&m.cars, &m.makers, &m.courses, &m.events}) {
+#if GT3R_SWITCH || GT3R_UWP
+                if (files != &m.events) continue;
+#endif
+                for (const std::string& f : *files) {
+                    std::error_code ec;
+                    const std::filesystem::path p(std::u8string(f.begin(), f.end()));
+                    key += " " + std::to_string(std::filesystem::file_size(p, ec));
+                    const auto t = std::filesystem::last_write_time(p, ec);
+                    key += ":" + std::to_string(ec ? 0 : t.time_since_epoch().count());
+                }
+            }
+        }
+    return key;
+}
+
+} // namespace
+
 bool CarDatabase::load(const Vfs& vfs, std::optional<std::string> suffix) {
     // The reader serves mods/.cars and the region file.
-    return load([&](const std::string& p) { return vfs.read(p); }, std::move(suffix));
+    const Reader read = [&](const std::string& p) { return vfs.read(p); };
+    struct Kept {
+        std::mutex lock;
+        std::string key;
+        std::shared_ptr<const CarDatabase> db;
+    };
+    static Kept kept;
+    const std::string key = load_key(vfs, read, suffix);
+    {
+        std::lock_guard guard(kept.lock);
+        if (kept.db && kept.key == key) {
+            std::shared_ptr<const CarDatabase> db = kept.db;
+            *this = *db;
+            source_ = std::move(db);
+            return true;
+        }
+    }
+    auto db = std::make_shared<CarDatabase>();
+    if (!db->load(read, std::move(suffix))) {
+        *this = std::move(*db);
+        return false;
+    }
+    std::lock_guard guard(kept.lock);
+    kept.key = key, kept.db = db;
+    *this = *db;
+    source_ = std::move(db);
+    return true;
 }
 
 bool CarDatabase::load(const Volume& vol, std::optional<std::string> suffix) {

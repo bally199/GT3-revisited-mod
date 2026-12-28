@@ -20,6 +20,7 @@
 #include "sim/exact/params_build.h"
 #include "sim/exact/race_inputs.h"
 #include "race/pool_draw.h"
+#include "sim/car_spec.h"
 #include "race/results.h"
 #include "menu/flow/menu_set.h"
 #include "vfs/mod_archive.h"
@@ -604,6 +605,36 @@ TEST(mod_event_disc_gear_record) {
     CHECK(db.record(data::TableId::Gear, id)->size() == 0x38);
     const sim::exact::Stepless k = sim::exact::exported_gearbox(&db, eq);
     CHECK(std::fabs(k.down.host() - 1.5f) < 1e-4f && std::fabs(k.up.host() - 1.0f) < 1e-4f);
+}
+
+// A database loaded again through a Vfs is the kept one, until a file it was read from changes; a copy outlives the next.
+TEST(car_database_kept) {
+    Disc* disc = test_disc();
+    if (!disc) SKIP("needs GT3R_DISC");
+    const std::filesystem::path mods = temp_dir("car_database_kept"), mod = mods / "kept_mod";
+    write_text(mod / "mod.ini", "[mod]\nname = Kept\n");
+    write_text(mod / "cars" / "kept_car.ini", "[car]\nlabel = kept_car\nname = Kept Car\nmaker = subaru\ndonor = legacy_gtb_96\nyear = 2001\n");
+    Vfs vfs(&disc->volume());
+    vfs.scan_mods(mods.generic_string(), nullptr);
+    CHECK(vfs.mods().size() == 1);
+    data::CarDatabase a, b;
+    CHECK(a.load(vfs) && b.load(vfs));
+    CHECK(a.car("kept_car") && b.car("kept_car") && b.car("kept_car")->year == 2001);
+    const u64 gear = a.car("kept_car")->parts[18];
+    CHECK(a.record(data::TableId::Gear, gear)->data() == b.record(data::TableId::Gear, gear)->data()); // not read twice
+    CHECK(a.cars().size() == b.cars().size() && a.events().size() == b.events().size());
+    // One copy changed leaves the others, and the kept one, as they were.
+    Bytes r(b.record(data::TableId::Gear, gear)->begin(), b.record(data::TableId::Gear, gear)->end());
+    r[0x20] ^= 0xFF;
+    b.put_record(data::TableId::Gear, r);
+    CHECK((*a.record(data::TableId::Gear, gear))[0x20] != r[0x20]);
+    data::CarDatabase c;
+    CHECK(c.load(vfs) && (*c.record(data::TableId::Gear, gear))[0x20] != r[0x20]);
+    // The file edited: read again; the older copies stay whole.
+    write_text(mod / "cars" / "kept_car.ini", "[car]\nlabel = kept_car\nname = Kept Car Mk II\nmaker = subaru\ndonor = legacy_gtb_96\nyear = 2002\n");
+    data::CarDatabase d;
+    CHECK(d.load(vfs) && d.car("kept_car")->year == 2002 && a.car("kept_car")->year == 2001);
+    CHECK((*a.record(data::TableId::Gear, gear))[0x20] != r[0x20] && sim::build_car_spec(a, "kept_car").has_value());
 }
 
 // [course<N>]: a disc's races on another course, by code and by the course they were on.
