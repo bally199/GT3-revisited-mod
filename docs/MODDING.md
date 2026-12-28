@@ -1749,9 +1749,15 @@ parts = tbk_1, sus_semi_racing, tir_sports
 
 [prize1]
 races = Gff_h                 ; prize sets, by how their names start
-also = my_hatch_02            ; each given once beside the disc's prize; a save that has won it gets it at the next win
+also = my_hatch_02            ; join the pool the prize is drawn from (see below)
 cars = my_other_car_01        ; or: in place of the disc's prize cars (up to 4: the roulette)
 ```
+
+A win gives one car. Where the disc has a roulette (championships, endurance races), the cars of `also` are drawn with
+its own on every win; the page shows four of them. Where a series has a single prize, winning it gives one car of the
+pool, and winning every one of its races again gives another, each car once, the disc's own among them.
+With **Settings > General > Every bonus prize car** a win gives the disc's prize and all of the `also` cars at once, each
+of them once a save.
 
 `[course1]`, `[course2]` ... move the disc's races to another course, a mod's or the disc's:
 

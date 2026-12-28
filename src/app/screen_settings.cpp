@@ -2723,6 +2723,17 @@ private:
 
         build_expert(app);
 
+        // [game] all_prize_cars = on (game::all_prize_cars): what a win gives where mods add prize cars.
+        toggle("Every bonus prize car",
+               "For mods that add prize cars to GT Mode. On: a win gives you the game's own prize and every bonus car "
+               "you have not had yet. Off: one car a win, drawn from them all, and winning the series again draws another.",
+               game::all_prize_cars(), [a](bool v) {
+                   game::set_all_prize_cars(v);
+                   if (v) a->config().set("game", "all_prize_cars", "on");
+                   else a->config().remove("game", "all_prize_cars");
+                   a->save_config();
+               });
+
         // [game] new_car_asm / new_car_tcs = off (absent: stock): the levels of cars joining the GT Mode
         // garage (game::NewCarAids).
         heading("New cars");

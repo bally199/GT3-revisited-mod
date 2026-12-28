@@ -327,6 +327,7 @@ You can also edit `config.ini` by hand. Keys marked *(file)* appear only there.
 | `[game] disc` | path | disc opened at startup |
 | `[game] recent1`..`recent32` | paths | the disc library, most recently opened first |
 | `[disc_library]` | | what each library disc is, as of when it was last opened |
+| `[game] all_prize_cars` | `on` / `off` | where mods add prize cars to GT Mode: off (default), a win gives one car of the pool; on, the disc's prize and every added car the save has not had (Settings > General > Every bonus prize car) |
 | `[game] new_car_asm`, `new_car_tcs` | `stock` / `off` | the ASM and TCS of cars you buy or win in GT Mode (and the save editor's, and GT Concept's garage cars): stock (default), as the game delivers them, or off, Level 0 on the car's Setting page. The car still counts as a normal car in events (Settings → General → New cars) |
 | `[app] start` | `game` / `hub` | start with the game, or in Developer tools |
 | `[video] fullscreen` | `on` / `off` | desktop window mode (F11) |

@@ -54,10 +54,11 @@ struct PrizeCar {
 struct PrizeSet {
     std::string name;    // "Gsunday_e_0000", "Galtezza_n_0500", "Erome2h_n_0001", "L0B0000", ...
     std::vector<PrizeCar> cars;
-    // Ours: a mod's extra prize beside the disc's of the same name ([prize<N>] also): given once, remembered under its own
-    // key, so a save that has the disc's prize already still gets it at the next win.
-    std::string extra;
-    std::string key() const { return extra.empty() ? name : name + "+" + extra; }
+    // Ours: cars mods add to this set's pool ([prize<N>] also), weight 1 each as the disc's. A championship's or an
+    // endurance race's roulette (several disc cars, on every win) draws from them all. A series' prize (one disc car, once)
+    // becomes one car of the pool, and winning every race of the series again gives another, each car once: see
+    // GtMode::pool_left for how a save remembers it.
+    std::vector<PrizeCar> joined;
 };
 
 class GtData {
@@ -291,7 +292,11 @@ NewCarAids new_car_aids();
 // read the config: app start and the settings page set it.
 void set_expert_mode(bool on);
 bool expert_mode();
-// A [game] expert_mode value: "on" (any case, spaces around ignored) is on, anything else off.
+// Settings > General > Every bonus prize car ([game] all_prize_cars = on; default off): a win gives the disc's prize and
+// every car mods add to its pool (PrizeSet::joined) that this save has not had, in place of one car of the pool.
+void set_all_prize_cars(bool on);
+bool all_prize_cars();
+// A [game] expert_mode (or all_prize_cars) value: "on" (any case, spaces around ignored) is on, anything else off.
 bool parse_expert_mode(std::string_view value);
 // A game's Expert settings as its races use them: GameState::expert while Expert mode is on, else the defaults.
 ExpertRules active_expert_rules(const GameState& s);
@@ -652,7 +657,12 @@ public:
 private:
     float rand01() { return GameRandom::rand01(state_.rng); }
     int prize_paint(const PrizeCar& pc);   // paint index of a prize candidate (random when unset)
-    int pick_prize(const PrizeSet& set);   // weighted candidate pick
+    int pick_prize(const std::vector<PrizeCar>& cars); // weighted candidate pick
+    // The cars a set can still give: all of them for a roulette; for a series with joined cars those not given yet, from
+    // GtState::prizes_given's keys "<set>" (a prize given), "<set>+<car>" (that joined car given), "<set>-" (the disc's own
+    // car not given yet) and "<set>~<race>" (won again since the last prize).
+    std::vector<PrizeCar> pool_left(const PrizeSet& set) const;
+    bool prize_given(const PrizeSet& set) const; // nothing (more) to give for the set's first win
     int add_prize_car_paint(const std::string& car, int paint, const std::string& origin);
     // One prize-car check: the sets `due` picks, in the gcf's order (award_prizes).
     std::vector<int> give_prizes(const std::function<bool(const PrizeSet&)>& due);

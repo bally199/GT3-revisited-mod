@@ -844,6 +844,110 @@ TEST(gtmode_disc_races_and_prizes) {
     CHECK(gt.state().wins == u32(2 * s->races.size()));
 }
 
+// Cars mods add to the prize pools ([prize<N>] also): one car a win, whichever kind of set they join.
+TEST(gtmode_disc_prize_pools) {
+    NEED_DATA();
+    auto pooled = std::make_shared<GtData>();
+    const Volume& vol = test::test_disc()->volume();
+    CHECK(pooled->load([&](const std::string& p) -> std::optional<Bytes> {
+        if (p == Vfs::kProgramFile) return vol.read_program();
+        const Volume::Entry* e = vol.find(p);
+        return e ? std::optional<Bytes>(vol.read(*e)) : std::nullopt;
+    }));
+    auto join = [&](const std::string& set, const std::vector<std::string>& cars) {
+        for (PrizeSet& p : pooled->prizes)
+            if (p.name == set)
+                for (const std::string& c : cars) {
+                    PrizeCar pc;
+                    pc.car = c;
+                    p.joined.push_back(pc);
+                }
+    };
+    join("Gfr_e_0000", {"gt40_66", "r34_gtr_v_99"});
+    join("Gtt_n_0500", {"gt40_66", "r34_gtr_v_99"});
+    const RaceSeries* s = data->catalog.series_for("Gfr_e_0001");
+    CHECK(s && s->races.size() == 3);
+    if (!s) return;
+    const std::string disc = data->prize_set("Gfr_e_0000")->cars[0].car;
+    std::set<std::string> firsts;
+    for (u32 seed = 1; seed <= 40; ++seed) {
+        GtMode gt(pooled);
+        gt.state().rng = seed * 7919u;
+        auto win_all = [&] {
+            size_t got = 0;
+            for (const std::string& r : s->races) got += gt.record_race(r, 0).new_cars.size();
+            return got;
+        };
+        // One car for the series; a single race won again gives nothing, all of them another, until each was given.
+        CHECK(win_all() == 1 && gt.state().garage.size() == 1);
+        firsts.insert(gt.state().garage[0].car);
+        for (int k = 0; k < 5; ++k) CHECK(gt.record_race(s->races[0], 0).new_cars.empty());
+        CHECK(win_all() == 1);
+        for (int k = 0; k < 3; ++k) win_all();
+        CHECK(gt.state().garage.size() == 3 && gt.earned_prizes().empty());
+        std::set<std::string> had;
+        for (const GarageCar& c : gt.state().garage) had.insert(c.car);
+        CHECK(had == (std::set<std::string>{disc, "gt40_66", "r34_gtr_v_99"}));
+    }
+    CHECK(firsts.size() == 3); // (any of them may come first)
+    // A save that has them all from the builds that gave each at once gets nothing more; one with only the disc's, the others.
+    for (const bool all : {true, false}) {
+        GtMode gt(pooled);
+        gt.state().prizes_given = {"Gfr_e_0000"};
+        if (all) gt.state().prizes_given.insert({"Gfr_e_0000+gt40_66", "Gfr_e_0000+r34_gtr_v_99"});
+        for (int k = 0; k < 4; ++k)
+            for (const std::string& r : s->races) gt.record_race(r, 0);
+        CHECK(gt.state().garage.size() == (all ? 0u : 2u));
+        for (const GarageCar& c : gt.state().garage) CHECK(c.car != disc);
+    }
+    // The mods gone before the disc's own car was won: it is still to come.
+    {
+        GtMode gt(data);
+        gt.state().prizes_given = {"Gfr_e_0000", "Gfr_e_0000+gt40_66", "Gfr_e_0000-"};
+        for (const std::string& r : s->races) gt.record_race(r, 0);
+        CHECK(gt.state().garage.size() == 1 && gt.state().garage[0].car == disc);
+        for (const std::string& r : s->races) gt.record_race(r, 0);
+        CHECK(gt.state().garage.size() == 1);
+    }
+    // Every bonus prize car (opt-in): the lot at the series' win, once; the roulette's own prize and each added car once.
+    {
+        set_all_prize_cars(true);
+        GtMode gt(pooled);
+        size_t got = 0;
+        for (const std::string& r : s->races) got += gt.record_race(r, 0).new_cars.size();
+        CHECK(got == 3 && gt.last_prize_rolls().size() == 3 && gt.earned_prizes().empty());
+        for (const std::string& r : s->races) gt.record_race(r, 0);
+        CHECK(gt.state().garage.size() == 3);
+        gt.state().race_best["Gtt_n_0500"] = 0;
+        CHECK(gt.award_prizes("Gtt_n_0500").size() == 3 && gt.award_prizes("Gtt_n_0500").size() == 1);
+        // Switched off, the series has nothing left; switched on after one car of the pool, the next win gives the rest.
+        set_all_prize_cars(false);
+        for (int k = 0; k < 2; ++k)
+            for (const std::string& r : s->races) CHECK(gt.record_race(r, 0).new_cars.empty());
+        GtMode later(pooled);
+        for (const std::string& r : s->races) later.record_race(r, 0);
+        CHECK(later.state().garage.size() == 1);
+        set_all_prize_cars(true);
+        CHECK(later.record_race(s->races[0], 0).new_cars.size() == 2 && later.record_race(s->races[0], 0).new_cars.empty());
+        set_all_prize_cars(false);
+    }
+    // A roulette: one car every win, from all six, the page with four of them.
+    GtMode gt(pooled);
+    int joined = 0;
+    const int wins = 180;
+    for (int k = 0; k < wins; ++k) {
+        gt.state().race_best["Gtt_n_0500"] = 0;
+        const std::vector<int> got = gt.award_prizes("Gtt_n_0500");
+        const std::vector<PrizeRoll>& rolls = gt.last_prize_rolls();
+        CHECK(got.size() == 1 && rolls.size() == 1);
+        if (got.size() != 1 || rolls.size() != 1) return;
+        CHECK(rolls[0].candidates.size() == 4 && rolls[0].paints.size() == 4 && rolls[0].pick >= 0 && rolls[0].pick < 4);
+        CHECK(rolls[0].candidates[size_t(rolls[0].pick)].car == gt.state().garage[size_t(got[0])].car);
+        joined += rolls[0].candidates[size_t(rolls[0].pick)].car != "s4_00";
+    }
+    CHECK(joined > wins / 5 && joined < wins / 2); // (a third)
+}
+
 // gt_mode §23: the disc's whole-game set (gtmode_complete) loads with its one car in a random
 // paint, and a GT-mode win with all 364 results won gives it once (not 363).
 TEST(gtmode_disc_game_complete_prize) {

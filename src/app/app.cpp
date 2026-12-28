@@ -323,6 +323,7 @@ bool App::init(int argc, char** argv) {
     game::set_new_car_aids({game::parse_new_car_aid_off(config_.get("game", "new_car_asm").value_or("")),
                             game::parse_new_car_aid_off(config_.get("game", "new_car_tcs").value_or(""))});
     game::set_expert_mode(game::parse_expert_mode(config_.get("game", "expert_mode").value_or(""))); // ours
+    game::set_all_prize_cars(game::parse_expert_mode(config_.get("game", "all_prize_cars").value_or(""))); // ours
 
     SDL_SetHint(SDL_HINT_ORIENTATIONS, "LandscapeLeft LandscapeRight"); // mobile: racing is landscape
     // macOS: the menu bar (and the title bar's green button) appears at the top of the screen in

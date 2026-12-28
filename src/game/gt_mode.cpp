@@ -580,22 +580,18 @@ bool GtData::load(const Reader& read) {
         // one-race event's roulette by its race code, as an endurance race's (every win).
         for (const data::ModPrize& m : db.mod_prizes()) {
             if (!m.also) continue;
-            const size_t disc = prizes.size();
-            for (size_t i = 0; i < disc; ++i) {
-                if (prizes[i].name.rfind(m.races, 0) != 0 || !prizes[i].extra.empty()) continue;
+            for (PrizeSet& p : prizes) {
+                if (p.name.rfind(m.races, 0) != 0 || p.cars.empty()) continue;
                 for (const std::string& car : m.cars) {
-                    PrizeSet p;
-                    p.name = prizes[i].name, p.extra = car;
                     PrizeCar c;
                     c.id = -1, c.car = car, c.color_id = -1;
-                    p.cars.push_back(std::move(c));
-                    prizes.push_back(std::move(p));
+                    p.joined.push_back(std::move(c));
                 }
             }
         }
         for (const auto& [races, cars, also] : db.mod_prizes())
             for (PrizeSet& p : prizes)
-                if (!also && p.extra.empty() && p.name.rfind(races, 0) == 0) {
+                if (!also && p.name.rfind(races, 0) == 0) {
                     p.cars.clear();
                     for (const std::string& car : cars) {
                         PrizeCar c;
@@ -836,6 +832,7 @@ std::optional<GarageCar> GtMode::make_car(const std::string& car) const {
 namespace {
 NewCarAids g_new_car_aids;
 bool g_expert_mode = false;
+bool g_all_prize_cars = false;
 } // namespace
 
 void set_new_car_aids(NewCarAids a) { g_new_car_aids = a; }
@@ -845,6 +842,8 @@ NewCarAids new_car_aids() { return g_new_car_aids; }
 void set_expert_mode(bool on) { g_expert_mode = on; }
 
 bool expert_mode() { return g_expert_mode; }
+void set_all_prize_cars(bool on) { g_all_prize_cars = on; }
+bool all_prize_cars() { return g_all_prize_cars; }
 
 bool parse_expert_mode(std::string_view value) {
     std::string v;
@@ -1746,7 +1745,15 @@ std::vector<int> GtMode::award_prizes(const std::string& code) {
         // Completion at or over a program constant (completion_key_ratio).
         else if (const float ratio = completion_key_ratio(n); ratio > 0) eligible = completion() >= ratio;
         if (!eligible) return false;
-        if (!multi && state_.prizes_given.count(set.key())) return false;
+        if (!multi && prize_given(set)) {
+            // Ours: a series won again, for another car of its pool.
+            if (set.joined.empty() || !ends(n, "_0000") || pool_left(set).empty()) return false;
+            state_.prizes_given.insert(n + "~" + code);
+            const std::string mark = n + "~";
+            int again = 0;
+            for (auto it = state_.prizes_given.lower_bound(mark); it != state_.prizes_given.end() && it->rfind(mark, 0) == 0; ++it) ++again;
+            return again >= series_results(n).first;
+        }
         return !multi || n == code;
     });
 }
@@ -1754,12 +1761,12 @@ std::vector<int> GtMode::award_prizes(const std::string& code) {
 std::vector<const PrizeSet*> GtMode::earned_prizes() const {
     std::vector<const PrizeSet*> sets;
     for (const PrizeSet& set : data_->prizes)
-        if (!set.cars.empty() && !state_.prizes_given.count(set.key()) && prize_earned(set)) sets.push_back(&set);
+        if (!set.cars.empty() && !prize_given(set) && prize_earned(set)) sets.push_back(&set);
     return sets;
 }
 
 std::vector<int> GtMode::award_earned_prizes() {
-    return give_prizes([this](const PrizeSet& set) { return !state_.prizes_given.count(set.key()) && prize_earned(set); });
+    return give_prizes([this](const PrizeSet& set) { return !prize_given(set) && prize_earned(set); });
 }
 
 // The conditions of award_prizes without the checked code: each key as a check by its own
@@ -1796,34 +1803,72 @@ bool GtMode::time_trials_cleared() const {
     return true;
 }
 
+constexpr size_t kRouletteCars = 4; // (the prize page loads at most four: CarGetRoulette::kMaxCars)
+
 std::vector<int> GtMode::give_prizes(const std::function<bool(const PrizeSet&)>& due) {
     std::vector<int> got;
     prize_rolls_.clear();
     if (!prize_cars_) return got;
     bool stirred = false;
-    for (const PrizeSet& set : data_->prizes) {
-        if (set.cars.empty() || !due(set)) continue;
+    auto give = [&](const PrizeSet& set, std::vector<PrizeCar> pool) { // one car of `pool`
         const std::string& n = set.name;
+        const bool first = !state_.prizes_given.count(n);
         // The car_get control opens with a stir (gt_mode §20.3), even when the garage is full.
         if (!stirred) stir_random(), stirred = true;
         if (int(state_.garage.size()) >= kMaxGarageCars) { // garage full: nothing given
             ++prizes_refused_;
-            continue;
+            return;
         }
         // car_get (gt_mode §20.3): per set every candidate, its label in the game's language
         // (docs/dev/GT_MODE.md "Language"), gets its paint, then the weighted pick.
         std::vector<PrizeCar> cands;
-        for (const PrizeCar& c : set.cars) cands.push_back(data_->prize_candidate(c));
+        if (pool.empty()) return;
+        size_t pick = pool.size();
+        if (pool.size() > kRouletteCars) { // (ours: the car won from the whole pool, on the page among three of the others)
+            pick = size_t(pick_prize(pool));
+            std::vector<PrizeCar> page{pool[pick]};
+            pool.erase(pool.begin() + std::ptrdiff_t(pick));
+            while (page.size() < kRouletteCars) {
+                const size_t k = size_t(pick_weighted(std::vector<int>(pool.size(), 1), state_.rng));
+                page.push_back(pool[k]);
+                pool.erase(pool.begin() + std::ptrdiff_t(k));
+            }
+            pick = size_t(pick_weighted(std::vector<int>(kRouletteCars, 1), state_.rng));
+            std::swap(page[0], page[pick]);
+            pool = std::move(page);
+        }
+        for (const PrizeCar& c : pool) cands.push_back(data_->prize_candidate(c));
         std::vector<int> paint(cands.size());
         for (size_t i = 0; i < cands.size(); ++i) paint[i] = prize_paint(cands[i]);
-        const size_t pick = size_t(pick_prize(set));
+        if (pick >= cands.size()) pick = size_t(pick_prize(pool));
         int idx = add_prize_car_paint(cands[pick].car, paint[pick], n);
-        if (idx < 0) continue;
-        state_.prizes_given.insert(set.key());
+        if (idx < 0) return;
+        state_.prizes_given.insert(n);
+        if (set.cars.size() == 1) { // (a series' prize: which of its pool is left)
+            const bool disc = pool[pick].car == set.cars[0].car;
+            if (disc) state_.prizes_given.erase(n + "-");
+            else if (first) state_.prizes_given.insert(n + "-");
+            const std::string mark = n + "~";
+            for (auto it = state_.prizes_given.lower_bound(mark); it != state_.prizes_given.end() && it->rfind(mark, 0) == 0;) it = state_.prizes_given.erase(it);
+        }
+        for (const PrizeCar& c : set.joined)
+            if (c.car == pool[pick].car) state_.prizes_given.insert(n + "+" + c.car);
         // Earlier indices shift by one with each insertion at the head.
         for (int& g : got) ++g;
         got.push_back(idx);
         prize_rolls_.push_back({n, std::move(cands), std::move(paint), int(pick)});
+    };
+    for (const PrizeSet& set : data_->prizes) {
+        if (set.cars.empty() || !due(set)) continue;
+        if (!g_all_prize_cars || set.joined.empty()) {
+            give(set, pool_left(set));
+        } else if (set.cars.size() == 1) { // (ours: every car of the pool, each on a page of its own)
+            for (const PrizeCar& c : pool_left(set)) give(set, {c});
+        } else {
+            give(set, set.cars);
+            for (const PrizeCar& c : set.joined)
+                if (!state_.prizes_given.count(set.name + "+" + c.car)) give(set, {c});
+        }
     }
     return got;
 }
@@ -1931,9 +1976,28 @@ int GtMode::prize_paint(const PrizeCar& pc) {
     return prize_paint_index(data_->color_count(pc.car), state_.rng);
 }
 
-int GtMode::pick_prize(const PrizeSet& set) {
+std::vector<PrizeCar> GtMode::pool_left(const PrizeSet& set) const {
+    std::vector<PrizeCar> left = set.cars;
+    if (set.cars.size() == 1 && !set.joined.empty()) {
+        const auto& given = state_.prizes_given;
+        if (given.count(set.name) && !given.count(set.name + "-")) left.clear();
+        for (const PrizeCar& c : set.joined)
+            if (!given.count(set.name + "+" + c.car)) left.push_back(c);
+    } else {
+        left.insert(left.end(), set.joined.begin(), set.joined.end());
+    }
+    return left;
+}
+
+bool GtMode::prize_given(const PrizeSet& set) const {
+    if (g_all_prize_cars && set.cars.size() == 1 && !set.joined.empty()) return pool_left(set).empty();
+    // (without the mods whose car was given in its place, the disc's own is still due)
+    return state_.prizes_given.count(set.name) && !(set.joined.empty() && state_.prizes_given.count(set.name + "-"));
+}
+
+int GtMode::pick_prize(const std::vector<PrizeCar>& cars) {
     std::vector<int> w;
-    for (const PrizeCar& c : set.cars) w.push_back(c.weight);
+    for (const PrizeCar& c : cars) w.push_back(c.weight);
     return pick_weighted(w, state_.rng);
 }
 
