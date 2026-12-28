@@ -120,6 +120,7 @@ struct ModEventDef {
     // The league page it is listed on, as the disc's race map links it ("r/beginner/beginner");
     // "" or a page the open disc does not have: the Custom Events league.
     std::string league;
+    bool last = false;           // [event] last: after the page's other events, whatever their files and mods are named
     // A disc event whose rules fill everything this file leaves out (start, the opponents'
     // driving, tyre wear, trophies); "" or not on this disc: a GT Mode race of the disc.
     std::string base;

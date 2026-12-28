@@ -418,6 +418,7 @@ RaceSetup RaceRecord::setup(const ProgramData& d, const data::CarDatabase& db, s
     s.effects = effects;
     s.info = info, s.conductor = conductor, s.course_addr = course_addr, s.road_addr = road_addr;
     s.made_grid = made_grid;
+    s.passing_lines = passing_lines;
     s.section = section, s.section_start = section_start, s.section_finish = section_finish;
     s.recorders = recorders, s.ghost_car = ghost_car, s.external_ghost = external_ghost;
     s.sparks = sparks;
@@ -445,6 +446,7 @@ RaceRecord RaceRecord::of(const RaceSetup& s, std::string course_label) {
     r.effects = s.effects;
     r.info = s.info, r.conductor = s.conductor, r.course_addr = s.course_addr, r.road_addr = s.road_addr;
     r.made_grid = s.made_grid;
+    r.passing_lines = s.passing_lines;
     r.section = s.section, r.section_start = s.section_start, r.section_finish = s.section_finish;
     r.entries = s.entries;
     r.pads.assign(s.entries.size(), {});
@@ -557,6 +559,7 @@ Bytes RaceRecord::serialize() const {
     w.put<u8>(u8(made_grid));
     w.put<u8>(section ? 1 : 0);
     if (section) w.put<u32>(std::bit_cast<u32>(section_start)), w.put<u32>(std::bit_cast<u32>(section_finish));
+    w.put<u8>(passing_lines ? 1 : 0);
     w.put<u64>(final_hash);
     return std::move(w.out);
 }
@@ -683,6 +686,7 @@ RaceRecord RaceRecord::parse(ByteSpan data) {
         if (!(r.section_start >= 0 && r.section_start <= 1 && r.section_finish >= 0 && r.section_finish <= 1))
             throw FormatError("race record: bad section");
     }
+    if (version >= 11) r.passing_lines = rd.get<u8>() != 0;
     r.final_hash = rd.get<u64>();
     if (!rd.at_end()) throw FormatError("race record: bytes past the end");
     return r;

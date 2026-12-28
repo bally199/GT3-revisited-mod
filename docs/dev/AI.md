@@ -30,11 +30,21 @@ the race to let its AI drive the player's car (`RaceVehicle::ai_take_over`,
 driver config 3). The HUD's recommended gear is the AI plan's gear for the
 speed it aims at (ai §16), read from the player's driver record.
 
+## Courses without passing lines (ours)
+
+A driver leaves its line only for a passing line (AI lines 0 and 1). Complex String has neither, both ways round, nor do
+Tahiti Dirt's second course, most license layouts and some courses of other games: there a CPU car lifts behind the one
+ahead and never passes. `add_passing_lines` (`src/sim/exact/ai_setup.cpp`) makes both beside the main line, up to 3 m off
+it and closer where the road is narrow, and a side map that says which side has the room. A race uses them
+(`RaceSetup::passing_lines`) when it is ours: a field with `made_grid` (Quick race's custom race, mod events) or a mod's
+course. GT3's own races and online races never do. Race records keep the choice (version 11), so replays run as raced.
+
 ## Tests
 
 | test | checks |
 |---|---|
 | `exact_game_race_lockstep` | a GT Mode race (Sunday Cup, 6 cars), a rally and a split-screen battle through the race screen's field, every car record compared after every step with the same race set up directly |
+| `big_field_made_passing_lines` | the made lines on Complex String: beside the main line, on the road, used by the CPU cars; none in GT3's own races |
 | `race_field_event` | a race field on Trial Mountain: opponents from the event, the player last on the grid, everyone held during the countdown, standings by distance |
 | `exact_game_solo_modes` | single-car modes: the AI's run-up, a timed lap, the end of the run |
 | `exact_demo_records` | the disc's demos replayed on the exact core reach the result their saves record |

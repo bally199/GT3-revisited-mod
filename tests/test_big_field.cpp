@@ -11,6 +11,7 @@
 #include "race/exact_field.h"
 #include "race/hud.h"
 #include "race/results.h"
+#include "sim/exact/ai_setup.h"
 #include "sim/exact/race.h"
 #include "sim/exact/race_record.h"
 #include "vfs/vfs.h"
@@ -380,4 +381,52 @@ TEST(big_field_rank_ordinal) {
     CHECK(race::rank_ordinal(11) == "11th" && race::rank_ordinal(12) == "12th" && race::rank_ordinal(13) == "13th");
     CHECK(race::rank_ordinal(21) == "21st" && race::rank_ordinal(22) == "22nd" && race::rank_ordinal(23) == "23rd");
     CHECK(race::rank_ordinal(31) == "31st" && race::rank_ordinal(32) == "32nd");
+}
+
+// Complex String has no passing lines: a race of ours on it makes them beside the racing line, on the road, and its CPU cars
+// use them; GT3's own races and courses that have them are left alone, and a record keeps the choice.
+TEST(big_field_made_passing_lines) {
+    if (!database() || !program()) SKIP("needs GT3R_DISC");
+    BigField own = make_field("Gsunday_e_0001", 5, false, "slalom80r"), f = make_field("Gsunday_e_0001", 11, true, "slalom80r");
+    BigField has = make_field("Gsunday_e_0001", 11, true);
+    CHECK(own.race && f.race && has.race);
+    if (!own.race || !f.race || !has.race) return;
+    CHECK(own.race->ai().lines[1].empty() && own.race->ai().lines[2].empty() && own.race->ai().lines[5].empty());
+    CHECK(&has.race->ai() == &has.race->course().ai);
+    const ex::AiCourse& k = f.race->ai();
+    CHECK(!k.lines[1].empty() && !k.lines[2].empty() && !k.lines[5].empty());
+    CHECK(k.lines[6].size() == own.race->ai().lines[6].size());
+    std::vector<std::pair<float, float>> main;
+    ex::F x, y, h;
+    for (float at = 0; at < k.lap_length.host(); at += 1)
+        if (k.evaluate(6, 0, ex::F(at), x, y, h)) main.emplace_back(x.host(), y.host());
+    float widest = 0;
+    for (const int line : {1, 2}) {
+        const std::vector<ex::AiPoint>& p = k.lines[size_t(line)];
+        for (size_t i = 1; i < p.size(); ++i) CHECK(p[i - 1].dist < p[i].dist);
+        for (float at = 0; at < k.lap_length.host(); at += 25) {
+            CHECK(k.evaluate(line, 0, ex::F(at), x, y, h));
+            // Beside the main line, a few meters off it at most, on the road.
+            float off = 1e9f;
+            for (const auto& [mx, my] : main) off = std::min(off, std::hypot(x.host() - mx, y.host() - my));
+            CHECK(off < 5.0f);
+            widest = std::max(widest, off);
+            s32 seg = -1;
+            bool miss = false;
+            ex::road_height(*f.race->course().query, seg, miss, x, y, ex::F(100.0f));
+            CHECK(!miss);
+        }
+    }
+    CHECK(widest > 2.0f);
+    bool used = false;
+    for (int t = 0; t < 60 && !used; ++t) {
+        run(f, 60);
+        for (const ex::Car& c : f.race->cars()) used = used || c.ai.line == 1 || c.ai.line == 2;
+    }
+    CHECK(used);
+    ex::RaceRecord r;
+    r.entries.resize(2);
+    r.pads.resize(2);
+    r.passing_lines = true;
+    CHECK(ex::RaceRecord::parse(r.serialize()).passing_lines);
 }

@@ -235,6 +235,7 @@ std::optional<ModEventDef> parse_mod_event(std::string_view text, const std::str
     d.picture = get("event", "picture");
     d.icon = get("event", "icon");
     d.league = get("event", "league");
+    d.last = yes(get("event", "last"));
     d.base = get("event", "base");
     d.championship = yes(get("event", "championship"));
     {
@@ -406,6 +407,7 @@ std::string format_mod_event(const ModEventDef& d) {
     if (!d.picture.empty()) ini.set("event", "picture", d.picture);
     if (!d.icon.empty()) ini.set("event", "icon", d.icon);
     if (!d.league.empty()) ini.set("event", "league", d.league);
+    if (d.last) ini.set("event", "last", "yes");
     if (!d.base.empty()) ini.set("event", "base", d.base);
     ini.set("event", "championship", d.championship ? "yes" : "no");
     std::string prizes;

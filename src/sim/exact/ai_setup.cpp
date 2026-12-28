@@ -8,6 +8,9 @@
 #include "base/ee_math.h"
 #include "sim/exact/tick.h"
 
+#include <algorithm>
+#include <array>
+
 namespace gt3r::sim::exact {
 
 namespace {
@@ -214,6 +217,134 @@ AiCourse ai_course_setup(const CourseQuery& q, const course::AiLines* lines, con
     }
     k.pit_lines = !k.lines[3].empty() && !k.lines[4].empty();
     return k;
+}
+
+bool add_passing_lines(AiCourse& k, const CourseQuery& q, float offset) {
+    if (k.lines[6].size() < 3 || !k.lines[1].empty() || !k.lines[2].empty()) return false;
+    // The main line with a point at least every 45 m, so that the lines beside it can close in on it for one narrow place.
+    std::vector<AiPoint> main;
+    for (size_t i = 0; i < k.lines[6].size(); ++i) {
+        const AiPoint& a = k.lines[6][i];
+        main.push_back(a);
+        if (i + 1 == k.lines[6].size()) break; // (not over the start line)
+        const F length = k.lines[6][i + 1].dist - a.dist;
+        const s32 parts = ee::to_int(length / F(45.0f)) + 1;
+        for (s32 j = 1; j < parts; ++j) {
+            AiPoint p = a;
+            p.dist = a.dist + length * (ee::int_to_f(j) / ee::int_to_f(parts));
+            if (!k.evaluate(6, int(i), p.dist, p.x, p.y, p.height)) continue;
+            if (a.kind != 0) { // the arc's direction there: across the way to its center
+                const F cx = a.x - ee::cos(a.heading) * a.radius, cy = a.y - ee::sin(a.heading) * a.radius;
+                p.heading = k0 < a.radius ? atan2(k.behaviour, cy - p.y, cx - p.x) + kPi : atan2(k.behaviour, cy - p.y, cx - p.x);
+            }
+            const s32 seg = segment_at(q, main.back().seg, p.x, p.y); // (the search looks near its hint)
+            p.seg = seg >= 0 ? s16(seg) : main.back().seg;
+            main.push_back(p);
+        }
+    }
+    const size_t n = main.size();
+    const F k2 = k1 + k1, most = F(offset), car = F(1.3f), step = F(0.25f), every = k10; // car: half a car's width and a bit
+    const bool traced = std::any_of(main.begin(), main.end(), [](const AiPoint& a) { return a.kind == 2; });
+    // How far beside the main line at race distance s a car still has the road under it, to the left (side 1) or right (-1).
+    auto room = [&](size_t i, F s, F side) {
+        F x, y, h;
+        if (!k.evaluate(6, 0, s, x, y, h)) return k0;
+        const F heading = ai_line_heading(k, 6, 0, s), lx = -ee::cos(heading) * side, ly = -ee::sin(heading) * side;
+        Ground g;
+        g.x = x, g.h = h + k2, g.z = -y, g.seg = main[i].seg;
+        q.ground(g);
+        if (g.miss) return k0;
+        const int surface = surface_index(g);
+        F d = k0;
+        for (; d < most + car; d = d + step) {
+            Ground e;
+            e.x = x + lx * (d + step), e.h = h + k2, e.z = -(y + ly * (d + step)), e.seg = g.seg;
+            q.ground(e);
+            if (e.miss || surface_index(e) != surface) break;
+        }
+        return d < car ? k0 : (most < d - car ? most : d - car);
+    };
+    bool any = false;
+    std::array<std::vector<F>, 3> beside; // a line's distance off the main one at each of the main line's points
+    for (const int line : {1, 2}) { // 1 (A) to the right, 2 (B) to the left
+        const F side = line == 2 ? k1 : -k1;
+        // The least room of every piece of the main line, then at each point the least of the pieces it joins.
+        std::vector<F> piece(n), off(n);
+        for (size_t i = 0; i < n; ++i) {
+            const F from = main[i].dist, to = i + 1 < n ? main[i + 1].dist : main[0].dist + k.lap_length;
+            piece[i] = most;
+            for (F s = from; s < to; s = s + every) {
+                const F r = room(i, s, side);
+                if (r < piece[i]) piece[i] = r;
+            }
+        }
+        // No faster than a meter in 40: the lines keep the main line's bends.
+        std::vector<F>& d = beside[size_t(line)];
+        for (size_t i = 0; i < n; ++i) d.push_back(piece[i] < piece[(i + n - 1) % n] ? piece[i] : piece[(i + n - 1) % n]);
+        for (size_t t = 0; t < 4 * n; ++t) { // (both ways round, twice)
+            const size_t i = t < 2 * n ? t % n : (4 * n - 1 - t) % n, j = t < 2 * n ? (i + 1) % n : (i + n - 1) % n;
+            const size_t lo = t < 2 * n ? i : j, hi = t < 2 * n ? j : i;
+            const F length = main[hi].dist - main[lo].dist + (hi == 0 ? k.lap_length : k0);
+            const F limit = d[i] + length / F(40.0f);
+            if (limit < d[j]) d[j] = limit;
+        }
+        bool useful = false;
+        for (size_t i = 0; i < n; ++i) off[i] = d[i] * side, useful = useful || k1 < d[i];
+        if (!useful) continue;
+        // Between two moved points, each still heading as the main line there, two arcs that meet with one tangent.
+        std::vector<AiPoint> made;
+        auto add = [&](const AiPoint& like, F x, F y, F tx, F ty, F dx, F dy) {
+            AiPoint a = like;
+            a.x = x, a.y = y, a.heading = atan2(k.behaviour, -tx, ty);
+            const F across = (dy * tx) - (dx * ty), square = (dx * dx) + (dy * dy); // (the chord along the left normal, squared)
+            const F limit = F(4000.0f) * ee::abs(across) * k2;
+            a.kind = 0, a.radius = k0;
+            if (square < limit) a.radius = square / (across * k2), a.kind = traced && a.radius < k0 ? 2 : 1;
+            const s32 seg = segment_at(q, a.seg, x, y);
+            if (seg >= 0) a.seg = s16(seg);
+            a.dist = q.progress(x, k100, -y, a.seg);
+            RoadFrame r;
+            if (road_frame(k.behaviour, q, x, y, a.heading, a.seg, r)) {
+                a.height = r.height, a.slope = r.slope, a.bank = r.bank;
+                a.surface = s8(r.surface), a.x13 = u8(r.x32);
+            }
+            if (made.empty() || made.back().dist < a.dist) made.push_back(a); // (its distances run on, as the span search needs)
+        };
+        for (size_t i = 0; i < n; ++i) {
+            const size_t j = (i + 1) % n;
+            const AiPoint &a = main[i], &b = main[j];
+            const F ax = a.x - ee::cos(a.heading) * off[i], ay = a.y - ee::sin(a.heading) * off[i];
+            const F bx = b.x - ee::cos(b.heading) * off[j], by = b.y - ee::sin(b.heading) * off[j];
+            const F tx = -ee::sin(a.heading), ty = ee::cos(a.heading), ux = -ee::sin(b.heading), uy = ee::cos(b.heading);
+            const F vx = bx - ax, vy = by - ay, vv = (vx * vx) + (vy * vy);
+            const F vt = (vx * (tx + ux)) + (vy * (ty + uy)), turn = k2 * (k1 - ((tx * ux) + (ty * uy)));
+            const F reach = vv / (vt + ee::sqrt((vt * vt) + turn * vv));
+            const F mx = (ax + bx + reach * (tx - ux)) * kHalf, my = (ay + by + reach * (ty - uy)) * kHalf;
+            const F cx = mx - ax, cy = my - ay, cc = (cx * cx) + (cy * cy);
+            const bool whole = cc < k1 || j == 0; // (over the start line: one piece, as the lines of the disc close)
+            add(a, ax, ay, tx, ty, whole ? vx : cx, whole ? vy : cy);
+            if (whole) continue;
+            const F along = k2 * ((tx * cx) + (ty * cy)) / cc;
+            add(a, mx, my, along * cx - tx, along * cy - ty, bx - mx, by - my);
+        }
+        if (made.size() < 3) continue;
+        k.lines[size_t(line)] = std::move(made);
+        any = true;
+    }
+    // The side map: a car behind another tries line B first, and here line A where that one has the more road beside the main
+    // line, or as much of it on the inside of the next bend.
+    if (!k.lines[1].empty() && !k.lines[2].empty() && k.lines[5].empty()) {
+        for (size_t i = 0; i < n; ++i) {
+            const size_t j = (i + 1) % n;
+            const F a = beside[1][i] + beside[1][j], b = beside[2][i] + beside[2][j];
+            const AiPoint& bend = main[i].kind != 0 ? main[i] : main[j];
+            const bool level = ee::abs(a - b) < k1;
+            AiPoint p = main[i];
+            p.kind = (level ? bend.kind != 0 && bend.radius < k0 : b < a) ? 1 : 0;
+            k.lines[5].push_back(p);
+        }
+    }
+    return any;
 }
 
 } // namespace gt3r::sim::exact

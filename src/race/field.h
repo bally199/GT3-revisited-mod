@@ -90,6 +90,9 @@ struct ExactFieldOptions {
     // Ours: a mod event race's point-to-point section (sim::exact::RaceSetup::section; fractions of the lap).
     bool section = false;
     float section_start = 0, section_finish = 0;
+    // A bigger field of ours, or a mod's course, without passing lines gets made ones (RaceSetup::passing_lines); off for a
+    // test.
+    bool passing_lines = true;
     int wear_x = 0;             // the tire wear multiplier (ours: Expert mode > Tire wear);
                                 // 0: the event's own (By event)
     ExactHuman player, second;

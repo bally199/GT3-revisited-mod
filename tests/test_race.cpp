@@ -2463,7 +2463,14 @@ TEST(race_record_v4_entries) {
         return std::search(b.begin(), b.end(), p, p + 8) - b.begin();
     };
     const auto first = start(ids[0]), second = start(ids[1]);
-    b.erase(b.end() - 10, b.end() - 8); // (version 7's made grid byte and version 10's section byte, before the final hash)
+    {
+        Bytes ten = b; // (a version 10 file: without version 11's made passing lines byte, before the final hash)
+        ten.erase(ten.end() - 9);
+        const u32 v10 = 10;
+        std::memcpy(ten.data() + 4, &v10, 4);
+        CHECK(!ex::RaceRecord::parse(ten).passing_lines);
+    }
+    b.erase(b.end() - 11, b.end() - 8); // (version 7's made grid, 10's section and 11's passing lines, before the final hash)
     b.erase(b.begin() + second + (second - first) - 1); // (each entry's last byte: whether it has overrides)
     b.erase(b.begin() + second - 1);
     const u32 v4 = 4;

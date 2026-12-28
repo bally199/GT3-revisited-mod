@@ -166,7 +166,12 @@ void patch_event_flow(const menu::flow::FileReader& read, MblFile& mbl) {
         mbl.pages.push_back(std::move(c));
     };
 
-    for (const data::ModEvent& ev : db->mod_events()) {
+    // In the files' order, the ones that ask to be last after them.
+    std::vector<const data::ModEvent*> events;
+    for (const data::ModEvent& ev : db->mod_events()) events.push_back(&ev);
+    std::stable_partition(events.begin(), events.end(), [](const data::ModEvent* e) { return !e->def.last; });
+    for (const data::ModEvent* event : events) {
+        const data::ModEvent& ev = *event;
         EventAdd a;
         a.ev = &ev;
         const bool on_disc = !ev.def.league.empty() && leagues.count(ev.def.league);

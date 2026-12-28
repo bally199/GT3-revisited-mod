@@ -66,6 +66,7 @@ struct RaceCourse {
     std::unique_ptr<CourseQuery> query;                // the race's progress, grid, sectors
     std::unique_ptr<sim::CourseCollision> collision;   // the collision step's walls
     AiCourse ai;                                       // the AI course object (ai_course_setup)
+    std::unique_ptr<const AiCourse> passing;           // ours: it with passing lines made (add_passing_lines); null: it has its own
     u64 file_hash = 0; // record_hash (base/bytes.h) of the file's bytes: the race records' data fingerprint (race/exact_setup.h)
 
     // From the course file's bytes; throws std::runtime_error when it has no road block.
@@ -120,6 +121,9 @@ struct RaceSetup {
     // Grid places past the course's table made along its main line (start.h StartRace::made_grid): our own bigger fields
     // (Quick race's custom race, mod events, online), never one of GT3's races.
     MadeGrid made_grid = MadeGrid::Off;
+    // Ours: on a course without passing lines (RaceCourse::passing) the CPU cars get made ones, so they overtake there too.
+    // Off for GT3's own races.
+    bool passing_lines = false;
     // Ours (a mod event race's point-to-point section, issue 707): the single race runs from `section_start` to
     // `section_finish` (fractions of the lap from the start line; a finish below the start runs over the line). The grid
     // is made along the main line behind the start, the clock runs from the green light and each car finishes at the
@@ -278,6 +282,7 @@ public:
     };
     const std::optional<SectionMarks>& section_marks() const { return section_marks_; }
     const RaceCourse& course() const { return *course_; }
+    const AiCourse& ai() const { return passing_ ? *course_->passing : course_->ai; } // the lines this race's cars drive
     const RubberBand& band() const { return band_; }
     const RaceConfig& rules() const { return cfg_; }
 
@@ -330,6 +335,7 @@ private:
     void apply_recorder_events();    // the free run's recorder events so far, on the recorders
 
     std::shared_ptr<const RaceCourse> course_;
+    bool passing_ = false; // RaceSetup::passing_lines, where the course has them made
     std::shared_ptr<const ProgramData> data_;
     Conductor kind_ = Conductor::SinglePlayer;
     RaceConfig cfg_{};

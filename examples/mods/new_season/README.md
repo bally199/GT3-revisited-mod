@@ -1,4 +1,4 @@
-# New Season: seventeen new GT Mode events
+# New Season: eighteen new GT Mode events
 
 Copy this folder into the game's `mods` folder and the events appear in GT Mode's own league pages. Everything is in
 the event files (see "Adding events" in [docs/MODDING.md](../../../docs/MODDING.md)) and the pictures are original.
@@ -22,5 +22,7 @@ the event files (see "Adding events" in [docs/MODDING.md](../../../docs/MODDING.
 | Professional | Touring Car Masters | 5 (championship) | 16 |
 | Professional | Clash of the Titans | 5 (championship) | 20 |
 | Professional | 24 Minutes of Midfield | 1 (timed) | 32 |
+| Professional | The Truly Annoying Race | 1 (200 PS limit) | 32 |
 
-The power limits need a build with the `max_power` rule; an older one leaves them out.
+The power limits need a build with the `max_power` rule; an older one leaves them out. The last race asks for a build that makes
+passing lines where a course has none (Complex String): on an older one its cars drive in one long queue.

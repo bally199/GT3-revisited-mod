@@ -119,6 +119,7 @@ std::shared_ptr<const RaceCourse> RaceCourse::load(ByteSpan file, const ProgramD
     c->query = std::make_unique<CourseQuery>(c->road);
     c->collision = std::make_unique<sim::CourseCollision>(c->road);
     c->ai = ai_course_setup(*c->query, c->has_lines ? &c->lines : nullptr, d);
+    if (auto p = std::make_unique<AiCourse>(c->ai); add_passing_lines(*p, *c->query)) c->passing = std::move(p);
     return c;
 }
 
@@ -127,6 +128,7 @@ ExactRace::ExactRace(const RaceSetup& s) {
     const size_t n = s.entries.size();
     if (n == 0 || n > kMaxCars) throw std::runtime_error("ExactRace: a race has 1 to 32 cars");
     course_ = s.course;
+    passing_ = s.passing_lines && course_->passing;
     data_ = std::make_shared<const ProgramData>(*s.data);
     const ProgramData& d = *data_;
     kind_ = s.kind, category_ = s.course_category, effects_ = s.effects, flow_byte_ = s.config, ghost_switch_ = s.ghost_switch;
@@ -149,7 +151,7 @@ ExactRace::ExactRace(const RaceSetup& s) {
     const bool wear_on = wear_answer(kind_, cfg_, category_, s.battle_wear, how.rule(Rule::WearAnswer));
     race_ = race_inputs(d, kind_, cfg_, wear_on, category_);
     race_.course = course_->ground.get();
-    race_.course_out = course_out_rule(kind_, category_, course_->ai, how.rule(Rule::LicenceJudge));
+    race_.course_out = course_out_rule(kind_, category_, ai(), how.rule(Rule::LicenceJudge));
     band_ = rubber_band_params(cfg_, band_on);
     band_mode_ = rubber_band_mode(kind_, cfg_);
     band_cap_ = rubber_band_cap(kind_);
@@ -187,7 +189,7 @@ ExactRace::ExactRace(const RaceSetup& s) {
     // The later builds' stop zone (their initialisation, later 0x1EE280: the pod race's, test kind 5).
     flow_.zone = own_stops ? stop_zone_setup(how, cfg_[2], stops_start(cfg_), stops_length(cfg_), pit_in_.lap, int(n))
                            : stop_zone_setup(d, how, cfg_[2], pit_in_.lap, int(n));
-    pit_in_.pit_lines = course_->ai.pit_lines;
+    pit_in_.pit_lines = ai().pit_lines;
     pit_in_.service_always = kind_ == Conductor::FreePractice; // virtual 42
     pit_in_.wear = race_.prep.wear;
     pit_in_.config = flow_byte_;
@@ -203,7 +205,7 @@ ExactRace::ExactRace(const RaceSetup& s) {
     }
     // Every car's record (virtual 23) and the ranking it ends with (virtual 22's virtuals 2 and 3).
     StartRace r;
-    r.db = s.db, r.course = course_->query.get(), r.ai = &course_->ai, r.sets = &course_->sets, r.data = &d;
+    r.db = s.db, r.course = course_->query.get(), r.ai = &ai(), r.sets = &course_->sets, r.data = &d;
     r.rules = cfg_, r.wear = race_.prep.wear, r.category = category_, r.config = s.config;
     r.start_type = s.start_type, r.kind = kind_, r.handicap = s.handicap, r.mark_pit = has_pits(kind_);
     r.info = s.info, r.conductor = s.conductor, r.course_addr = s.course_addr, r.road = s.road_addr;
@@ -553,7 +555,7 @@ void ExactRace::run(std::span<const PadFrame> pads, int mode) {
             k.ai.course_category = category_;
             k.ai.start_speed = cfg_[0];
             k.mark_flagged = pits;
-            k.box_heading = pit_box_heading(course_->ai, c.pit_box);
+            k.box_heading = pit_box_heading(ai(), c.pit_box);
             // 0x1E0668 reads the switch only with +0x70 clear; NTSC-J's (0x1DE040) reads only the switch
             if (ntsc_j_rules(c, Rule::DrawMode)) k.x70 = 0, k.ghost_switch = ghost_switch_;
             else k.x70 = x70_, k.ghost_switch = x70_ ? 0 : ghost_switch_;
@@ -562,7 +564,7 @@ void ExactRace::run(std::span<const PadFrame> pads, int mode) {
         }
         const std::span<const CarInputs> ins(in.data() + first, n - first);
         const std::span<Car> run_cars = std::span<Car>(cars_).subspan(first);
-        CoursePlan plan(course_->ai, race_.prep.wear, &flow_.zone, course_->query.get());
+        CoursePlan plan(ai(), race_.prep.wear, &flow_.zone, course_->query.get());
         tick_until_collision(run_cars, ins, race_, plan);
         collide(first);
         tick_after_collision(run_cars, ins, race_, mode == 0 ? &prox_ : nullptr, rng_,
@@ -702,17 +704,17 @@ void ExactRace::apply_impulse(int i, F px, F py, F jx, F jy) {
 }
 
 bool ExactRace::drive_on(int i) {
-    CoursePlan plan(course_->ai, race_.prep.wear);
+    CoursePlan plan(ai(), race_.prep.wear);
     return exact::drive_on(cars_.at(size_t(i)), plan);
 }
 
 bool ExactRace::hand_back(int i) {
-    CoursePlan plan(course_->ai, race_.prep.wear);
+    CoursePlan plan(ai(), race_.prep.wear);
     return pit_exit(cars_.at(size_t(i)), plan);
 }
 
 void ExactRace::end_run(int i, int mode) {
-    CoursePlan plan(course_->ai, race_.prep.wear);
+    CoursePlan plan(ai(), race_.prep.wear);
     PitInputs in = pit_in_;
     in.flow = &flow_in_, in.rules = &cfg_, in.clock = flow_.clock;
     end_of_run(cars_.at(size_t(i)), mode, in, plan);

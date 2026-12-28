@@ -1419,7 +1419,7 @@ points keep their numbers. A course of your own drivable layout, on another cour
    the line nearest the pole ahead of it (the start line), and their track distances measured.
    On a course you edit, new lines go between the ones beside them.
 5. **AI line.** A mesh `ai line 5` (the main racing line; `ai line 0` to `2` are the passing
-   and pit lane lines, which fall back to it when missing): its points in lap order joined by
+   and pit lane lines; missing passing lines are made beside it): its points in lap order joined by
    edges, a few metres off the start line (a point on the line itself stops the CPU cars). A
    point's `_GT3R_AI_RADIUS` attribute makes the stretch from it an arc of that radius (metres,
    > 0 turning left); without it the stretch is straight. Headings and road segments are worked
@@ -1563,6 +1563,7 @@ description.SP = Tres carreras para compactos de tracción delantera.
 picture = pictures/hot_hatch_cup.png   ; relative to the mod folder; 640x448 shown
 icon = pictures/hot_hatch_cup_icon.png ; the strip button, 51x27 shown (default: the picture)
 league = r/beginner/beginner           ; the league page on the race map (see below)
+last = yes                             ; optional: after the page's other events (default: in the files' order)
 championship = yes                     ; no: single races
 prizes = 5000, 3000, 2000, 1000, 500, 250 ; credits for 1st .. 6th
 bonus = 10000                          ; the champion's bonus
