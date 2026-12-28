@@ -369,13 +369,14 @@ private:
                 if (!car) break;
                 const game::EntryResult r = gt_->check_entry(code, *car);
                 const std::optional<game::EventRules> rules = gt_->rules(code);
-                if (!(r.drivetrain || r.aspiration || r.car_class || r.regulation) || !rules) continue;
+                if (!(r.drivetrain || r.aspiration || r.car_class || r.regulation || r.power) || !rules) continue;
                 e.allowed = false;
                 static const char* const kDrive[] = {"", "FF", "FR", "4WD", "MR", "RR"};
                 static const char* const kClass[] = {"", "race and rally cars", "tuned cars", "stock production cars"};
                 if (r.regulation) e.why = "Car not on entry list";
                 else if (r.drivetrain) e.why = std::string(kDrive[std::clamp(rules->drivetrain, 0, 5)]) + " only";
                 else if (r.aspiration) e.why = rules->aspiration == 1 ? "NA only" : "Turbo only";
+                else if (r.power) e.why = "Over " + gt_->power_text(float(rules->max_power), " ");
                 else e.why = std::string("Only ") + kClass[std::clamp(rules->car_class, 0, 3)];
                 break;
             }

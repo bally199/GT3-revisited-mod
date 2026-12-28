@@ -1388,6 +1388,7 @@ std::optional<EventRules> GtMode::rules(const std::string& code) const {
     for (int m = 0; m < 3; ++m) x.license_ms[size_t(m)] = license_time(r, kEvGold + 4 * size_t(m));
     x.license_kind = r[kEvLicKind];
     x.entries = e->entries;
+    if (const data::ModEvent* me = db().mod_event(code)) x.max_power = me->def.limits.max_power;
     return x;
 }
 
@@ -1450,6 +1451,8 @@ EntryResult GtMode::check_entry(const std::string& code, const GarageCar& c) con
     if (r->car_class == 1) res.car_class = car_category(c.car) == 0;
     else if (r->car_class == 2) res.car_class = !tuned(c);
     else if (r->car_class == 3) res.car_class = car_category(c.car) != 0 || tuned(c);
+    // Ours: a mod event's power limit, on the power the garage shows (parts and engine condition).
+    if (r->max_power > 0) res.power = std::lround(power_ps(c)) > r->max_power;
     return res;
 }
 

@@ -76,16 +76,17 @@ struct ModEventRace {
 //                                                      no key: -1, the game's own rule for the course)
 //           years = 1970-1979 | -1979 | 1990-       (the model years allowed; 0 = open)
 //           min_power = <PS>                          (in steps of 10)
+//           max_power = <PS>                          (ours: checked on the car as tuned, GtMode::check_entry)
 //           max_weight = <kg>                         (in steps of 10)
 //           max_length = <mm>                         (in steps of 100)
 //           country = japan | usa | uk | italy | france | germany | europe  (1 .. 7)
 //   [raceN] time_limit = <minutes>                    (the race runs until the time is over; its laps are not used)
 struct ModEventLimits {
     int tires = -1; // -1: no key; 0: `tires = any`, written back as such (a game may give the two different meanings)
-    int year_from = 0, year_to = 0, min_power = 0, max_weight = 0, max_length = 0, country = 0;
+    int year_from = 0, year_to = 0, min_power = 0, max_power = 0, max_weight = 0, max_length = 0, country = 0;
     std::vector<int> time_limits; // by race, minutes (0 or missing: the race runs its laps)
     int time_limit(size_t race) const { return race < time_limits.size() ? time_limits[race] : 0; }
-    bool any_entry() const { return tires > 0 || year_from || year_to || min_power || max_weight || max_length || country; }
+    bool any_entry() const { return tires > 0 || year_from || year_to || min_power || max_power || max_weight || max_length || country; }
 };
 constexpr int kModEventMaxTimeLimit = 1440; // minutes a file may set (a 24-hour race)
 constexpr int kModEventTireDirt = 3;        // ModEventLimits::tires

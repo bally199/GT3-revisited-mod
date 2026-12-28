@@ -916,6 +916,7 @@ private:
         if (r.drivetrain) why.push_back("drivetrain");
         if (r.aspiration) why.push_back("aspiration");
         if (r.car_class) why.push_back("car class");
+        if (r.power) why.push_back("power limit");
         if (why.empty()) return {};
         std::string out = "GT Mode would refuse it (";
         for (size_t k = 0; k < why.size(); ++k) out += (k ? ", " : "") + why[k];

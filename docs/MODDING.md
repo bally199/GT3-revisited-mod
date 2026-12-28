@@ -1569,6 +1569,7 @@ aspiration = any       ; any, na, turbo
 cars = any             ; any, race, tuned, stock
 allowed = vitz_euro_00, demio_glx_00   ; optional: only these cars may enter
 tires = dirt           ; optional: any, dirt (only cars with dirt tires enter)
+max_power = 300        ; optional: the most power (PS) a car may have as tuned, in steps of 10
 
 [field]               ; the pool of every race without its own, and of a championship
 opponents = vitz_euro_00:30, sun_e_demio_glx_00, tune:hot_mira:206   ; car:colour id (none: drawn at the start)
@@ -1665,6 +1666,11 @@ opponents = r34_gtr_v_99   ; a lineup of its own (single races only)
   on dirt courses ask for dirt tires anyway, as the disc's rally races do;
   `tires = any` doesn't lift that in GT3 (the file keeps `any`, which other
   games may read differently from no `tires` key).
+- `max_power` is ours (GT3's records have no such rule): the entry check compares
+  it with the power the garage shows, parts and engine condition included, so a
+  car tuned past it is refused until parts come off, and the race's setting page
+  can't take it past the limit. Fresh oil adds a little power: leave some room
+  above the stock figure. Opponents are not checked.
 - The keys other games' records hold and GT3's don't: `tires = standard`,
   `sports` or `snow`, `years` (`1970-1979`, `-1979`, `1990-`), `min_power` (PS),
   `max_weight` (kg), `max_length` (mm) and `country` (`japan`, `usa`, `uk`,

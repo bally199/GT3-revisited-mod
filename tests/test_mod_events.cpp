@@ -996,6 +996,12 @@ TEST(mod_event_parse_limits) {
     CHECK(data::mod_event_limits_held(snow, data::kGt3LimitsHeld, &warnings).tires == 0 && warnings.size() == 1 &&
           warnings[0] == "[entry] tires: this game has no rule for snow tires");
 
+    // max_power (ours) is read, kept without a warning and written back.
+    warnings.clear();
+    const auto cap = data::parse_mod_event("[event]\ntitle = T\n[entry]\nmax_power = 300\n[race1]\ncourse = trialmt\n", "cap", nullptr, &warnings);
+    CHECK(cap && cap->limits.max_power == 300 && data::mod_event_limits_held(cap->limits, data::kGt3LimitsHeld, &warnings).max_power == 300);
+    CHECK(warnings.empty() && data::mod_event_limits_summary(cap->limits) == std::vector<std::string>{"300 PS or less"});
+
     // The creator's words.
     const std::vector<std::string> summary = data::mod_event_limits_summary(d->limits);
     CHECK(summary.size() == 6 && summary[0] == "dirt tires" && summary[1] == "Europe" && summary[2] == "300 PS or more" &&

@@ -69,7 +69,7 @@ std::optional<std::array<u64, 27>> mod_event_tune_parts(const CarDatabase& db, c
                                                         std::vector<std::string>* left_out = nullptr);
 
 // What a game's race records hold of ModEventLimits: the tire rules (bit 1 << ModEventLimits::tires), the other entry
-// limits, and the longest time limit (minutes).
+// limits, and the longest time limit (minutes). max_power needs no record: GtMode::check_entry reads it off the event.
 struct ModEventLimitsHeld {
     unsigned tires = 0;
     bool years = false, power = false, weight = false, length = false, country = false;

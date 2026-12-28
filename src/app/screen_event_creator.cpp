@@ -1210,6 +1210,13 @@ private:
                                  cycle(ed_.car_class, 3)));
         rows.push_back(value_row("Drivetrain", kDrives[ed_.drivetrain], "The car's drivetrain", cycle(ed_.drivetrain, 5)));
         rows.push_back(value_row("Engine", kAspirations[ed_.aspiration], "NA engines, or turbocharged ones", cycle(ed_.aspiration, 2)));
+        rows.push_back(value_row("Power limit", ed_.limits.max_power ? std::to_string(ed_.limits.max_power) + " PS" : "None",
+                                 "The most power a car may have as tuned", [this](int d) {
+                                     int& p = ed_.limits.max_power; // None, 100 .. 1000 by 10
+                                     p = p ? p + 10 * (d < 0 ? -1 : 1) : d < 0 ? 1000 : 100;
+                                     if (p < 100 || p > 1000) p = 0;
+                                     dirty_ = true;
+                                 }));
         // GT3's one tire rule: dirt tires, which a race on a dirt course asks for anyway.
         rows.push_back(value_row("Tires", ed_.limits.tires == data::kModEventTireDirt ? "Dirt" : "Any",
                                  "Dirt: only a car with dirt tires enters, as on the dirt courses",

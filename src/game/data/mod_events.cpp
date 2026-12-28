@@ -299,6 +299,7 @@ std::optional<ModEventDef> parse_mod_event(std::string_view text, const std::str
         if (l.tires == 0 && to_lower(tires) != kModEventTires[0]) l.tires = -1;
         l.country = keyword(get("entry", "country"), kModEventCountries, "country", "[entry] country", warnings);
         l.min_power = number("entry", "min_power", 10, 2550, 10);
+        l.max_power = number("entry", "max_power", 10, 2550, 10);
         l.max_weight = number("entry", "max_weight", 10, 2550, 10);
         l.max_length = number("entry", "max_length", 100, 25500, 100);
         if (const std::string y = get("entry", "years"); !y.empty()) {
@@ -428,6 +429,7 @@ std::string format_mod_event(const ModEventDef& d) {
     if (l.year_from || l.year_to)
         ini.set("entry", "years", (l.year_from ? std::to_string(l.year_from) : std::string()) + "-" + (l.year_to ? std::to_string(l.year_to) : std::string()));
     if (l.min_power) ini.set("entry", "min_power", std::to_string(l.min_power));
+    if (l.max_power) ini.set("entry", "max_power", std::to_string(l.max_power));
     if (l.max_weight) ini.set("entry", "max_weight", std::to_string(l.max_weight));
     if (l.max_length) ini.set("entry", "max_length", std::to_string(l.max_length));
     if (l.country > 0 && l.country < int(std::size(kModEventCountries))) ini.set("entry", "country", kModEventCountries[l.country]);
@@ -731,6 +733,7 @@ std::vector<std::string> mod_event_limits_summary(const ModEventLimits& l) {
     if (l.tires > 0 && l.tires < int(std::size(kTireRules))) out.emplace_back(kTireRules[l.tires]);
     if (l.country > 0 && l.country < int(std::size(kCountryNames))) out.emplace_back(kCountryNames[l.country]);
     if (l.min_power) out.push_back(std::to_string(l.min_power) + " PS or more");
+    if (l.max_power) out.push_back(std::to_string(l.max_power) + " PS or less");
     if (l.max_weight) out.push_back(std::to_string(l.max_weight) + " kg or less");
     if (l.max_length) out.push_back(std::to_string(l.max_length) + " mm or less");
     if (l.year_from || l.year_to)

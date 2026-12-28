@@ -210,6 +210,7 @@ std::optional<std::string> widget_text(const std::string& page, const Element& e
         }
         if (c == "regulation_aspiration") return r->aspiration == 1 ? "NA" : r->aspiration == 2 ? "TURBO" : none;
         if (c == "regulation_tire") return r->dirt_tires ? std::string("DIRT") : none;
+        if (c == "regulation_tuning" && r->max_power && !r->car_class) return "MAX " + gt.power_text(float(r->max_power), " "); // ours
         if (c == "regulation_tuning")
             return r->car_class == 1 ? "RACE CAR" : r->car_class == 2 ? "TUNED" : r->car_class == 3 ? "NORMAL" : none;
         if (c == "regulation_car") return r->regulation.empty() ? none : std::string("LIMITED");

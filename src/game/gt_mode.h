@@ -217,7 +217,8 @@ struct EntryResult {
     bool regulation = false;   // car not in the regulation list
     bool aspiration = false;   // NA only / turbo only
     bool car_class = false;    // race car only / tuned only / stock production only
-    bool ok() const { return !(dirt_tires || license || drivetrain || regulation || aspiration || car_class); }
+    bool power = false;        // ours: over a mod event's max_power, as tuned
+    bool ok() const { return !(dirt_tires || license || drivetrain || regulation || aspiration || car_class || power); }
 };
 
 // Event rule fields (table 32) used by GT mode.
@@ -234,6 +235,7 @@ struct EventRules {
     int aspiration = 0;        // +0x1F5: 1 NA, 2 turbo
     int drivetrain = 0;        // +0x1F6: 1 FF, 2 FR, 3 4WD, 4 MR, 5 RR
     bool dirt_tires = false;   // +0x1D2 == 9
+    int max_power = 0;         // ours: a mod event's power limit (PS), 0 = none
     int trophy_class = 0;      // +0x1D3: arcade 1..4, GT 5 beginner .. 8 (race/{a,g}_<easy|normal|hard|special>_*.prm)
     std::string regulation;    // table 33 label, "" = none
     std::array<u32, 3> license_ms{}; // gold / silver / bronze, ms (+0x1C4/+0x1C8/+0x1CC)
