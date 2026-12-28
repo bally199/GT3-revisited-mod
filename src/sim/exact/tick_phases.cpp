@@ -88,7 +88,7 @@ void tick_until_collision(std::span<Car> cars, std::span<const CarInputs> in, co
     const u8 course_kind = course_category(race.aids.course_category);
     for (size_t i = 0; i < n; ++i)
         if (run(i)) driver_input(cars[i], race.pad, in[i].pad, course_kind, in[i].ai, plan);
-    if (later)
+    if (later || (n != 0 && !gt3_program(cars[0].behaviour.rule(Rule::PodStop)))) // (the second: a mod event's pod race)
         for (size_t i = 0; i < n; ++i)
             if (run(i)) stop_count_step(cars[i]);
     for (size_t i = 0; i < n; ++i)

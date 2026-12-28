@@ -101,6 +101,9 @@ bool racing_line_point(const StartRace& race, F dist, F& x, F& y);
 // The drive of an entry's car outside its record (Car::ev): on for an electric mod car on its own motor, with its regen.
 // (A race recorded while electric cars raced on their donor's engine has that engine in its equipment, and keeps it.)
 ElectricDrive electric_drive(const data::CarDatabase* db, const Equipment& eq);
+// The ratio rates of an exported Gran Turismo Concept car's automatic or stepless gearbox (ours: its fitted gear record's
+// kind, +0x30, and rates, +0x34 .. +0x37, in hundredths [data/car_export.h]); zeros for any other gearbox.
+Stepless exported_gearbox(const data::CarDatabase* db, const Equipment& eq);
 // The conductor's ranking (the race order conductor + 0xE388, one car index per position): virtual 2 (0x1ED358) puts the
 // cars in index order (rank = index + 1); virtual 3 (0x1ED1F0) sorts the order (an insertion sort with 0x1ED108: more laps
 // ahead, then a car not finished ahead of a finished one, then the greater race progress, or for two finished cars the

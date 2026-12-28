@@ -140,6 +140,8 @@ bool CarDatabase::load(const Reader& read, std::optional<std::string> suffix_opt
     mod_makers_.clear();
     mod_courses_.clear();
     mod_events_.clear();
+    allowed_extra_.clear();
+    mod_prizes_.clear();
     mod_car_errors_.clear();
     mod_car_warnings_.clear();
     unsupported_ = false;
@@ -269,7 +271,9 @@ const ByteSpan* CarDatabase::record(TableId t, u64 id) const {
 
 void CarDatabase::put_record(TableId t, Bytes record) {
     db::Table& tab = tables_[size_t(t)];
-    if (tab.record_size) record.resize(tab.record_size, 0);
+    // A gear record may go on past the table's size: an exported Concept car's gearbox kind (car_export.h).
+    // So may an event record: a mod event's stop area (sim/exact/race_inputs.h kEventStops).
+    if (tab.record_size && ((t != TableId::Gear && t != TableId::Event) || record.size() < tab.record_size)) record.resize(tab.record_size, 0);
     if (record.size() < 8) return;
     extra_records_.push_back(std::move(record));
     ByteSpan r = extra_records_.back();
@@ -623,6 +627,8 @@ void CarDatabase::decode() {
             std::string s = label(rd64(r, o));
             if (!s.empty() && s != "-----") g.cars.push_back(std::move(s));
         }
+        for (const auto& [reg, car] : allowed_extra_)
+            if (reg == g.label && std::find(g.cars.begin(), g.cars.end(), car) == g.cars.end()) g.cars.push_back(car);
         regulations_.push_back(std::move(g));
     }
 

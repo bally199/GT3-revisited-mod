@@ -329,6 +329,8 @@ RaceConfig race_config(ByteSpan ev) {
     c[0x2C] = ev[0x1BD], c[0x2D] = ev[0x1BE], c[0x2E] = ev[0x1BF], c[0x2F] = ev[0x1C0], c[0x30] = ev[0x1C1];
     c[0x33] = ev[0x1C2], c[0x34] = ev[0x1C3];
     if (ev[0x1BD] != 0) c[0x32] = 0, c[0x31] = 4;
+    if (ev.size() >= kEventStopsEnd && ev[0x19A] == kPodRaceKind && ev[kEventStops + 3] == kEventStopsMark) // (ours)
+        for (size_t i = 0; i < 3; ++i) c[kConfigStops + i] = ev[kEventStops + i];
     return c;
 }
 

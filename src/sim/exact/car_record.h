@@ -343,6 +343,13 @@ struct ElectricDrive {
     u8 waiting = 0; // 1: the last gear step refused a change of direction (at 5 km/h or more)
 };
 
+// The later builds' stepless gearbox settings (ProgramData's Stepless table, its bytes x 0.01 as the routine 0x1D9A08 of
+// Concept 2001 Tokyo leaves them): the ratio's rates a second [physics §14.5]. Unused under GT3's rules.
+struct Stepless {
+    F full, none; // kind 1: at full throttle and with the pedal released
+    F down, up;   // kind 2: towards a lower and a higher ratio
+};
+
 // The car record. Members by record offset; F = car + 0xF84.
 struct Car {
     Params p;               // +0x10
@@ -491,6 +498,9 @@ struct Car {
     // Not in the record either: an electric mod car's drive (GT3 has no electric cars). The caller sets it from the
     // database (electric_drive, start.h; load_image keeps it); off, the car is GT3's.
     ElectricDrive ev;
+    // ... nor an exported Concept car's gearbox under GT3's rules: its ratio's rates, from its gear record (exported_gearbox,
+    // start.h; load_image keeps it). The later builds' rules take their program's (TickInputs' stepless).
+    Stepless box;
     // Not in the record either: ours, the driver's clutch pedal (PadFrame::clutch; pedal_clutch, tick.h). The driver input
     // sets it from every frame, so it carries nothing from one step to the next.
     struct Pedal {
@@ -519,13 +529,6 @@ struct AsccSwitches {
     u8 c_status = 0;   // channel C counts for the status byte (on, and acting)
     u8 c_throttle = 0; // channel C also acts with the throttle applied
     u8 e_quiet = 0;    // channel E does not count for the status byte; an ASM switched off keeps channel E's wheels
-};
-
-// The later builds' stepless gearbox settings (ProgramData's Stepless table, its bytes x 0.01 as the routine 0x1D9A08 of
-// Concept 2001 Tokyo leaves them): the ratio's rates a second [physics §14.5]. Unused under GT3's rules.
-struct Stepless {
-    F full, none; // kind 1: at full throttle and with the pedal released
-    F down, up;   // kind 2: towards a lower and a higher ratio
 };
 
 // The later builds' layout 7 system (AWD system 5: an engine on the rear axle with a motor of its own, two front motors and a

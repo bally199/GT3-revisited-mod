@@ -381,6 +381,14 @@ struct ModMaker {
 // The whole database. `suffix` selects the regional set: "_us" (NTSC-U), "_eu" (PAL) or
 // "" (NTSC-J); by default the set of the disc's region (disc/region.h; through a reader:
 // the region file Vfs::kRegionFile, NTSC-U when the reader has none).
+// Prize cars a mod gives a race of the disc (docs/MODDING.md "Cars in the disc's races"): the prize sets whose name starts with
+// `races` give `cars` in place of their own, or (`also`) each once beside them.
+struct ModPrize {
+    std::string races;
+    std::vector<std::string> cars;
+    bool also = false;
+};
+
 class CarDatabase {
 public:
     using Reader = std::function<std::optional<Bytes>(const std::string&)>;
@@ -434,6 +442,11 @@ public:
     const CarVariant* variant(const std::string& label) const;
     const std::vector<Course>& courses() const { return courses_; }
     const std::vector<Regulation>& regulations() const { return regulations_; }
+    // The prize cars a mod gives the disc's prize sets whose name starts with `races` ([prize<N>]; GtData::load uses them).
+    void add_mod_prize(ModPrize p) { mod_prizes_.push_back(std::move(p)); }
+    const std::vector<ModPrize>& mod_prizes() const { return mod_prizes_; }
+    // Lets `car` into the events of a regulation past its record's 32 cars (a mod's [join] allow); rebuild() applies it.
+    void allow_car(const std::string& regulation, const std::string& car) { allowed_extra_.emplace_back(regulation, car); }
     const std::vector<Event>& events() const { return events_; }
     const Event* event(const std::string& label) const;
 
@@ -531,6 +544,8 @@ private:
     std::vector<CarVariant> variants_, arcade_;
     std::vector<Course> courses_;
     std::vector<Regulation> regulations_;
+    std::vector<ModPrize> mod_prizes_;
+    std::vector<std::pair<std::string, std::string>> allowed_extra_; // allow_car: regulation, car
     std::vector<Event> events_;
     std::map<std::string, size_t> car_index_, variant_index_, event_index_, model_index_;
     std::deque<Bytes> extra_records_; // records added by mods (stable addresses)

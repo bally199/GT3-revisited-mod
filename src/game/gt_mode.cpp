@@ -578,6 +578,31 @@ bool GtData::load(const Reader& read) {
         // as the disc's are: a championship's own code (its roulette on every win, one car once), else
         // the series' "_0000" (every race won, once; the loader keeps one car for more than one race); a
         // one-race event's roulette by its race code, as an endurance race's (every win).
+        for (const data::ModPrize& m : db.mod_prizes()) {
+            if (!m.also) continue;
+            const size_t disc = prizes.size();
+            for (size_t i = 0; i < disc; ++i) {
+                if (prizes[i].name.rfind(m.races, 0) != 0 || !prizes[i].extra.empty()) continue;
+                for (const std::string& car : m.cars) {
+                    PrizeSet p;
+                    p.name = prizes[i].name, p.extra = car;
+                    PrizeCar c;
+                    c.id = -1, c.car = car, c.color_id = -1;
+                    p.cars.push_back(std::move(c));
+                    prizes.push_back(std::move(p));
+                }
+            }
+        }
+        for (const auto& [races, cars, also] : db.mod_prizes())
+            for (PrizeSet& p : prizes)
+                if (!also && p.extra.empty() && p.name.rfind(races, 0) == 0) {
+                    p.cars.clear();
+                    for (const std::string& car : cars) {
+                        PrizeCar c;
+                        c.id = -1, c.car = car, c.color_id = -1;
+                        p.cars.push_back(std::move(c));
+                    }
+                }
         mod_race_codes.clear();
         for (const data::ModEvent& m : db.mod_events()) {
             mod_race_codes.insert(m.races.begin(), m.races.end());
@@ -1721,7 +1746,7 @@ std::vector<int> GtMode::award_prizes(const std::string& code) {
         // Completion at or over a program constant (completion_key_ratio).
         else if (const float ratio = completion_key_ratio(n); ratio > 0) eligible = completion() >= ratio;
         if (!eligible) return false;
-        if (!multi && state_.prizes_given.count(n)) return false;
+        if (!multi && state_.prizes_given.count(set.key())) return false;
         return !multi || n == code;
     });
 }
@@ -1729,12 +1754,12 @@ std::vector<int> GtMode::award_prizes(const std::string& code) {
 std::vector<const PrizeSet*> GtMode::earned_prizes() const {
     std::vector<const PrizeSet*> sets;
     for (const PrizeSet& set : data_->prizes)
-        if (!set.cars.empty() && !state_.prizes_given.count(set.name) && prize_earned(set)) sets.push_back(&set);
+        if (!set.cars.empty() && !state_.prizes_given.count(set.key()) && prize_earned(set)) sets.push_back(&set);
     return sets;
 }
 
 std::vector<int> GtMode::award_earned_prizes() {
-    return give_prizes([this](const PrizeSet& set) { return !state_.prizes_given.count(set.name) && prize_earned(set); });
+    return give_prizes([this](const PrizeSet& set) { return !state_.prizes_given.count(set.key()) && prize_earned(set); });
 }
 
 // The conditions of award_prizes without the checked code: each key as a check by its own
@@ -1794,7 +1819,7 @@ std::vector<int> GtMode::give_prizes(const std::function<bool(const PrizeSet&)>&
         const size_t pick = size_t(pick_prize(set));
         int idx = add_prize_car_paint(cands[pick].car, paint[pick], n);
         if (idx < 0) continue;
-        state_.prizes_given.insert(n);
+        state_.prizes_given.insert(set.key());
         // Earlier indices shift by one with each insertion at the head.
         for (int& g : got) ++g;
         got.push_back(idx);

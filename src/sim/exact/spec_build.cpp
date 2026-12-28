@@ -446,7 +446,9 @@ void build_spec(const data::CarDatabase& db, const ProgramData& d, Equipment& eq
     engine(s, rec(TableId::Engine));
     drivetrain(s, rec(TableId::Drivetrain));
     gear(eq, s, rec(TableId::Gear));
-    if (!gt3_program(d.behaviour().rule(Rule::GearSpec))) gear_kind(s, rec(TableId::Gear));
+    // (ours: an exported Gran Turismo Concept car's gear record keeps its gearbox kind in Gran Turismo 3, whose own records end
+    // before it)
+    if (const Rec g = rec(TableId::Gear); !gt3_program(d.behaviour().rule(Rule::GearSpec)) || (g.r && g.r->size() > 0x30)) gear_kind(s, g);
     suspension(eq, s, rec(TableId::Suspension));
     lsd(eq, s, rec(TableId::Lsd));
     tire(db, s, rec(TableId::FrontTire), false);

@@ -750,6 +750,7 @@ void setup(Car& c, Record& img, Spec& spec, const StartRace& race, const StartEn
         in.condition = e.condition;
         in.physics_globals();
         ParamImage p{};
+        in.gear_kind = spec[0xE1] != 0;
         convert_params(spec, in, p);
         std::copy(p.begin(), p.end(), img.begin() + kParams);
         Car t;
@@ -930,7 +931,7 @@ void moving_start(Car& c, F v) {
     const F idle = int_to_f(c.p.e.idle) * kRpm;
     F w = v * c.p.d.gear_speed[c.gear];
     // (Rule::MovingStart: the later builds set their record's ratio word to 1 and let a stepless gearbox take the speed)
-    if (!gt3_program(c.behaviour.rule(Rule::MovingStart))) c.later.ratio = k1, stepless_ratio(c.p.d, w, c.later.ratio, toward_zero(c.behaviour));
+    if (!gt3_program(c.behaviour.rule(Rule::MovingStart)) || u8(c.p.d.kind - 1) < 2) c.later.ratio = k1, stepless_ratio(c.p.d, w, c.later.ratio, toward_zero(c.behaviour));
     c.omega = w;
     if (w < idle) c.omega = idle;
     else if (const F limit = int_to_f(c.p.e.rev_limit) * kRpm; limit < w) c.omega = limit;
@@ -1012,7 +1013,7 @@ StartResult start_cars(const StartRace& race_in, std::span<const StartEntry> ent
     std::vector<Car> cars(entries.size());
     for (size_t i = 0; i < cars.size(); ++i) {
         if (race.data) cars[i].behaviour = race.data->behaviour();
-        cars[i].ev = electric_drive(race.db, entries[i].eq);
+        cars[i].ev = electric_drive(race.db, entries[i].eq), cars[i].box = exported_gearbox(race.db, entries[i].eq);
         load_image(cars[i], r.records[i].data());
     }
     // Virtual 2: free practice's 0x1F23E0 puts the cars in grid-slot order, the others' rank_reset in index order; virtual 3
@@ -1068,6 +1069,17 @@ ElectricDrive electric_drive(const data::CarDatabase* db, const Equipment& eq) {
     ev.regen_torque = F(float(std::round(double(m->regen_torque_nm) * 100.0) / 100.0));
     ev.regen_power = F(float(std::round(double(m->regen_kw) * 1000.0)));
     return ev;
+}
+
+Stepless exported_gearbox(const data::CarDatabase* db, const Equipment& eq) {
+    Stepless k;
+    const ByteSpan* r = db ? db->record(data::TableId::Gear, eq.part[size_t(data::TableId::Gear)]) : nullptr;
+    if (!r || r->size() < 0x38 || (*r)[0x30] == 0) return k;
+    const F hundredth = F::raw(0x3C23D70A);
+    // (an export without the rates: ours, a quick change)
+    auto rate = [&](size_t i, s32 ours) { return int_to_f((*r)[0x34 + i] ? s32((*r)[0x34 + i]) : ours) * hundredth; };
+    k.full = rate(0, 50), k.none = rate(1, 25), k.down = rate(2, 200), k.up = rate(3, 200);
+    return k;
 }
 
 Record start_car(const StartRace& race, const StartEntry& e, int i, Car::Later* later) {

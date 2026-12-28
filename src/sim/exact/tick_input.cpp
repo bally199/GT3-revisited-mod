@@ -95,14 +95,14 @@ void pad_clutch(Car& c, const PadFrame& f, u8 style) {
         return;
     }
     const Program rule = c.behaviour.rule(Rule::PadClutch);
-    const bool later_clutch = !gt3_program(rule), geneva = rule >= Program::ConceptGenevaEu;
+    const bool geneva = rule >= Program::ConceptGenevaEu;
     const F k08 = geneva ? F::raw(0x3F4CCCCC) : kHandbrakeClutch; // (2002 Tokyo-Geneva's constant is its own)
     if (c.p.d.driven_axle == 1 && k08 < c.handbrake) {
         c.clutch_req = kZero;
         return;
     }
     // (Rule::PadClutch, the later builds: a stepless gearbox opens the clutch standing on the third axis)
-    if (later_clutch && stepless(c.p.d) && k08 < c.handbrake &&
+    if (stepless(c.p.d) && k08 < c.handbrake &&
         sqrt(c.speed * c.speed + c.lat_speed * c.lat_speed) < F::raw(geneva ? 0x3E8E38E3 : 0x3E8E38E4)) {
         c.clutch_req = kZero;
         return;
@@ -299,7 +299,7 @@ void pad_controls(Car& c, const PadConstants& k, const PadFrame& f, u8 course_ki
     pad_clutch(c, f, style);
     // (the later builds: a stepless gearbox creeps: the pedal is at least what holds the engine 500 rpm above idle; from
     // 2002 Tokyo-Seoul on not while it stands on the third axis)
-    if (later && stepless(c.p.d)) {
+    if (stepless(c.p.d)) { // (none of GT3's own cars)
         if (rule != Program::ConceptTokyo && !(c.handbrake < F::raw(geneva ? 0x3F4CCCCC : 0x3F4CCCCD)) &&
             !(F::raw(geneva ? 0x3E8E38E3 : 0x3E8E38E4) <= sqrt(c.speed * c.speed + c.lat_speed * c.lat_speed)))
             return;
@@ -373,10 +373,12 @@ void ai_outputs(Car& c) {
     if (d.shift_lock != 0) c.shift_lockout = u8(d.shift_lock);
     // (Rule::AiOutputs, the later builds: no steering percentage here (driver_input filters it); the handbrake while the
     // car stands on its stop point)
+    // (a mod event's pod race in GT3 has the later builds' AiDecide alone: the handbrake goes with the stop point)
     if (!gt3_program(c.behaviour.rule(Rule::AiOutputs))) {
         if (d.stop == 2) c.handbrake = kOne;
         return;
     }
+    if (d.stop == 2 && !gt3_program(c.behaviour.rule(Rule::AiDecide))) c.handbrake = kOne;
     c.steer_pct = s8(ee::to_int(d.steer * F::raw(0x42C80000) / c.p.max_lock));
 }
 

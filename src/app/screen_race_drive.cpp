@@ -485,7 +485,7 @@ void RaceScreen::flying_start_signal(App& app) {
 bool RaceScreen::pod_race() const {
     const data::Event* ev = race_event_.empty() ? nullptr : db_.event(race_event_);
     return ev && ev->bytes.size() > 0x19A && ev->bytes[0x19A] == 5 && app_ && app_->vfs() &&
-           app_->vfs()->region().game == GameKind::Concept;
+           (app_->vfs()->region().game == GameKind::Concept || ev->bytes.size() >= sim::exact::kEventStopsEnd); // (a mod event's)
 }
 
 // The stop prompt of a player's pod (0 player 1, 1 player 2: each half's own in a race of two): the HUD message the

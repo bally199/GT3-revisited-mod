@@ -40,6 +40,9 @@ struct ModEventRace {
     // line, 0 .. 1; a finish below the start runs over the line), in place of laps. The grid lines up behind the start.
     bool section = false;
     float section_start = 0, section_finish = 0;
+    // Ours: Gran Turismo Concept's pod race rule: once a lap every car stops in the stop area and pulls the handbrake until it
+    // sits. The area's start and length, in metres along the lap (0: none).
+    int stop_start = 0, stop_length = 0;
     // Its own lineup; empty = the event's field. (Championship rounds always race the field.) It is
     // the race's pool: the race draws its opponents from it as GT3's races do (every car, in the draw's
     // order), the player behind them.

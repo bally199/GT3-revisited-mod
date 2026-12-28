@@ -69,6 +69,14 @@ constexpr bool licence_kind(Conductor k) { return k == Conductor::License || k =
 // 32), before the battle conductors' virtuals 10 / 11 adjust it.
 using RaceConfig = std::array<u8, 0x40>;
 RaceConfig race_config(ByteSpan event_record);
+// Ours: a mod event's pod race (test kind 5, +0x02) in Gran Turismo 3: the stop area's start (u16, metres along the lap) and
+// length (u8, metres), in bytes the block does not use, from an event record that goes on past GT3's 0x1F8 bytes (these three
+// and kEventStopsMark). 0: none.
+inline constexpr size_t kEventStops = 0x1F8, kEventStopsEnd = 0x1FC, kConfigStops = 0x3C;
+constexpr u8 kPodRaceKind = 5, kEventStopsMark = 'S';
+constexpr s32 stops_start(const RaceConfig& c) { return c[kConfigStops] | c[kConfigStops + 1] << 8; }
+constexpr u32 stops_length(const RaceConfig& c) { return c[kConfigStops + 2]; }
+constexpr bool has_stops(const RaceConfig& c) { return c[2] == kPodRaceKind && stops_start(c) != 0 && stops_length(c) != 0; }
 // The block's overrides of a CPU car's driver: throttle, brake, corner speed and corner offset per driveline class (+0xC ..
 // +0x1B; event_overrides, start.h) [ai §9.2].
 constexpr u32 kDriverOverridesAt = 0xC;

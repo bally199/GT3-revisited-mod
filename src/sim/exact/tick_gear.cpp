@@ -39,7 +39,7 @@ void set_gear(Car& c, u8 gear) { c.gear = gear; }
 int gear_for_speed(const Car& c, F v) {
     if (v < F()) return 0;
     // (Rule::Driveline, the later builds: a stepless gearbox of kind 1 is always in first)
-    if (c.p.d.kind == 1 && !gt3_program(c.behaviour.rule(Rule::Driveline))) return 1;
+    if (c.p.d.kind == 1) return 1; // (0 for GT3's own cars)
     const int n = c.p.d.gears;
     if (!(1 < n)) return n;
     const F w = ee::int_to_f(s32(c.p.d.up_rpm) - 500) * folded(c.behaviour, kRpmToW.bits, 0x3DD6774E); // (Europe 0x1F0980's)

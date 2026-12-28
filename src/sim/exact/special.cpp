@@ -69,7 +69,7 @@ u8 special_kind(const ProgramData& d, u64 label_id) {
 }
 
 void set_mood(Car& c, const MoodTables& k, int mood, int time) {
-    if (c.p.special != 1) return;
+    if (c.p.special != 1 || gt3_program(c.behaviour.rule(Rule::PodMood))) return;
     auto& s = c.later.special;
     if (s8(s[3]) > 0 && time != 0xFF) return;
     if (s[2] == 0xFF) return;
@@ -190,7 +190,7 @@ sim::VehicleState::Special special_look(const Car& c, const MoodTables& k) {
         std::memcpy(&bits, s.data(), 4);
         out.wing = F::raw(bits).host();
     }
-    if (kind != 1) return out;
+    if (kind != 1 || gt3_program(c.behaviour.rule(Rule::PodMood))) return out;
     const MoodSteps& n = mood_steps(c);
     const int fade = s8(s[3]);
     if (fade <= n.fade) { // the new class fading in (0x1DBC68)

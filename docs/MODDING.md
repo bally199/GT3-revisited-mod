@@ -501,10 +501,13 @@ that way). `--shop=fill` gives every car without a shop one, `--shop=keep` none:
 gt3tool car-export concept.iso all mods/ --shop=keep
 ```
 
+A car with an automatic or stepless gearbox on its disc (`Lancer Evolution VII GT-A`, `Jazz`) keeps it: its gear
+record goes whole, with the disc's shift rates, and GT3 Revisited drives that car's gearbox as Concept does. A gearbox
+from the tune shop makes an automatic a manual; a stepless car is sold none.
+
 The car then races on the physics of the disc it is loaded on. Gran Turismo Concept's longer chassis,
 engine and gear records are cut to GT3's sizes (their added bytes are not read). What GT3 itself does
-not have stays behind: a car with a stepless or automatic gearbox on its disc shifts as a manual one
-in GT3 (its file says so in a comment). A maker GT3 has no dealer for (LEXUS, a few racing cars
+not have stays behind. A maker GT3 has no dealer for (LEXUS, a few racing cars
 without a maker) gets no dealer page: the car is in arcade mode and the quick race pickers, and joins
 GT Mode once a mod adds the maker (see "Dealers and makers"). A car its disc gives no price is not
 for sale.
@@ -1589,6 +1592,10 @@ catch_up = off         ; league, off, on (default: league, the base race's)
 grid = listed          ; drawn, listed (default: drawn, as GT3)
 place = 1              ; your place on the grid, 1 = pole, or last (default: last, as GT3)
 
+[race5]
+course = my_pod_circuit
+stops = 608, 33        ; Gran Turismo Concept's pod race rule: a stop area from 608 m along the lap, 33 m long
+
 [race4]
 course = rome
 time_limit = 120       ; minutes, up to 1440 (GT3 cuts it to 255, with a warning): the race runs until the time is over; its laps are not used
@@ -1689,6 +1696,14 @@ opponents = r34_gtr_v_99   ; a lineup of its own (single races only)
   far behind you speed up): `off` clears it, `on` copies the arcade Normal
   race's (`ANST0001`, on dirt `ANAD0001`, as Quick race's custom race with
   catch-up on), `league` keeps the base race's.
+- `stops` is Gran Turismo Concept's pod race rule: once a lap every car stops in
+  the stop area and holds the handbrake until it sits down on its suspension
+  (about half a second); a car that finishes a lap without its stop is
+  disqualified. The computer's cars do it too. Any car can race
+  it. The player's stop counts with all four wheels on the course's own
+  stop-area ground (road triangle flag 4), so it needs a course that has some:
+  Concept's pod circuit does, GT3's courses do not. Not with `section`. The
+  pods' moods (their lamps and nods) are not shown.
 - `grid` and `place` are ours, as `points` is: GT3's records have no field for
   them. GT3 draws a race's opponents from its pool at random, lines them up by
   weight per power (the best on pole) and starts you last. `grid = listed`
@@ -1714,6 +1729,28 @@ opponents = r34_gtr_v_99   ; a lineup of its own (single races only)
 - The race codes are `X<mod>_<name>_0001`... (a championship `..._0500`, its rounds
   `..._0501`...), so two mods can't clash. Renaming the file or the mod folder
   starts its results over.
+
+### Cars in the disc's races
+
+A file in `events/` with `[join1]`, `[join2]` ... and no `[event]` adds cars to the disc's own GT Mode races:
+
+```ini
+[join1]
+races = Gff_h, Gturbo_n       ; race codes, by how they start (Gff_h: the professional FF Challenge)
+cars = my_hatch_02, tune:fast ; join the opponents drawn there (car labels, disc variants, tunes)
+allow = my_other_car_01       ; may enter races with a list of cars (as the cars of `cars` may)
+
+[tune:fast]                   ; as an event's tunes
+car = my_hatch_02
+parts = tbk_1, sus_semi_racing, tir_sports
+
+[prize1]
+races = Gff_h                 ; prize sets, by how their names start
+also = my_hatch_02            ; each given once beside the disc's prize; a save that has won it gets it at the next win
+cars = my_other_car_01        ; or: in place of the disc's prize cars (up to 4: the roulette)
+```
+
+A race's pool holds 32 cars; the ones past that are left out with a warning. `gt3tool db` lists the race codes.
 
 ## Paint colours
 

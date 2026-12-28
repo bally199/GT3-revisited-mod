@@ -10,6 +10,8 @@
 
 #include "game/data/car_database.h"
 #include "game/data/car_export.h"
+#include "disc/core_image.h"
+#include "sim/exact/program_data.h"
 #include "vfs/vfs.h"
 
 #include <cstdio>
@@ -37,6 +39,14 @@ int cmd_car_export(Disc& disc, const Args& a) {
             std::fprintf(stderr, "unknown option %s\n", a[i].c_str());
             return 1;
         }
+    }
+    try { // the disc program's stepless gearbox rates (Gran Turismo Concept's)
+        using P = sim::exact::ProgramData;
+        const P p = P::load(CoreImage::decode(*disc.volume().read_program()));
+        if (p.has(P::Table::Stepless))
+            for (size_t i = 0; i < 4; ++i) opt.stepless[i] = p.b(P::Table::Stepless, i < 2 ? u32(i) : u32(0xA + i));
+    } catch (const std::exception& e) {
+        std::fprintf(stderr, "the disc's program: %s\n", e.what());
     }
     std::vector<std::string> labels;
     if (a[0] == "all") {

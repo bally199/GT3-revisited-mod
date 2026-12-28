@@ -262,7 +262,10 @@ std::optional<CarExport> export_car(const CarDatabase& db, const CarDatabase::Re
         CarRecordFile::Record rec;
         rec.table = TableId(t);
         rec.label = nl;
-        rec.bytes.assign(r.begin(), r.begin() + std::ptrdiff_t(std::min<size_t>(r.size(), kGt3RecordSize[size_t(t)])));
+        // A stepless or automatic gearbox keeps its whole record: its kind is past GT3's bytes, where GT3 Revisited reads it.
+        const bool special_box = t == int(TableId::Gear) && r.size() >= 0x38 && r[0x30];
+        rec.bytes.assign(r.begin(), r.begin() + std::ptrdiff_t(std::min<size_t>(r.size(), special_box ? 0x38 : kGt3RecordSize[size_t(t)])));
+        if (special_box) std::copy(options.stepless.begin(), options.stepless.end(), rec.bytes.begin() + 0x34);
         put64(rec.bytes, 0, db::id_hash(nl));
         put64(rec.bytes, 8, new_code);
         for (auto [off, uni] : record_text_fields(TableId(t)))
@@ -321,10 +324,13 @@ std::optional<CarExport> export_car(const CarDatabase& db, const CarDatabase::Re
         std::set<u64> stock; // the car's stock parts, under their new ids
         for (u64 id : car->parts)
             if (auto it = remap.find(id); it != remap.end()) stock.insert(it->second);
+        const ByteSpan* box = db.record(TableId::Gear, car->parts[18]);
+        const bool stepless_car = box && box->size() > 0x30 && (*box)[0x30] == 1;
         // Differentials and the propeller shaft belong to a drive layout.
         const bool same_drive = facts_of(db, *car).drive == facts_of(db, *tmpl).drive;
         for (int t = 0; t <= 29; ++t) {
             if (!shop_table(t) || sold(t) || (!same_drive && (t == 16 || t == 21))) continue;
+            if (t == int(TableId::Gear) && stepless_car) continue; // (a gearbox without gears has no closer ratios to sell)
             for (const auto& [tt, r] : theirs) {
                 if (tt != t || !stage_of(r) || std::count(tmpl->parts.begin(), tmpl->parts.end(), rd64(r, 0))) continue;
                 if (tire_table(t) && stage_of(r) > 9 && stage_of(r) != 12) continue; // (not a shop tyre: race and arcade compounds)
@@ -383,7 +389,7 @@ std::optional<CarExport> export_car(const CarDatabase& db, const CarDatabase::Re
     if (auto dt = db.drivetrain(car->parts[13]); dt && dt->drive_type > 4)
         out.notes.push_back("its drive layout " + std::to_string(dt->drive_type) + " is not one of GT3's: GT3's rules race it as their own");
     if (const ByteSpan* ge = db.record(TableId::Gear, car->parts[18]); ge && ge->size() > 0x30 && (*ge)[0x30])
-        out.notes.push_back("its gearbox is a stepless or automatic one on its disc; GT3's rules shift it as a manual one");
+        out.notes.push_back((*ge)[0x30] == 1 ? "its gearbox is a stepless one" : "its gearbox is an automatic one; a gearbox from the tune shop makes it a manual");
 
     // The files.
     host_make_dir(mod_dir);

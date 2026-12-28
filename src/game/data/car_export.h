@@ -22,6 +22,7 @@
 
 #include "game/data/car_database.h"
 
+#include <array>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -49,6 +50,9 @@ struct ExportOptions {
     // Auto: on Gran Turismo Concept discs only, so a GT3 car moved between GT3 releases (and GT3's own
     // cars without a shop, the F1 cars among them) stays as GT3 made it.
     enum class Shop : u8 { Auto, Fill, Keep } shop = Shop::Auto;
+    // The disc program's stepless gearbox rates (ProgramData's Stepless bytes 0, 1, 0xC, 0xD; stepless_rates), kept in the gear
+    // record of a car with such a gearbox (+0x34 .. +0x37, unused there) for GT3's rules; 0: none known.
+    std::array<u8, 4> stepless{};
 };
 
 // The label suffix of a disc's exports, from its disc key (Vfs::disc_key): lower-case letters and

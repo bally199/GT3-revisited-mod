@@ -405,7 +405,8 @@ void axle_step(Car& c, const Awd3& k, const Stepless& sl, const Hybrid& h) {
         case 7: mark(0, 4), mark(1, 4), mark(2, 8), mark(3, 8); break;
         default: break;
         }
-        const F t = engine_torque(c, c.throttle);
+        // (ours: an exported Concept car's gearbox, through its ratio word as under its own rules)
+        const F t = stepless(d) ? stepless_torque(c, c.box) : engine_torque(c, c.throttle);
         if (c.clutch == 1) tc = t;
         else {
             if (c.clutch == 3) tc = d.shift_clutch_torque;
@@ -422,7 +423,8 @@ void axle_step(Car& c, const Awd3& k, const Stepless& sl, const Hybrid& h) {
     F q{}; // the front axle's torque (L4-7)
     const F ff = c.t[0].torque + c.t[1].torque;
     const F fr = c.t[2].torque + c.t[3].torque;
-    const F tg = tc * d.ratio[c.gear];
+    const size_t g = d.kind == 2 && !(c.gear < 2) ? 1 : c.gear; // (kind 0 for GT3's own cars)
+    const F tg = tc * d.ratio[g];
     int mode = 0; // 1 centre coupling, 2 the L3 coupling, 3 centre clutch locked
     switch (d.layout) {
     case 2: mode = 1; break;
@@ -447,9 +449,9 @@ void axle_step(Car& c, const Awd3& k, const Stepless& sl, const Hybrid& h) {
                 qa = kFull;
                 F st = c.steer_cmd;
                 if (st < F()) st = -st;
-                F g = kOne - st * d.awd_k;
-                if (g < F()) g = F();
-                if (g < F::raw(0x3F7D70A4)) qa = g;
+                F gn = kOne - st * d.awd_k;
+                if (gn < F()) gn = F();
+                if (gn < F::raw(0x3F7D70A4)) qa = gn;
             }
             if (!(qa == kFull)) qa = (qa * tg) * kHalf;
         } else qa = d.awd_k * tg;
@@ -479,9 +481,10 @@ void axle_step(Car& c, const Awd3& k, const Stepless& sl, const Hybrid& h) {
     }
     F jref{}; // the engine's inertia reflected to the axle, while locked
     if (c.clutch == 1) {
-        jref = d.engine_inertia * d.ratio[c.gear];
+        jref = d.engine_inertia * d.ratio[g];
         if (c.gear == 0) jref = -jref;
     }
+    if (stepless(d)) jref = jref * c.later.ratio;
     const auto brakes = [&](size_t a) { return c.t[2 * a].brake_torque + c.t[2 * a + 1].brake_torque; };
     if (mode == 3 || mode == 2) {
         const F j = (d.axle_inertia[0] + d.axle_inertia[1]) + jref;

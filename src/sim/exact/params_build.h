@@ -92,6 +92,8 @@ struct ConvertInputs {
     // t1: the entry's 0x20-byte block at entry + 0x2104 (null = zeros); the top-speed walk scales the engine torque by its +4 /
     // +8 words against the limits of 0x2D2B00 (an engine-condition state, by its use).
     std::array<u32, 8> condition{};
+    // Ours: the spec's gearbox kind (+0xE1) counts under GT3's rules too: build_spec's, an exported Concept car's.
+    bool gear_kind = false;
     // Physics globals: the air density 0x352920 and the tarmac rolling-resistance curve 0x2D2CE0 (n, x 0x2D2CA0, y 0x2D2CC0) and
     // scale 0x2D2CF0, as the program last left them. The race's initialisation recomputes them before it builds the cars
     // (0x1F3628 -> virtual 21 -> 0x1DAE70 / 0x1DB020), so in a race they are what physics_globals() gives.

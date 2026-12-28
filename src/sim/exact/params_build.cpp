@@ -390,7 +390,7 @@ void driveline(Ctx& c, u32 Dv, u32 E) {
     // 0x1E1C10 would generate the gear words here (0x1E28A8) when spec 0xCA is set; the spec builder always leaves it 0.
     const u8 gears = s.b(0xC8);
     p.set8(Dv + 2, gears);
-    if (later) {
+    if (later || (c.in.gear_kind && s.b(0xE1) != 0)) { // (ours: an exported Concept car's gearbox under GT3's rules)
         // the gearbox kind (spec +0xE1): kind 3 has one gear, kind 1 needs two; at most 7 gears
         const u8 kind = s.b(0xE1);
         p.set8(Dv + 0x12, kind);
@@ -443,7 +443,7 @@ void driveline(Ctx& c, u32 Dv, u32 E) {
     for (u32 g = 0; g <= p.b(Dv + 2); ++g)
         p.set(Dv + 0x5C + 4 * g, p.f(Dv + 0x3C + 4 * g) / p.f(Dv + 0x7C + 4 * u32(p.b(Dv + 3))));
     // (the later builds' gearbox kinds 1 and 2, without steps: the launch speed is the idle speed)
-    const bool stepless = later && (p.b(Dv + 0x12) == 1 || p.b(Dv + 0x12) == 2);
+    const bool stepless = (later || c.in.gear_kind) && (p.b(Dv + 0x12) == 1 || p.b(Dv + 0x12) == 2);
     if (stepless) p.set16(Dv + 0x2C, idle);
     else if (s32(p.h(Dv + 0x2C)) - 500 < s32(idle)) p.set16(Dv + 0x2C, s32(idle) + 500);
     for (u32 g = 1; g < p.b(Dv + 2); ++g) {
@@ -670,7 +670,7 @@ void top_speed(Ctx& c) {
     const s32 step = kmh / 500 + 1;
     s32 gear = 1;
     const Program conv = c.in.data->behaviour().rule(Rule::ParamsBuild);
-    const bool cvt1 = !gt3_program(conv) && p.b(Dv + 0x12) == 1;
+    const bool cvt1 = (!gt3_program(conv) || c.in.gear_kind) && p.b(Dv + 0x12) == 1;
     auto rx = [&](s32 i) { return c.in.roll_x[size_t(i)]; };
     auto ry = [&](s32 i) { return c.in.roll_y[size_t(i)]; };
     for (s32 k = 0; k < kmh; k += step) {
@@ -741,7 +741,7 @@ void top_speed_start(Ctx& c) {
     p.set(0xE34, p.f(0x48) / brake);
     // (Rule::ParamsBuild, the later builds: a stepless gearbox of kind 1 holds the engine at its peak power's speed, at
     // most 500 rpm below the up-shift speed: the down-shift word)
-    if (!gt3_program(c.in.data->behaviour().rule(Rule::ParamsBuild)) && p.b(0x1F8 + 0x12) == 1) {
+    if ((!gt3_program(c.in.data->behaviour().rule(Rule::ParamsBuild)) || c.in.gear_kind) && p.b(0x1F8 + 0x12) == 1) {
         const s32 peak = u16(engine_peak_of(c).power_rpm), cap = s32(p.h(0x1F8 + 0x2E)) - 500;
         p.set16(0x1F8 + 0x30, cap < peak ? cap : peak);
     }
@@ -1028,6 +1028,7 @@ ParamImage race_params(const data::CarDatabase& db, const ProgramData& d, Equipm
     in.data = &d;
     in.physics_globals();
     ParamImage p{};
+    in.gear_kind = spec[0xE1] != 0;
     convert_params(spec, in, p);
     return p;
 }
@@ -1082,6 +1083,7 @@ Showroom showroom_build(const data::CarDatabase& db, const ProgramData& d, Equip
     in.rules = kShowroomRules;
     in.condition = condition;
     in.physics_globals();
+    in.gear_kind = s.spec[0xE1] != 0;
     convert_params(s.spec, in, s.p);
     s.peak = engine_peak(s.p, in);
     // (Rule::Layout: the later builds' showroom, Concept 2001 Tokyo 0x1D42F0 through 0x1DB098, adds a layout 7 car's (AWD

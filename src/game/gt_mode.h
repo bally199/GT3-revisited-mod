@@ -54,6 +54,10 @@ struct PrizeCar {
 struct PrizeSet {
     std::string name;    // "Gsunday_e_0000", "Galtezza_n_0500", "Erome2h_n_0001", "L0B0000", ...
     std::vector<PrizeCar> cars;
+    // Ours: a mod's extra prize beside the disc's of the same name ([prize<N>] also): given once, remembered under its own
+    // key, so a save that has the disc's prize already still gets it at the next win.
+    std::string extra;
+    std::string key() const { return extra.empty() ? name : name + "+" + extra; }
 };
 
 class GtData {

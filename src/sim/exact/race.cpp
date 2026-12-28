@@ -137,7 +137,14 @@ ExactRace::ExactRace(const RaceSetup& s) {
     // 0x1F35B8: with records off or locked (race info + 0x6C / + 0x7C; the quick menus' races) the race has no laps and no
     // time limit (+0x38), so no lap or clock ends it.
     if (s.replay || s.locked) cfg_[1] = 0, cfg_[0x38] = cfg_[0x39] = 0;
-    const Behaviour how = d.behaviour();
+    Behaviour how = d.behaviour();
+    // Ours: a mod event's pod race in Gran Turismo 3 runs the later builds' rule: the routines that stop the cars, judge the
+    // stops and let the car down on its wheels (its moods need the Concept program's tables: none). The record keeps the
+    // disc's behaviour; the configuration block, which it holds too, brings the rule back in a replay.
+    const bool own_stops = gt3_program(how.rule(Rule::StopZone)) && has_stops(cfg_);
+    if (own_stops)
+        for (Rule r : {Rule::StopZone, Rule::PodRule, Rule::PodLine, Rule::PodStop, Rule::PodSpring, Rule::AiBraking, Rule::AiDecide})
+            how.variant[size_t(r)] = u8(Program::ConceptGenevaAsia);
     const bool band_on = rubber_band_answer(kind_, cfg_, s.battle_catchup, how.rule(Rule::CatchupAnswer));
     const bool wear_on = wear_answer(kind_, cfg_, category_, s.battle_wear, how.rule(Rule::WearAnswer));
     race_ = race_inputs(d, kind_, cfg_, wear_on, category_);
@@ -178,7 +185,8 @@ ExactRace::ExactRace(const RaceSetup& s) {
     pit_in_.lap = course_->query->lap_length();
     f.moods = race_.later.moods;
     // The later builds' stop zone (their initialisation, later 0x1EE280: the pod race's, test kind 5).
-    flow_.zone = stop_zone_setup(d, how, cfg_[2], pit_in_.lap, int(n));
+    flow_.zone = own_stops ? stop_zone_setup(how, cfg_[2], stops_start(cfg_), stops_length(cfg_), pit_in_.lap, int(n))
+                           : stop_zone_setup(d, how, cfg_[2], pit_in_.lap, int(n));
     pit_in_.pit_lines = course_->ai.pit_lines;
     pit_in_.service_always = kind_ == Conductor::FreePractice; // virtual 42
     pit_in_.wear = race_.prep.wear;
@@ -210,7 +218,9 @@ ExactRace::ExactRace(const RaceSetup& s) {
     cars_.resize(n);
     for (size_t i = 0; i < n; ++i) {
         cars_[i].behaviour = how, cars_[i].ev = electric_drive(s.db, s.entries[i].eq);
+        cars_[i].box = exported_gearbox(s.db, s.entries[i].eq);
         load_image(cars_[i], sr.records[i].data()), cars_[i].later = sr.later[i];
+        if (own_stops) cars_[i].p.special = 1; // (every car of the race sits, whatever its model)
     }
     order_ = sr.order;
     // The rest of virtual 22: the proximity matrices cleared (0x1EBED8 / 0x1EBBA0), the gap matrices (0x1ED410, 0x1ED458),

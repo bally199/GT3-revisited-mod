@@ -2,6 +2,7 @@
 // Event creator exports (vfs/mod_archive.h write_zip). Synthetic tests run everywhere; the disc tests
 // need $GT3R_DISC (NTSC-U).
 
+#include "sim/exact/start.h"
 #include "test_framework.h"
 
 #include "base/file.h"
@@ -17,12 +18,15 @@
 #include "game/gt_parts.h"
 #include "race/exact_setup.h"
 #include "sim/exact/params_build.h"
+#include "sim/exact/race_inputs.h"
 #include "race/pool_draw.h"
 #include "race/results.h"
 #include "menu/flow/menu_set.h"
 #include "vfs/mod_archive.h"
 #include "vfs/vfs.h"
 
+#include <fstream>
+#include <cmath>
 #include <algorithm>
 #include <cstdio>
 #include <filesystem>
@@ -552,6 +556,84 @@ TEST(mod_event_disc_tunes_pools) {
         CHECK(std::any_of(sprint->def.field.begin(), sprint->def.field.end(), [&](const data::ModEventCar& c) { return c.label == d; }));
     // The tuned car races as built: its spec is the variant's.
     CHECK(race::exact_equipment(db, {"Xmy_events_sprint_hot_vitz"}).has_value());
+}
+
+// Cars joining the disc's own races and prizes ([join<N>], [prize<N>]).
+TEST(mod_event_disc_join) {
+    Disc* disc = test_disc();
+    if (!disc) SKIP("needs GT3R_DISC");
+    EventWorld w = event_world(*disc);
+    CHECK(w.error.empty());
+    const std::string path = (std::filesystem::temp_directory_path() / "gt3r_join_test.ini").string();
+    std::ofstream(path) << "[join1]\nraces = Gff_h\ncars = mini_cooper_13i_00, tune:hot, no_such_car\n[join2]\nraces = Gevolution_e\n"
+                           "allow = r34_gtr_v_99\n[tune:hot]\ncar = vitz_euro_00\nparts = sus_semi_racing\n"
+                           "[prize1]\nraces = Gff_h\nalso = gt40_66\n";
+    data::CarDatabase& db = w.data->db;
+    const size_t before = db.event("Gff_h_0001")->entries.size(), other = db.event("Gff_n_0001")->entries.size();
+    data::load_mod_event_files(db, {path}, "t");
+    std::remove(path.c_str());
+    const std::vector<std::string>& pool = db.event("Gff_h_0001")->entries;
+    CHECK(pool.size() == before + 2 && pool[before] == "mini_cooper_13i_00" && pool[before + 1] == "Jt_gt3r_join_test_hot");
+    CHECK(db.event("Gff_n_0001")->entries.size() == other); // (another league's)
+    CHECK(db.variant("Jt_gt3r_join_test_hot") != nullptr);
+    bool allowed = false;
+    for (const data::Regulation& g : db.regulations())
+        if (g.label == db.event("Gevolution_e_0001")->regulation) allowed = std::count(g.cars.begin(), g.cars.end(), "r34_gtr_v_99") == 1;
+    CHECK(allowed);
+    CHECK(db.mod_prizes().size() == 1 && db.mod_prizes()[0].also && db.mod_prizes()[0].cars == std::vector<std::string>{"gt40_66"});
+    CHECK(std::any_of(db.mod_car_warnings().begin(), db.mod_car_warnings().end(), [](const std::string& s) { return s.find("no_such_car") != std::string::npos; }));
+}
+
+// An exported Concept car's gear record keeps its gearbox kind past GT3's bytes, other tables' records their size.
+TEST(mod_event_disc_gear_record) {
+    Disc* disc = test_disc();
+    if (!disc) SKIP("needs GT3R_DISC");
+    EventWorld w = event_world(*disc);
+    data::CarDatabase& db = w.data->db;
+    const u64 id = db.car("r34_gtr_v_99")->parts[18];
+    const ByteSpan* r = db.record(data::TableId::Gear, id);
+    CHECK(r && r->size() == 48);
+    if (!r) return;
+    sim::exact::Equipment eq;
+    eq.part[size_t(data::TableId::Gear)] = id;
+    CHECK(sim::exact::exported_gearbox(&db, eq).up.bits == 0);
+    Bytes b(r->begin(), r->end());
+    b.resize(0x38, 0);
+    b[0x30] = 2, b[0x36] = 150, b[0x37] = 100;
+    db.put_record(data::TableId::Gear, b);
+    CHECK(db.record(data::TableId::Gear, id)->size() == 0x38);
+    const sim::exact::Stepless k = sim::exact::exported_gearbox(&db, eq);
+    CHECK(std::fabs(k.down.host() - 1.5f) < 1e-4f && std::fabs(k.up.host() - 1.0f) < 1e-4f);
+}
+
+// A race's stop area (stops =, Gran Turismo Concept's pod race rule): read, written back, and in the event's record past the
+// game's own size, from where the race configuration takes it.
+TEST(mod_event_disc_stops) {
+    std::vector<std::string> warnings;
+    const std::string text = "[event]\ntitle = Stop and sit\n[field]\nopponents = r34_gtr_v_99\n"
+                             "[race1]\ncourse = midfield\nlaps = 3\ncars = 5\nstops = 608, 33\n"
+                             "[race2]\ncourse = midfield\nstops = 0, 33\n[race3]\ncourse = midfield\nstops = 608\n";
+    const std::optional<data::ModEventDef> d = data::parse_mod_event(text, "stops", nullptr, &warnings);
+    CHECK(d && d->races.size() == 3);
+    if (!d) return;
+    CHECK(d->races[0].stop_start == 608 && d->races[0].stop_length == 33);
+    CHECK(d->races[1].stop_length == 0 && d->races[2].stop_length == 0 && warnings.size() == 2);
+    CHECK(data::format_mod_event(*d).find("stops = 608, 33") != std::string::npos);
+    Disc* disc = test_disc();
+    if (!disc) SKIP("needs GT3R_DISC");
+    EventWorld w = event_world(*disc);
+    data::ModEventDef def = *d;
+    def.id = "stops", def.mod = "my_events";
+    std::string err;
+    CHECK(data::add_mod_event(w.data->db, def, &err));
+    w.data->db.rebuild();
+    const data::Event* one = w.data->db.event("Xmy_events_stops_0001");
+    const data::Event* two = w.data->db.event("Xmy_events_stops_0002");
+    CHECK(one && two);
+    if (!one || !two) return;
+    const sim::exact::RaceConfig c = sim::exact::race_config(one->bytes), none = sim::exact::race_config(two->bytes);
+    CHECK(sim::exact::has_stops(c) && sim::exact::stops_start(c) == 608 && sim::exact::stops_length(c) == 33);
+    CHECK(!sim::exact::has_stops(none) && none[2] == 0);
 }
 
 // More opponents than the pool has (issue 417): a one-make race from a pool of one car. GT3's draw repeats its cars once
