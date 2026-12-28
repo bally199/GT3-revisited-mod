@@ -352,6 +352,7 @@ struct ModCar {
     bool for_sale = true;
     std::string description;
     std::string picture, thumb, logo;
+    std::optional<int> logo_x, logo_y; // the logo's place on the page (ModCarDef); unset: the page's first car's
     // Arcade mode: class tag ("CLASS_C".."CLASS_S", "CLASS_DIRT"; empty = not offered),
     // the class race variant (0 / 1, added to the race code's last character) and the
     // unlock level.

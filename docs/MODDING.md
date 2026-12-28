@@ -609,6 +609,8 @@ description = ...              ; the dealer page's scrolling text
 picture = images/my_car.png    ; 640x448 dealer picture (a car on a dark backdrop, like GT3's)
 thumb = images/my_car_thumb.png ; 51x27 strip button (also the arcade car picker's icon)
 logo = images/my_car_logo.png  ; 256x80 name artwork (default: the name in the menu font)
+logo_x = 20                    ; where it stands on the 640x448 page, from the lower left corner (GT3 uses 20, 197, 340
+logo_y = 144                   ; and 364 across, 144 and 340 up; default: where the page's first car has it)
 
 [arcade]                       ; arcade mode (all optional)
 class = auto                   ; auto (by power-to-weight, as GT3 ranks garage cars), c, b, a, s, dirt or none

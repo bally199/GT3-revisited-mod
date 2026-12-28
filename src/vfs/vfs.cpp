@@ -351,6 +351,13 @@ bool Vfs::exists(const std::string& path) const {
     return overrides_.count(p) || rims_.count(p) || recipes_.count(p) || (base_ && base_->find(p));
 }
 
+bool Vfs::has_course_file(const std::string& path) const {
+    const std::string p = normalize_vfs_path(path);
+    if (overrides_.count(p) || recipes_.count(p)) return true;
+    const auto* e = base_ ? base_->find(p) : nullptr;
+    return e && e->size >= 0x40000;
+}
+
 std::optional<Bytes> Vfs::read(const std::string& path) const {
     std::string p = normalize_vfs_path(path);
     if (p == kModCarsList) { // "<mod id>\t<host path>" per line, mods in ascending priority
@@ -539,10 +546,10 @@ Bytes build_mod_course_recipe(const IniDocument& ini, const std::string& label, 
 
 std::string course_file_path(const Vfs& vfs, std::string_view label) {
     std::string own = vfs.region().course_path(label, vfs.language());
-    if (vfs.exists(own)) return own;
+    if (vfs.has_course_file(own)) return own;
     for (const char* dir : kCourseDirs) {
         std::string p = dir + std::string(label);
-        if (vfs.exists(p)) return p;
+        if (vfs.has_course_file(p)) return p;
     }
     return {};
 }

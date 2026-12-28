@@ -119,6 +119,9 @@ public:
                             std::vector<std::pair<std::string, std::string>> pictures);
 
     bool exists(const std::string& path) const;
+    // exists() for a course file, less the disc's stubs: European GT3 and the Concept discs keep `tahitiroad`, 91,008 bytes
+    // of a dropped course's data sections without a road or a scenery (docs/formats/course.md); a course has megabytes.
+    bool has_course_file(const std::string& path) const;
     std::optional<Bytes> read(const std::string& path) const;
 
     // Random-access stream over a file, for large assets (movies, music) that

@@ -370,7 +370,9 @@ void add_car_slot(MenuScene& scene, Page& pg, const Slot& t, const data::ModCar&
             if (e.text) set_text(e, m.description);
             else if (e.image) {
                 int img = add_picture(scene, m.logo);
-                if (img >= 0) set_picture(e, img);
+                if (m.logo_x) e.x = float(*m.logo_x);
+                if (m.logo_y) e.y = float(*m.logo_y);
+                if (img >= 0) set_picture(e, img), e.w = 256, e.h = 80; // (the page's own first logo may be wider)
                 else set_name_text(e, name);
             }
         }

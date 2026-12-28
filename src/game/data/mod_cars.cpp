@@ -436,6 +436,8 @@ std::optional<ModCarDef> parse_mod_car(std::string_view text, std::string* error
                 else if (key == "picture") d.picture = v;
                 else if (key == "thumb") d.thumb = v;
                 else if (key == "logo") d.logo = v;
+                else if (key == "logo_x") d.logo_x = std::atoi(v.c_str());
+                else if (key == "logo_y") d.logo_y = std::atoi(v.c_str());
                 else if (key == "picture_paint") {} // for the mod's own picture tools
                 else known = false;
             } else if (sn == "arcade") {
@@ -757,6 +759,7 @@ bool add_exported_car(CarDatabase& db, const ModCarDef& def, std::string* error,
     m.picture = mod_path(def.file, def.picture);
     m.thumb = mod_path(def.file, def.thumb);
     m.logo = mod_path(def.file, def.logo);
+    m.logo_x = def.logo_x, m.logo_y = def.logo_y;
     db.add_mod_car(std::move(m), {def.tire, def.tire_front, def.tire_rear});
     return true;
 }
@@ -1175,6 +1178,7 @@ bool add_mod_car(CarDatabase& db, const ModCarDef& def, std::string* error, cons
     m.picture = mod_path(def.file, def.picture);
     m.thumb = mod_path(def.file, def.thumb);
     m.logo = mod_path(def.file, def.logo);
+    m.logo_x = def.logo_x, m.logo_y = def.logo_y;
     if (def.electric) {
         // Regen: lift-off deceleration regen_g (default 0.2 g, typical one-pedal driving) turned
         // into motor torque through the driven tyre and the reduction; power-limited at speed.

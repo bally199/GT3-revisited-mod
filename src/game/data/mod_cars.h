@@ -103,6 +103,7 @@ struct ModCarDef {
     // (paths relative to the mod folder): picture (640x448), thumb (51x27), logo (256x80)
     bool for_sale = true;
     std::string description, picture, thumb, logo;
+    std::optional<int> logo_x, logo_y; // where the logo's lower left corner stands on the 640x448 page, from its lower left
 
     // [arcade] class: "auto" (by power-to-weight, as the game ranks garage cars), c, b, a,
     // s, dirt or none (not offered); race_variant: the class's harder (0) or easier (1)
