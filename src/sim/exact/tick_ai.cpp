@@ -54,6 +54,20 @@ const F kStartLookLong = F::raw(0x43480000), kStartMsLong = F::raw(0x459C4000);
 
 void ai_steer(Car& c, F target) { slew(c.ai.steer, target, c.ai.steer_rate * c.dt); }
 
+bool back_away(Car& c, bool started) {
+    const s32 second = s32((kOne / c.dt).host() + 0.5f);
+    if (c.stuck.back) {
+        --c.stuck.back;
+        return true;
+    }
+    const float v = c.speed.host();
+    const bool held = started && c.control != 0 && c.driver_kind == 0 && !c.ai.reverse && c.ai.throttle.host() >= 0.5f && v < 0.5f && v > -0.5f;
+    c.stuck.held = held ? u16(c.stuck.held + 1) : u16(0);
+    if (c.stuck.held < 3 * second) return false;
+    c.stuck.held = 0, c.stuck.back = u16(second + second / 4);
+    return true;
+}
+
 void ai_park(Car& c) {
     ai_begin(c);
     ai_steer(c, kZero);
@@ -200,6 +214,7 @@ void ai_decide(Car& c, const AiInputs& in, AiPlan& plan) {
     F nsin = -ee::sin(c.heading), cosh = ee::cos(c.heading);
 
     // The look-ahead and the aim point (blended with the old line's after a change), the heading error.
+    if (in.back_away) d.state = 1; // (ours)
     F look;
     if (c.driver_kind == 3) look = kLookStop;
     else if (c.driver_kind == 4 && d.pit_limit != 0) look = kLookLeave;
@@ -246,6 +261,7 @@ void ai_decide(Car& c, const AiInputs& in, AiPlan& plan) {
         if (kZero <= v) theta = k.theta_rev;
         else if (k.theta_speed < v) theta = k.theta_base - v * k.theta_slope / k.theta_span;
     }
+    if (in.back_away) theta = -kOne; // (whichever way it points)
     if (aeps < theta || st == 2) {
         if (k.back < v) drive = 1;
         else brake = true;

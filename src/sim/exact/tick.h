@@ -243,6 +243,7 @@ struct AiInputs {
     u8 course_category = 0; // the course category byte (0x1F2F90: 2 dirt, where the wanted slip angle is not clamped)
     u8 start_speed = 0;     // the race-rule block's byte 0 (conductor + 0xE340), the start speed: 2002 Tokyo-Geneva's long
                             // start look-ahead is for a standing or slow start only
+    bool back_away = false;     // ours: RaceSetup::free_stuck, the car backs away now
     bool field_traffic = false; // ours: RaceSetup::field_traffic in a field bigger than six (AiRoom)
     AiRoom room;
 };
@@ -265,6 +266,9 @@ void ai_traffic(Car& c, AiPlan& plan);
 AiRoom ai_room(std::span<const Car> cars, size_t i, const AiCourse& k);
 // Not GT3's: as much of `shift` as keeps the car on the road at its aim (x, y) from it, `look` ahead on its line.
 F ai_road_shift(const Car& c, const AiCourse& k, const CourseQuery& course, F x, F y, F look, F shift);
+// Not GT3's (RaceSetup::free_stuck): one step of car `c`'s count of standing still with the throttle down, once the race has
+// `started`; true while it is to back away.
+bool back_away(Car& c, bool started);
 // 0x1F7AE0: the AI's decision: the aim point and heading error, the recovery state, steering, throttle and brake by mode,
 // traffic, the steering saturation's cut [ai §3, §5-§7].
 void ai_decide(Car& c, const AiInputs& in, AiPlan& plan);

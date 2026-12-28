@@ -507,6 +507,11 @@ struct Car {
         u8 on = 0;     // the frame had a clutch pedal
         F engage;      // 1 the pedal up (the clutch engaged) .. 0 pressed home (open)
     } pedal;
+    // Ours too (RaceSetup::free_stuck): the steps a computer's car has pushed against something without moving, and the
+    // steps it still has to back away.
+    struct Stuck {
+        u16 held = 0, back = 0;
+    } stuck;
 };
 
 // The conductor's per-pair state the proximity phase writes (conductor + 0xB7B4 / + 0xB8B4), [car][other car].

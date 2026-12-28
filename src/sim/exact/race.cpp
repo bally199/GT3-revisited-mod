@@ -122,6 +122,7 @@ ExactRace::ExactRace(const RaceSetup& s) {
     if (n == 0 || n > kMaxCars) throw std::runtime_error("ExactRace: a race has 1 to 32 cars");
     course_ = s.course;
     passing_ = s.passing_lines && course_->passing;
+    free_stuck_ = s.free_stuck;
     data_ = std::make_shared<const ProgramData>(*s.data);
     const ProgramData& d = *data_;
     kind_ = s.kind, category_ = s.course_category, effects_ = s.effects, flow_byte_ = s.config, ghost_switch_ = s.ghost_switch;
@@ -595,6 +596,7 @@ void ExactRace::run(std::span<const PadFrame> pads, int mode) {
             k.ai.hit_x = 0, k.ai.hit_front = b.front, k.ai.hit_rear = b.rear;
             k.ai.course_category = category_;
             k.ai.start_speed = cfg_[0];
+            if (free_stuck_) k.ai.back_away = back_away(cars_[i], flow_.clock > 9000); // (3 s)
             if (field_traffic_) k.ai.field_traffic = true, k.ai.room = ai_room(cars_, i, ai());
             k.mark_flagged = pits;
             k.box_heading = pit_box_heading(ai(), c.pit_box);

@@ -48,7 +48,7 @@ struct RaceRecord {
     // (RaceSetup::made_grid). 8: the made grid of today's races (MadeGrid::On). 9: frames with the clutch pedal (ours,
     // PadFrame::clutch), in the pads and in the recorders' recordings. 10: the point-to-point section (ours,
     // RaceSetup::section). 11: RaceSetup::field_traffic (bit 0 of its byte) and the made passing lines (bit 1; ours,
-    // RaceSetup::passing_lines). 12 adds offline event rules only to records that use them.
+    // RaceSetup::passing_lines; bit 2: RaceSetup::free_stuck). 12 adds offline event rules only to records that use them.
     static constexpr u32 kVersion = 11;
     static constexpr u32 kEventVersion = 12;
     gt3r::rules::Options behavior;
@@ -80,6 +80,7 @@ struct RaceRecord {
     bool section = false;               // (version 10) RaceSetup::section
     float section_start = 0, section_finish = 0;
     bool passing_lines = false;         // (version 11) RaceSetup::passing_lines
+    bool free_stuck = false;            // (version 11) RaceSetup::free_stuck
     std::vector<StartEntry> entries;
     // The solo modes' recorders at the run's start (RaceSetup::recorders, version 3: the free run's best lap and ghost carried
     // from the runs before, a whole-run ghost's recording), the ghost car (RaceSetup::ghost_car) and whether its frames are the

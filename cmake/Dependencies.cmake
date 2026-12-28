@@ -20,6 +20,9 @@ list(TRANSFORM _lua_sources PREPEND "${lua_SOURCE_DIR}/src/")
 add_library(gt3r_lua STATIC ${_lua_sources})
 set_target_properties(gt3r_lua PROPERTIES POSITION_INDEPENDENT_CODE ON)
 target_include_directories(gt3r_lua SYSTEM PUBLIC "${lua_SOURCE_DIR}/src")
+if(CMAKE_SYSTEM_NAME STREQUAL "NintendoSwitch" OR GT3R_SWITCH) # newlib's limits.h has them for C only
+  target_compile_definitions(gt3r_lua INTERFACE "$<$<COMPILE_LANGUAGE:CXX>:LLONG_MAX=__LONG_LONG_MAX__;LLONG_MIN=(-__LONG_LONG_MAX__-1)>")
+endif()
 
 # --- zstd: suspend-checkpoint compression (and libchdr CD images) ----------
 # Build the full upstream static library before libchdr. libchdr vendors only

@@ -349,6 +349,7 @@ public:
         // (Never GT3's own races; nor online, where every machine runs the race alike, those of other versions too.)
         rs.passing_lines = (made || db.mod_course(opts_.course)) && opts_.passing_lines && opts_.kind != ex::Conductor::BattleMP;
         if (rs.passing_lines && course_->passing) LOG_INFO("Race (exact): %s has no passing lines: made beside its racing line", opts_.course.c_str());
+        rs.free_stuck = (made || db.mod_course(opts_.course)) && opts_.kind != ex::Conductor::BattleMP;
         rs.field_traffic = cfg_.made_grid && opts_.kind != ex::Conductor::BattleMP; // (never online, on any disc)
         rs.section = opts_.section && opts_.kind == ex::Conductor::SinglePlayer;
         rs.section_start = opts_.section_start, rs.section_finish = opts_.section_finish;

@@ -15,6 +15,7 @@
 #include "race/hud.h"
 #include "race/results.h"
 #include "sim/exact/ai_setup.h"
+#include "sim/exact/tick.h"
 #include "sim/course_collision.h"
 #include "sim/exact/race.h"
 #include "sim/exact/race_record.h"
@@ -688,5 +689,23 @@ TEST(big_field_made_passing_lines) {
     r.entries.resize(2);
     r.pads.resize(2);
     r.passing_lines = true;
-    CHECK(ex::RaceRecord::parse(r.serialize()).passing_lines);
+    CHECK(ex::RaceRecord::parse(r.serialize()).passing_lines && !ex::RaceRecord::parse(r.serialize()).free_stuck);
+    r.free_stuck = true;
+    CHECK(ex::RaceRecord::parse(r.serialize()).free_stuck);
+}
+
+// RaceSetup::free_stuck: a computer's car that stands still with its throttle down backs away after 3 s, for a little over a second.
+TEST(stuck_car_backs_away) {
+    ex::Car c;
+    c.dt = ex::F(1 / 60.0f), c.control = 2, c.ai.throttle = ex::F(0.95f);
+    int first = -1, steps = 0;
+    for (int t = 0; t < 300; ++t)
+        if (ex::back_away(c, true)) first = first < 0 ? t : first, ++steps;
+    CHECK(first == 179 && steps > 60 && steps < 120);
+    c.stuck = {};
+    for (int t = 0; t < 300; ++t) CHECK(!ex::back_away(c, false)); // (not before the start)
+    c.driver_kind = 3; // nor in the pits
+    for (int t = 0; t < 300; ++t) CHECK(!ex::back_away(c, true));
+    c.driver_kind = 0, c.speed = ex::F(5.0f); // nor on the move
+    for (int t = 0; t < 300; ++t) CHECK(!ex::back_away(c, true));
 }

@@ -126,6 +126,9 @@ struct RaceSetup {
     // Ours: on a course without passing lines (RaceCourse::passing) the CPU cars get made ones, so they overtake there too.
     // Off for GT3's own races.
     bool passing_lines = false;
+    // Ours, for the races passing_lines is for: a computer's car that has pushed against a wall for some seconds backs away.
+    // (GT3's driver only does once it points 60 degrees off the line: on a narrow road some never moved again.)
+    bool free_stuck = false;
     // Ours: the computer's drivers of a field bigger than GT3's six cars take care of each other (tick.h AiRoom). No
     // effect in a field of six or fewer, which races as GT3's.
     bool field_traffic = false;
@@ -395,6 +398,7 @@ private:
     std::vector<u8> hit_, hit_43c_;
     std::vector<u8> posed_;
     std::vector<CarContact> car_contacts_;
+    bool free_stuck_ = false; // RaceSetup::free_stuck
     bool field_traffic_ = false; // RaceSetup::field_traffic, in a field bigger than GT3's six
     std::vector<CarInputs> inputs_; // run()'s per-car inputs (kept for their storage)
 };
