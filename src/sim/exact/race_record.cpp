@@ -424,7 +424,7 @@ RaceSetup RaceRecord::setup(const ProgramData& d, const data::CarDatabase& db, s
     s.made_grid = made_grid, s.field_traffic = field_traffic, s.passing_lines = passing_lines, s.free_stuck = free_stuck;
     // (A replay from our build of 28 December 2026: its one flag there was the made lines, on a course that has them made. Later ones
     // have both in a bigger field.)
-    if (s.field_traffic && !s.passing_lines && s.course && s.course->passing) s.field_traffic = false, s.passing_lines = true;
+    if (s.field_traffic && !s.passing_lines && s.course && s.course->passing()) s.field_traffic = false, s.passing_lines = true;
     s.section = section, s.section_start = section_start, s.section_finish = section_finish;
     s.recorders = recorders, s.ghost_car = ghost_car, s.external_ghost = external_ghost;
     s.sparks = sparks;

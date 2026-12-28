@@ -40,6 +40,7 @@
 
 #include <array>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <span>
 #include <vector>
@@ -67,12 +68,18 @@ struct RaceCourse {
     std::unique_ptr<CourseQuery> query;                // the race's progress, grid, sectors
     std::unique_ptr<sim::CourseCollision> collision;   // the collision step's walls
     AiCourse ai;                                       // the AI course object (ai_course_setup)
-    std::unique_ptr<const AiCourse> passing;           // ours: it with passing lines made (add_passing_lines); null: it has its own
+    // Ours: `ai` with passing lines made (add_passing_lines), null when it has its own. Made when first asked for (a race
+    // that may use them): a long narrow course takes a PC 0.1 s and a console several times that.
+    const AiCourse* passing() const;
     u64 file_hash = 0; // record_hash (base/bytes.h) of the file's bytes: the race records' data fingerprint (race/exact_setup.h)
 
     // From the course file's bytes; throws std::runtime_error when it has no road block.
     static std::shared_ptr<const RaceCourse> load(ByteSpan file, const ProgramData& d);
     ~RaceCourse();
+
+private:
+    mutable std::once_flag passing_once_;
+    mutable std::unique_ptr<const AiCourse> passing_;
 };
 
 // What a race is built from.
@@ -290,7 +297,7 @@ public:
     };
     const std::optional<SectionMarks>& section_marks() const { return section_marks_; }
     const RaceCourse& course() const { return *course_; }
-    const AiCourse& ai() const { return passing_ ? *course_->passing : course_->ai; } // the lines this race's cars drive
+    const AiCourse& ai() const { return passing_ ? *passing_ : course_->ai; } // the lines this race's cars drive
     const RubberBand& band() const { return band_; }
     const RaceConfig& rules() const { return cfg_; }
     const gt3r::rules::Book* behavior() const { return behavior_.get(); }
@@ -347,7 +354,7 @@ private:
     void apply_recorder_events();    // the free run's recorder events so far, on the recorders
 
     std::shared_ptr<const RaceCourse> course_;
-    bool passing_ = false; // RaceSetup::passing_lines, where the course has them made
+    const AiCourse* passing_ = nullptr; // RaceSetup::passing_lines, where the course has them made (course_ keeps them)
     std::shared_ptr<const ProgramData> data_;
     Conductor kind_ = Conductor::SinglePlayer;
     RaceConfig cfg_{};

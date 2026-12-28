@@ -112,8 +112,14 @@ std::shared_ptr<const RaceCourse> RaceCourse::load(ByteSpan file, const ProgramD
     c->query = std::make_unique<CourseQuery>(c->road);
     c->collision = std::make_unique<sim::CourseCollision>(c->road);
     c->ai = ai_course_setup(*c->query, c->has_lines ? &c->lines : nullptr, d);
-    if (auto p = std::make_unique<AiCourse>(c->ai); add_passing_lines(*p, *c->query)) c->passing = std::move(p);
     return c;
+}
+
+const AiCourse* RaceCourse::passing() const {
+    std::call_once(passing_once_, [&] {
+        if (auto p = std::make_unique<AiCourse>(ai); add_passing_lines(*p, *query)) passing_ = std::move(p);
+    });
+    return passing_.get();
 }
 
 ExactRace::ExactRace(const RaceSetup& s) {
@@ -121,7 +127,7 @@ ExactRace::ExactRace(const RaceSetup& s) {
     const size_t n = s.entries.size();
     if (n == 0 || n > kMaxCars) throw std::runtime_error("ExactRace: a race has 1 to 32 cars");
     course_ = s.course;
-    passing_ = s.passing_lines && course_->passing;
+    passing_ = s.passing_lines ? course_->passing() : nullptr;
     free_stuck_ = s.free_stuck;
     data_ = std::make_shared<const ProgramData>(*s.data);
     const ProgramData& d = *data_;
