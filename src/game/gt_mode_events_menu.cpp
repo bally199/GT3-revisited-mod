@@ -286,6 +286,22 @@ Element description_text(const Element& box_from, const std::string& text, float
     return e;
 }
 
+// `text` in lines of about `width` characters, broken at its spaces (never inside a word: a character can be two bytes).
+std::vector<std::string> wrapped(const std::string& text, size_t width) {
+    std::vector<std::string> lines;
+    size_t at = 0;
+    while (at < text.size()) {
+        size_t end = std::min(text.size(), at + width);
+        if (end < text.size())
+            if (size_t space = text.rfind(' ', end); space != std::string::npos && space > at) end = space;
+            else end = std::min(text.find(' ', end), text.size());
+        lines.push_back(text.substr(at, end - at));
+        at = end;
+        while (at < text.size() && text[at] == ' ') ++at;
+    }
+    return lines;
+}
+
 // The full-screen picture of a layer or page (an image element or widget the size of the screen).
 template <typename F>
 void each_backdrop(std::vector<Element>& v, F&& f) {
@@ -405,7 +421,12 @@ void add_league_item(MenuScene& scene, Page& pg, const Page& from, const MblPage
         each_backdrop(l.widgets, put);
         const Element& ref = !l.widgets.empty() ? l.widgets.front() : !l.elements.empty() ? l.elements.front() : Element{};
         if (flyer && image < 0) l.elements.push_back(title_text(ref, title, 300));
-        if (!description.empty()) l.elements.push_back(description_text(ref, description, 150));
+        // (A picture is the event's card, with what it has to say on it: no text goes across it.)
+        if (!description.empty() && image < 0) {
+            const std::vector<std::string> lines = wrapped(description, 52);
+            for (size_t k = 0; k < lines.size(); ++k)
+                l.elements.push_back(description_text(ref, lines[k], 150 + 22.0f * float(lines.size() - 1 - k)));
+        }
         pg.layers.push_back(std::move(l));
     }
     if (s) {

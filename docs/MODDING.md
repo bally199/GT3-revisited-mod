@@ -1262,7 +1262,7 @@ Event creator and Online battle.
 [course]
 name = My Circuit
 surface = tarmac     ; or dirt: the cars get dirt tires
-icon = icon.png      ; the small tile on GT Mode's race buttons and in the course picker (55 x 42, or a multiple)
+icon = icon.png      ; the small tile on GT Mode's race buttons and in the course picker (55 x 42, or a multiple: see below)
 logo = logo.png      ; the course picker's logo (3:1 fills its space)
 map = map.png        ; the course picker's map
 picture = still.png  ; the picture behind the course picker (4:3)
@@ -1354,6 +1354,9 @@ reflection mirrors that course's scenery.
   `like`.
 - The rest of a wet course's look (the overcast sky, the light) is the course's `sky` and
   `environment`: take them from the wet Route 5 as parts.
+
+The disc's own icons use only the lower part of their 55 x 42 box: a plate 52 wide and 27 high at
+(2, 13), clear (alpha 0) around it. Draw yours the same way to sit in the race button's frame as they do.
 
 A recipe without an `icon`, `logo` or `map` of its own shows its base course's in the menus.
 
@@ -1551,7 +1554,9 @@ disc's own races pay.
 ### In GT Mode
 
 An event shows on its league's page like the disc's series: its icon in the
-strip, its picture full screen, its title and the results so far. Behind it are its race
+strip, its picture full screen, its title and the results so far. An event without a picture
+has its title and description written there instead; a picture gets no text across it, so put
+what it should say in it, clear of the button strip (from 64% to 87% of the way down). Behind it are its race
 page and entry page, copied from a disc series with room for its races, with the
 course logos, race information, preview and results of the disc's own. You enter
 with your active car, which must meet the license and car rules, checked as
