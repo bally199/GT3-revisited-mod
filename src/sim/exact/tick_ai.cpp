@@ -64,7 +64,8 @@ bool back_away(Car& c, bool started) {
         return true;
     }
     const float dx = (c.pos.x - k.x).host(), dy = (c.pos.y - k.y).host(), away = dx * dx + dy * dy;
-    if (!started || c.control == 0 || c.driver_kind != 0 || away > 1.5f * 1.5f) { // (a wheel against a wall makes the speed jump about)
+    const bool drives = c.driver_kind == 0 || c.driver_kind == 2 || c.driver_kind == 4; // (the race, and the way in to the pits and out)
+    if (!started || c.control == 0 || !drives || away > 1.5f * 1.5f) { // (a wheel against a wall makes the speed jump about)
         k.x = c.pos.x, k.y = c.pos.y, k.held = 0;
         if (k.moved < 12 && ++k.moved == 12) k.tries = 0; // (18 m on: free)
         return false;
