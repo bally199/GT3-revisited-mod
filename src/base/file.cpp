@@ -135,8 +135,12 @@ std::optional<HostFileState> host_file_state(const std::string& path) {
 #ifdef _WIN32
     // (opened for its attributes only: nothing is read, and a file others write can be asked about)
     const std::filesystem::path p(std::u8string(path.begin(), path.end()));
+#if GT3R_UWP // (an app has CreateFile2 alone)
+    const HANDLE h = CreateFile2(p.c_str(), FILE_READ_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, OPEN_EXISTING, nullptr);
+#else
     const HANDLE h = CreateFileW(p.c_str(), FILE_READ_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
                                  OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+#endif
     if (h == INVALID_HANDLE_VALUE) return std::nullopt;
     BY_HANDLE_FILE_INFORMATION info;
     FILE_BASIC_INFO basic;
