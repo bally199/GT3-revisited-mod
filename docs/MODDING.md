@@ -1389,7 +1389,7 @@ like = route5
 rain = heavy            ; off, light, heavy, or a number from 0 to 1
 lightning = on          ; or off
 darkness = 0.3          ; 0 to 1: the share of light taken from the picture
-car_light = 2.5         ; 0.25 to 4: how much of the environment's light the cars take
+car_light = 2.5         ; 0.25 to 4: light from all round on the cars
 ```
 
 - **rain**: streaks falling around the camera, slanted as the camera moves through them, and
@@ -1401,8 +1401,9 @@ car_light = 2.5         ; 0.25 to 4: how much of the environment's light the car
   replay flash at the same moments.
 - **darkness**: the picture darkened by that share; the lamps and the cars' lights glow through
   it. Each flash lifts it for a moment.
-- **car_light**: the cars' light times this. The wet Route 5's `environment` is a night's: over a
-  day course's scenery it leaves the cars almost black, and 2 to 3 brings them back.
+- **car_light**: light on the cars from all round, as under a wet day's sky. The wet Route 5's
+  `environment` is a night's: over a day course's scenery it leaves the cars almost black, and 2 to
+  3 brings them back. Without it the cars take the environment's own light.
 
 The weather lives in the INI only: it is not part of the course file. A recipe makes the
 same file with or without `[weather]`, `gt3tool course-recipe` writes no weather, and a mod

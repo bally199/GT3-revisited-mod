@@ -184,6 +184,30 @@ bool WetRoad::load_made(render::GpuContext& ctx, const Vfs& vfs, ByteSpan course
     }
     course::RoadReflectionModels made = course::make_road_reflection(scenery, surfaces);
     if (made.empty()) return false;
+    // The flat ground beside the road does not show in it (it lies below what the road mirrors): left out.
+    size_t ground = 0;
+    for (scene::Mesh& m : made.mirror.meshes) {
+        std::vector<u32> kept;
+        kept.reserve(m.indices.size());
+        for (scene::Primitive& p : m.primitives) {
+            const u32 first = u32(kept.size());
+            for (u32 i = p.first_index; i + 2 < p.first_index + p.index_count && i + 2 < m.indices.size(); i += 3) {
+                render::Vec3 q[3];
+                for (u32 k = 0; k < 3; ++k) {
+                    const float* v = m.vertices[m.indices[i + k]].pos;
+                    q[k] = {v[0], v[1], v[2]};
+                }
+                const render::Vec3 n = render::cross(q[1] - q[0], q[2] - q[0]);
+                const bool flat = std::fabs(n.y) > 0.94f * render::length(n);
+                if (!flat) kept.insert(kept.end(), {m.indices[i], m.indices[i + 1], m.indices[i + 2]});
+                else ++ground;
+            }
+            p.first_index = first, p.index_count = u32(kept.size()) - first;
+        }
+        m.indices = std::move(kept);
+        std::erase_if(m.primitives, [](const scene::Primitive& p) { return p.index_count == 0; });
+    }
+    std::erase_if(made.mirror.meshes, [](const scene::Mesh& m) { return m.primitives.empty(); });
     reflection_ = std::make_unique<render::GpuModel>(ctx, made.mirror);
     mask_ = std::make_unique<render::GpuModel>(ctx, made.mask, true);
     cluts_ = {};
@@ -204,7 +228,7 @@ bool WetRoad::load_made(render::GpuContext& ctx, const Vfs& vfs, ByteSpan course
     size_t tris[2] = {};
     for (const scene::Mesh& m : made.mirror.meshes) tris[0] += m.indices.size() / 3;
     for (const scene::Mesh& m : made.mask.meshes) tris[1] += m.indices.size() / 3;
-    LOG_INFO("Wet road: reflection made from the scenery: %zu triangles mirrored, %zu of road, sky %.2f %.2f %.2f (%.0f ms)", tris[0], tris[1],
+    LOG_INFO("Wet road: reflection made from the scenery: %zu triangles mirrored (%zu of flat ground left out), %zu of road, sky %.2f %.2f %.2f (%.0f ms)", tris[0], ground, tris[1],
              double(sky_[0]), double(sky_[1]), double(sky_[2]), double(SDL_GetTicksNS() - t0) / 1e6);
     finish(ctx, vfs);
     return true;

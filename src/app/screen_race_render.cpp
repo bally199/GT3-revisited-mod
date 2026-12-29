@@ -866,10 +866,10 @@ render::DrawOptions RaceScreen::draw_options() const {
     // paint's material; see scene::Material).
     o.gt3_lighting = true;
     if (env.has_env && env.car_light_mask) env.day_car_lights(o); // Env0 car lights 0..3
-    if (const float k = weather_.car_light; k != 1) { // (ours: a course's [weather] car_light)
-        for (int i = 0; i < 3; ++i) o.light_ambient[i] *= k, o.light_diffuse[i] *= k, o.light_specular[i] *= k;
-        for (int n = 0; n < o.fill_count; ++n)
-            for (int i = 0; i < 3; ++i) o.fill_diffuse[n][i] *= k, o.fill_specular[n][i] *= k;
+    if (const float k = weather_.car_light; k != 1) {
+        // (ours: a course's [weather] car_light. A wet day's light comes from all round; the night lamps' ambient, which this
+        // environment holds, is below nothing until the lamps near a car add theirs, and a day course has no such lamps.)
+        for (int i = 0; i < 3; ++i) o.light_ambient[i] = std::max(o.light_ambient[i], 0.0f) + k * (i == 2 ? 0.135f : 0.12f);
     }
     if (env.has_env) o.panorama[0] = env.panorama[0], o.panorama[1] = env.panorama[1];
     // Reflections: the course's sky and horizon colours around the car (stand-in for GT3's
