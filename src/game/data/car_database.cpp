@@ -6,6 +6,7 @@
 #include "game/data/mod_cars.h"
 #include "game/data/mod_events.h"
 #include "disc/volume.h"
+#include "formats/png_reader.h"
 #include "formats/course/course_file.h"
 #include "formats/course/course_recipe.h"
 #include "formats/model/car_model.h"
@@ -455,7 +456,27 @@ bool CarDatabase::load_mod_course_file(const std::string& file, const Reader& re
     const bool recipe = course::is_course_recipe(*ini);
     course::CourseConditions conditions;
     course::CourseWeather weather;
+    std::shared_ptr<const course::NightLook> night;
     try {
+        if (const std::string list = course::night_list(*ini); !list.empty()) {
+            auto own = [&](const std::string& p) { // (a file of the mod's folder)
+                std::optional<Bytes> b;
+                if (p.find("..") == std::string::npos && p[0] != '/' && p.find(':') == std::string::npos) b = read_host_file(root + p);
+                if (!b) throw FormatError("[light]: no file " + p);
+                return std::move(*b);
+            };
+            const Bytes text = own(list);
+            course::NightLook look = course::night_look(*ini, {reinterpret_cast<const char*>(text.data()), text.size()});
+            if (const std::string signs = course::night_signs(*ini); !signs.empty()) {
+                PngImage p = decode_png(own(signs), 2048);
+                look.sign_picture.name = "night_signs";
+                look.sign_picture.width = p.width, look.sign_picture.height = p.height;
+                look.sign_picture.rgba = std::move(p.rgba);
+                look.sign_picture.clamp_u = look.sign_picture.clamp_v = true;
+            } else
+                look.signs.clear();
+            night = std::make_shared<const course::NightLook>(std::move(look));
+        }
         weather = course::course_weather(*ini);
     } catch (const std::exception& e) {
         return fail(e.what());
@@ -508,7 +529,7 @@ bool CarDatabase::load_mod_course_file(const std::string& file, const Reader& re
         const std::string p = ini->get("course", field).value_or("");
         return p.empty() || p[0] == '/' || p.find("://") != std::string::npos ? p : root + p;
     };
-    mod_courses_.push_back({id, name, picture("icon"), picture("logo"), picture("map"), picture("picture"), weather, {}});
+    mod_courses_.push_back({id, name, picture("icon"), picture("logo"), picture("map"), picture("picture"), weather, night, {}});
     if (const std::string b = ini->get("course", "base").value_or(""); !b.empty() && !course::recipe_value_is_file(b)) mod_courses_.back().base = b;
     return true;
 }
@@ -521,6 +542,12 @@ course::CourseWeather CarDatabase::course_weather(const std::string& label) cons
     for (const ModCourse& c : mod_courses_)
         if (c.label == label) return c.weather;
     return {};
+}
+
+std::shared_ptr<const course::NightLook> CarDatabase::course_night(const std::string& label) const {
+    for (const ModCourse& c : mod_courses_)
+        if (c.label == label) return c.night;
+    return nullptr;
 }
 
 void CarDatabase::add_mod_event(ModEvent e) {

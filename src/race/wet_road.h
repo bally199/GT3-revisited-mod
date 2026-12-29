@@ -24,6 +24,7 @@
 
 #include "base/bytes.h"
 #include "formats/course/course_glb.h"
+#include "formats/course/night.h"
 #include "formats/course/visibility.h"
 #include "race/clut_animations.h"
 #include "race/lamp_glows.h"
@@ -53,16 +54,20 @@ public:
     WetRoad();
     ~WetRoad();
     // `course` = the course file, `env0` = its slot 32. Inactive without a slot 9 model.
-    bool load(render::GpuContext& ctx, const Vfs& vfs, ByteSpan course, ByteSpan env0);
+    // `night`: a day course lit for the night, with its lamps (formats/course/night.h).
+    bool load(render::GpuContext& ctx, const Vfs& vfs, ByteSpan course, ByteSpan env0, const course::NightLook* night = nullptr,
+              const std::vector<course::NightLamp>* lamps = nullptr);
     // Ours: the pass for a course whose road was made wet (a recipe's road = wet) and that has no reflection of its own: made
     // from its scenery and road, with the settings of `env0` (the recipe's `like`) and the visibility lists of the scenery.
-    bool load_made(render::GpuContext& ctx, const Vfs& vfs, ByteSpan course, ByteSpan env0);
+    bool load_made(render::GpuContext& ctx, const Vfs& vfs, ByteSpan course, ByteSpan env0, const course::NightLook* night,
+                   const std::vector<course::NightLamp>* lamps);
     // The pass from models of their own (a course made from a .glb: course::glb_road_reflection, settings from its
     // settings file's [road_reflection]): `reflection` slot 9's kind, `mask` slot 13's, each drawn whole (no
     // visibility lists). The composite takes `p`'s tint x gain. Inactive when either is empty.
     bool load(render::GpuContext& ctx, const Vfs& vfs, const scene::Model& reflection, const scene::Model& mask,
               const WetRoadParams& p);
     bool active() const { return reflection_ != nullptr; }
+    bool made() const { return far_ > 0; } // (by load_made)
     // False when a slot 13 mask exists and none of its visible nodes intersect the view frustum
     // (frame alpha would stay 0 everywhere, so the reflection buffer and composite are a no-op).
     bool mask_visible(const render::Mat4& view, const render::Mat4& proj, const render::Vec3& eye) const;
@@ -111,6 +116,7 @@ private:
     render::GpuContext* ctx_ = nullptr;
     WetRoadParams p_;
     float sky_[3] = {0, 0, 0}; // the buffer's clear colour (load_made: the sky's; GT3's: black)
+    float far_ = 0; // the made reflection's reach (m; 0: all of it)
     ClutAnimations cluts_;
     std::unique_ptr<render::GpuModel> reflection_, mask_;
     course::Visibility reflection_vis_, mask_vis_; // slots 10 and 14

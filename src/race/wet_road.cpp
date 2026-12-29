@@ -18,6 +18,10 @@
 #include <cstring>
 #include <iterator>
 #include <unordered_map>
+#include <unordered_set>
+#include <functional>
+#include <map>
+#include <optional>
 
 namespace gt3r::race {
 
@@ -59,13 +63,14 @@ constexpr u32 kQuadFlags = scene::kUnlit | scene::kNoDepthWrite | scene::kDouble
 WetRoad::WetRoad() = default;
 WetRoad::~WetRoad() = default;
 
-bool WetRoad::load(render::GpuContext& ctx, const Vfs& vfs, ByteSpan course, ByteSpan env) {
+bool WetRoad::load(render::GpuContext& ctx, const Vfs& vfs, ByteSpan course, ByteSpan env, const course::NightLook* night,
+                   const std::vector<course::NightLamp>* lamps) {
     ctx_ = &ctx;
     reflection_.reset(), mask_.reset(), streaks_.reset();
     reflection_vis_ = mask_vis_ = {};
     for (FrameQuads& q : quads_) q = FrameQuads{};
     for (auto& q : blur_quad_) q.reset();
-    p_ = {};
+    p_ = {}, far_ = 0;
     std::fill(std::begin(sky_), std::end(sky_), 0.0f);
     if (env.size() < 0xE80 || std::memcmp(env.data(), "Env0", 4) != 0) return false;
     try {
@@ -74,7 +79,7 @@ bool WetRoad::load(render::GpuContext& ctx, const Vfs& vfs, ByteSpan course, Byt
         o.road_reflection = true;
         std::vector<gtm1::ClutSet> cluts;
         scene::Model refl = course::build_course_model(course, o, "reflection", &cluts);
-        if (refl.meshes.empty()) return load_made(ctx, vfs, course, env);
+        if (refl.meshes.empty()) return load_made(ctx, vfs, course, env, night, lamps);
         reflection_ = std::make_unique<render::GpuModel>(ctx, refl);
         cluts_ = {};
         cluts_.add(reflection_.get(), std::move(cluts));
@@ -106,7 +111,7 @@ bool WetRoad::load(render::GpuContext& ctx, const Vfs& vfs, const scene::Model& 
     for (FrameQuads& q : quads_) q = FrameQuads{};
     for (auto& q : blur_quad_) q.reset();
     cluts_ = {};
-    p_ = p;
+    p_ = p, far_ = 0;
     std::fill(std::begin(sky_), std::end(sky_), 0.0f);
     if (reflection.meshes.empty() || mask.meshes.empty()) return false;
     reflection_ = std::make_unique<render::GpuModel>(ctx, reflection);
@@ -115,7 +120,201 @@ bool WetRoad::load(render::GpuContext& ctx, const Vfs& vfs, const scene::Model& 
     return true;
 }
 
-bool WetRoad::load_made(render::GpuContext& ctx, const Vfs& vfs, ByteSpan course, ByteSpan env) {
+namespace {
+
+// The mirrored scenery and the road's mask made light to draw: the reflection is drawn into 64 x 128 texels, where a
+// picture is a few colours, so each face takes its texture's colour at its corners (big faces cut up first, for their
+// pictures to show) and all of them go into one untextured mesh for every kChunk metres of ground. Hundreds of draws
+// become a couple of dozen.
+constexpr float kChunk = 60.0f, kMirrorFar = 260.0f;
+
+class Bake {
+public:
+    explicit Bake(const scene::Model& m) : m_(m), small_(m.textures.size()) {}
+    // The mean colour (and share covered) of texture `t` about (u, v).
+    std::array<float, 4> at(int t, float u, float v) {
+        const scene::Texture& tex = m_.textures[size_t(t)];
+        std::vector<std::array<float, 4>>& s = small_[size_t(t)];
+        if (s.empty()) {
+            s.resize(kSide * kSide);
+            std::array<float, 4> none{};
+            std::fill(s.begin(), s.end(), none);
+            std::vector<float> n(kSide * kSide, 0);
+            const std::vector<u32>& px = tex.rgba.vec();
+            for (u32 y = 0; y < tex.height; ++y)
+                for (u32 x = 0; x < tex.width; ++x) {
+                    const u32 c = px[size_t(y) * tex.width + x];
+                    const size_t i = size_t(y * kSide / tex.height) * kSide + x * kSide / tex.width;
+                    const float a = std::min(1.0f, float(c >> 24) / 200.0f);
+                    for (int k = 0; k < 3; ++k) s[i][size_t(k)] += a * float((c >> (8 * k)) & 0xFF) / 255.0f;
+                    s[i][3] += a, n[i] += 1;
+                }
+            for (size_t i = 0; i < s.size(); ++i) {
+                const float a = s[i][3];
+                for (int k = 0; k < 3; ++k) s[i][size_t(k)] = a > 0 ? s[i][size_t(k)] / a : 0;
+                s[i][3] = n[i] > 0 ? a / n[i] : 0;
+            }
+        }
+        auto wrap = [](float x) { return int((x - std::floor(x)) * kSide) % kSide; };
+        return s[size_t(wrap(v)) * kSide + size_t(wrap(u))];
+    }
+
+    // How much its colours differ (0..1).
+    float contrast(int t) {
+        if (contrast_.empty()) contrast_.assign(small_.size(), -1.0f);
+        float& c = contrast_[size_t(t)];
+        if (c < 0) {
+            at(t, 0, 0);
+            float lo = 9, hi = 0;
+            for (const std::array<float, 4>& s : small_[size_t(t)]) {
+                const float l = std::max({s[0], s[1], s[2]}) * s[3];
+                lo = std::min(lo, l), hi = std::max(hi, l);
+            }
+            c = std::max(0.0f, hi - lo);
+        }
+        return c;
+    }
+
+private:
+    static constexpr int kSide = 8;
+    std::vector<float> contrast_;
+    const scene::Model& m_;
+    std::vector<std::vector<std::array<float, 4>>> small_;
+};
+
+struct Chunks {
+    struct One {
+        scene::Mesh mesh;
+        std::unordered_map<u64, u32> made;
+    };
+    std::map<std::pair<int, int>, One> all;
+    void add(const scene::Vertex v[3]) {
+        const float x = (v[0].pos[0] + v[1].pos[0] + v[2].pos[0]) / 3, z = (v[0].pos[2] + v[1].pos[2] + v[2].pos[2]) / 3;
+        One& o = all[{int(std::floor(x / kChunk)), int(std::floor(z / kChunk))}];
+        for (int k = 0; k < 3; ++k) {
+            // (Corners that are the same to 2 cm and in colour are one.)
+            u64 h = 0xCBF29CE484222325ull;
+            for (int i = 0; i < 3; ++i) h = (h ^ u64(u32(s32(std::lround(v[k].pos[i] * 50))))) * 0x100000001B3ull;
+            h = (h ^ (v[k].color & 0xFCFCFCFCu)) * 0x100000001B3ull;
+            const auto [it, fresh] = o.made.emplace(h, u32(o.mesh.vertices.size()));
+            if (fresh) o.mesh.vertices.push_back(v[k]);
+            o.mesh.indices.push_back(it->second);
+        }
+    }
+    scene::Model model(const std::string& name, u32 flags) {
+        scene::Model m;
+        m.name = name;
+        for (auto& [key, o] : all) {
+            o.mesh.name = name;
+            scene::Primitive p;
+            p.index_count = u32(o.mesh.indices.size());
+            p.flags = flags;
+            o.mesh.primitives.push_back(p);
+            m.meshes.push_back(std::move(o.mesh));
+        }
+        m.compute_bounds();
+        return m;
+    }
+};
+
+scene::Model light_mirror(const scene::Model& m, const std::function<bool(float, float)>& near_road,
+                          const std::vector<course::NightLamp>* lamps, const std::function<std::optional<float>(float, float)>& road_height,
+                          float glow) {
+    Bake bake(m);
+    Chunks out;
+    auto bright = [](const scene::Vertex* v, float full) {
+        u32 most = 0;
+        for (int k = 0; k < 3; ++k)
+            for (int i = 0; i < 3; ++i) most = std::max(most, (v[k].color >> (8 * i)) & 0xFF);
+        return float(most) / full;
+    };
+    std::function<void(const scene::Vertex*, int, int, float)> face = [&](const scene::Vertex* v, int texture, int depth, float full) {
+        float longest = 0;
+        int at = 0;
+        for (int k = 0; k < 3; ++k) {
+            const float *p = v[k].pos, *q = v[(k + 1) % 3].pos;
+            const float d = (p[0] - q[0]) * (p[0] - q[0]) + (p[1] - q[1]) * (p[1] - q[1]) + (p[2] - q[2]) * (p[2] - q[2]);
+            if (d > longest) longest = d, at = k;
+        }
+        // (Cut up for its picture: small where that has light and dark in it, large where it is one colour.)
+        const float cut = texture >= 0 && bake.contrast(texture) * bright(v, full) > 0.22f ? 3.5f : 16.0f;
+        if (texture >= 0 && depth < 6 && longest > cut * cut) {
+            scene::Vertex mid;
+            const scene::Vertex &p = v[at], &q = v[(at + 1) % 3], &r = v[(at + 2) % 3];
+            for (int k = 0; k < 3; ++k) mid.pos[k] = 0.5f * (p.pos[k] + q.pos[k]);
+            for (int k = 0; k < 2; ++k) mid.uv[k] = 0.5f * (p.uv[k] + q.uv[k]);
+            mid.color = 0;
+            for (int k = 0; k < 4; ++k) mid.color |= ((((p.color >> (8 * k)) & 0xFF) + ((q.color >> (8 * k)) & 0xFF)) / 2) << (8 * k);
+            const scene::Vertex a[3] = {p, mid, r}, b[3] = {mid, q, r};
+            face(a, texture, depth + 1, full), face(b, texture, depth + 1, full);
+            return;
+        }
+        if (longest < 0.16f) return; // (under 0.4 m: nothing in this picture)
+        const float x = (v[0].pos[0] + v[1].pos[0] + v[2].pos[0]) / 3, z = (v[0].pos[2] + v[1].pos[2] + v[2].pos[2]) / 3;
+        if (!near_road(x, z)) return;
+        scene::Vertex w[3] = {v[0], v[1], v[2]};
+        float cover = 0;
+        const float cu = (v[0].uv[0] + v[1].uv[0] + v[2].uv[0]) / 3, cv = (v[0].uv[1] + v[1].uv[1] + v[2].uv[1]) / 3;
+        for (int k = 0; k < 3; ++k) {
+            std::array<float, 4> c{1, 1, 1, 1};
+            if (texture >= 0) c = bake.at(texture, v[k].uv[0] + 0.3f * (cu - v[k].uv[0]), v[k].uv[1] + 0.3f * (cv - v[k].uv[1]));
+            cover += c[3] / 3;
+            w[k].color = 0xFF000000u;
+            for (int i = 0; i < 3; ++i)
+                w[k].color |= u32(std::clamp(float((v[k].color >> (8 * i)) & 0xFF) / full * c[size_t(i)], 0.0f, 1.0f) * 255.0f + 0.5f) << (8 * i);
+            w[k].uv[0] = w[k].uv[1] = 0;
+        }
+        if (cover > 0.4f) out.add(w);
+    };
+    for (const scene::Mesh& me : m.meshes)
+        for (const scene::Primitive& p : me.primitives) {
+            if (p.flags & (scene::kAdditive | scene::kAlphaOnly | scene::kMultiplyDest)) continue;
+            for (u32 i = p.first_index; i + 2 < p.first_index + p.index_count && i + 2 < me.indices.size(); i += 3) {
+                const scene::Vertex v[3] = {me.vertices[me.indices[i]], me.vertices[me.indices[i + 1]], me.vertices[me.indices[i + 2]]};
+                if ((p.flags & scene::kAlphaBlend) && ((v[0].color >> 24) + (v[1].color >> 24) + (v[2].color >> 24)) / 3 < 110) continue; // (glass)
+                face(v, p.texture, 0, p.flags & scene::kVertexColor2x ? 128.0f : 255.0f);
+            }
+        }
+    // The street lamps' long lights on the wet road: from the head's mirror image towards the camera.
+    if (lamps)
+        for (const course::NightLamp& l : *lamps) {
+            if (!l.post) continue;
+            const std::optional<float> h = road_height(l.pos[0], l.pos[2]);
+            if (!h) continue;
+            const float top = 2 * *h - l.pos[1] + 6.5f, low = 2 * *h - l.pos[1] - 6.0f;
+            for (int turn = 0; turn < 2; ++turn) {
+                scene::Vertex v[4];
+                for (int k = 0; k < 4; ++k) {
+                    const float side = k == 1 || k == 2 ? 0.32f : -0.32f, y = k < 2 ? top : low;
+                    v[k].pos[0] = l.pos[0] + (turn ? 0 : side), v[k].pos[1] = y, v[k].pos[2] = l.pos[2] + (turn ? side : 0);
+                    v[k].color = 0xFF000000u;
+                    for (int i = 0; i < 3; ++i) v[k].color |= u32(std::clamp(l.rgb[i] * glow * (k < 2 ? 0.25f : 1.0f), 0.0f, 1.0f) * 255.0f) << (8 * i);
+                }
+                const scene::Vertex a[3] = {v[0], v[1], v[2]}, b[3] = {v[0], v[2], v[3]};
+                out.add(a), out.add(b);
+            }
+        }
+    return out.model("road_reflection", scene::kUnlit | scene::kDoubleSided);
+}
+
+scene::Model light_mask(const scene::Model& m) {
+    Chunks out;
+    u32 flags = scene::kAlphaOnly | scene::kUnlit | scene::kNoDepthWrite;
+    for (const scene::Mesh& me : m.meshes)
+        for (const scene::Primitive& p : me.primitives) {
+            flags |= p.flags & scene::kDoubleSided;
+            for (u32 i = p.first_index; i + 2 < p.first_index + p.index_count && i + 2 < me.indices.size(); i += 3) {
+                const scene::Vertex v[3] = {me.vertices[me.indices[i]], me.vertices[me.indices[i + 1]], me.vertices[me.indices[i + 2]]};
+                out.add(v);
+            }
+        }
+    return out.model("road_reflection_mask", flags);
+}
+
+} // namespace
+
+bool WetRoad::load_made(render::GpuContext& ctx, const Vfs& vfs, ByteSpan course, ByteSpan env, const course::NightLook* night,
+                        const std::vector<course::NightLamp>* lamps) {
     const course::CourseFile file = course::CourseFile::parse(course);
     const ByteSpan gtrw = file.section(course, course::kSlotRoad);
     if (gtrw.empty()) return false;
@@ -142,6 +341,11 @@ bool WetRoad::load_made(render::GpuContext& ctx, const Vfs& vfs, ByteSpan course
                 for (float z = std::floor(z0 / 4) * 4; z <= z1; z += 4) wet[cell(x, z)].push_back(tri);
         }
     if (count * 3 < all) return false; // (a dry course)
+    std::unordered_set<u64> ground16; // where the wet road is, by 16 m
+    for (const auto& [key, tris] : wet) {
+        const float x = float(s32(u32(key >> 32))) * 4 + 2, z = float(s32(u32(key))) * 4 + 2;
+        ground16.insert(u64(u32(s32(std::floor(x / 16)))) << 32 | u32(s32(std::floor(z / 16))));
+    }
     const u64 t0 = SDL_GetTicksNS();
     auto on_wet = [&](float x, float y, float z) {
         const auto it = wet.find(cell(x, z));
@@ -158,6 +362,7 @@ bool WetRoad::load_made(render::GpuContext& ctx, const Vfs& vfs, ByteSpan course
     };
     course::CourseModelOptions o;
     o.backdrop = o.sky = o.course_line = false;
+    o.night = night, o.lamps_known = lamps;
     const scene::Model scenery = course::build_course_model(course, o, "scenery");
     // A surface of the scenery reflects when most of it lies on the wet road.
     std::vector<std::vector<GlbSurface>> surfaces(scenery.meshes.size());
@@ -208,12 +413,33 @@ bool WetRoad::load_made(render::GpuContext& ctx, const Vfs& vfs, ByteSpan course
         std::erase_if(m.primitives, [](const scene::Primitive& p) { return p.index_count == 0; });
     }
     std::erase_if(made.mirror.meshes, [](const scene::Mesh& m) { return m.primitives.empty(); });
-    reflection_ = std::make_unique<render::GpuModel>(ctx, made.mirror);
-    mask_ = std::make_unique<render::GpuModel>(ctx, made.mask, true);
+    auto near_road = [&](float x, float z) { // (within some 45 m of the wet road)
+        const int cx = int(std::floor(x / 16)), cz = int(std::floor(z / 16));
+        for (int dz = -3; dz <= 3; ++dz)
+            for (int dx = -3; dx <= 3; ++dx)
+                if (ground16.count(u64(u32(cx + dx)) << 32 | u32(cz + dz))) return true;
+        return false;
+    };
+    auto road_height = [&](float x, float z) -> std::optional<float> {
+        for (int r = 0; r <= 4; ++r)
+            for (int dz = -r; dz <= r; ++dz)
+                for (int dx = -r; dx <= r; ++dx) {
+                    if (std::max(std::abs(dx), std::abs(dz)) != r) continue;
+                    const auto it = wet.find(cell(x + 4 * float(dx), z + 4 * float(dz)));
+                    if (it != wet.end() && !it->second.empty()) return (it->second[0].a.y + it->second[0].b.y + it->second[0].c.y) / 3;
+                }
+        return std::nullopt;
+    };
+    const scene::Model mirror = light_mirror(made.mirror, near_road, lamps, road_height, night ? night->glow : 1.0f), mask = light_mask(made.mask);
+    if (mirror.meshes.empty() || mask.meshes.empty()) return false;
+    reflection_ = std::make_unique<render::GpuModel>(ctx, mirror);
+    mask_ = std::make_unique<render::GpuModel>(ctx, mask, true);
     cluts_ = {};
-    reflection_vis_ = mask_vis_ = course::Visibility::parse(file.section(course, course::kSlotSceneryVisMain));
+    reflection_vis_ = mask_vis_ = {};
+    far_ = kMirrorFar;
     p_ = WetRoadParams::from_env0(env);
     p_.mode = 0x54; // (the reflection over the road's own colour)
+    p_.width *= 2, p_.height *= 2; // (made for screens finer than a PS2's)
     // The sky's mean colour where nothing else stands above the road.
     course::CourseModelOptions so;
     so.scenery = so.backdrop = so.course_line = false;
@@ -225,10 +451,19 @@ bool WetRoad::load_made(render::GpuContext& ctx, const Vfs& vfs, ByteSpan course
             for (int k = 0; k < 3; ++k) sum[k] += double((t.rgba[i] >> (8 * k)) & 0xFF) / 255.0;
     if (texels > 0)
         for (int k = 0; k < 3; ++k) sky_[k] = float(sum[k] / texels);
+    if (night) { // (as it is drawn: a night sky's vertices darken its picture)
+        double by[3] = {}, n = 0;
+        for (const scene::Mesh& m : sky.meshes)
+            for (const scene::Primitive& p : m.primitives)
+                for (u32 i = p.first_index; i < p.first_index + p.index_count && i < m.indices.size(); ++i, ++n)
+                    for (int k = 0; k < 3; ++k) by[k] += double((m.vertices[m.indices[i]].color >> (8 * k)) & 0xFF) / (p.flags & scene::kVertexColor2x ? 128.0 : 255.0);
+        if (n > 0)
+            for (int k = 0; k < 3; ++k) sky_[k] *= float(std::min(1.0, by[k] / n)) * 0.6f;
+    }
     size_t tris[2] = {};
-    for (const scene::Mesh& m : made.mirror.meshes) tris[0] += m.indices.size() / 3;
-    for (const scene::Mesh& m : made.mask.meshes) tris[1] += m.indices.size() / 3;
-    LOG_INFO("Wet road: reflection made from the scenery: %zu triangles mirrored (%zu of flat ground left out), %zu of road, sky %.2f %.2f %.2f (%.0f ms)", tris[0], ground, tris[1],
+    for (const scene::Mesh& m : mirror.meshes) tris[0] += m.indices.size() / 3;
+    for (const scene::Mesh& m : mask.meshes) tris[1] += m.indices.size() / 3;
+    LOG_INFO("Wet road: reflection made from the scenery: %zu triangles mirrored in %zu meshes (%zu of flat ground left out), %zu of road in %zu, sky %.2f %.2f %.2f (%.0f ms)", tris[0], mirror.meshes.size(), ground, tris[1], mask.meshes.size(),
              double(sky_[0]), double(sky_[1]), double(sky_[2]), double(SDL_GetTicksNS() - t0) / 1e6);
     finish(ctx, vfs);
     return true;
@@ -286,6 +521,7 @@ void WetRoad::add_buffer_items(std::vector<render::DrawItem>& items, const rende
     if (!reflection_) return;
     render::DrawItem refl{reflection_.get(), {}, 0};
     refl.nodes = reflection_vis_.visible(eye.x, eye.y, eye.z);
+    if (far_ > 0) refl.draw_distance = far_;
     items.push_back(refl);
     if (!streaks_) return;
     // Eye-space basis (view rows: right, up, back).

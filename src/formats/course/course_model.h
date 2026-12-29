@@ -12,6 +12,9 @@
 
 namespace gt3r::course {
 
+struct NightLook; // formats/course/night.h
+struct NightLamp;
+
 struct CourseModelOptions {
     bool scenery = true;     // slot 1
     bool scenery2 = false;   // slot 5 (secondary set; overlaps slot 1)
@@ -36,6 +39,10 @@ struct CourseModelOptions {
     // Debug overlays.
     bool road_mesh = false;   // GTRW surface, flat-shaded by surface type
     bool ai_lines = false;    // AI line 0 (and the centre line) as ribbons
+    // Ours: the scenery, the backdrop and the reflections' scenery lit for the night (formats/course/night.h).
+    const NightLook* night = nullptr;
+    std::vector<NightLamp>* night_lamps = nullptr; // receives its street lamps (with `scenery`)
+    const std::vector<NightLamp>* lamps_known = nullptr; // those found before, for the models that have none themselves
 };
 
 struct Course {

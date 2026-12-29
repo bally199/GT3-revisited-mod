@@ -1,0 +1,92 @@
+#pragma once
+
+// A day course at night (docs/MODDING.md "Night and day"): ours, a mod course's [light] section with a list of what its
+// scenery's pictures are. The course file stays as it is; the models built from it are lit again: the daylight in the
+// vertex colours goes down to `ambient`, signs, shop interiors and ceiling lights shine by themselves, windows of the
+// building fronts are lit here and there, the glass panes lose the sky they show, and each street lamp lights the
+// road and the walls around it (vertices are added there for it to show). All of it is worked out as the course
+// loads: a night course costs a frame what the day's does.
+
+#include "base/config.h"
+#include "scene/model.h"
+
+#include <algorithm>
+#include <array>
+#include <memory>
+#include <string_view>
+#include <unordered_map>
+#include <vector>
+
+namespace gt3r::gtm1 {
+class AnimatedNodes;
+}
+
+namespace gt3r::course {
+
+struct NightLook {
+    std::array<float, 3> ambient{0.16f, 0.19f, 0.30f}; // what is left of the daylight
+    std::array<float, 3> lamp{1.0f, 0.80f, 0.52f};     // the street lamps' colour
+    float lamp_light = 1.0f;                           // how much light they give under them
+    float lamp_reach = 26;                             // and how far (m)
+    float glow = 1.0f;                                 // the signs' and interiors' brightness
+    float windows = 0.4f;                              // the share of windows lit
+
+    // What a picture is, by its texels' hash (picture_key): the list names those that are not plain surfaces.
+    struct Rule {
+        enum Kind { Glow, Interior, Windows, Glass, Panes, Day, Haze, Lamp } kind = Glow;
+        float a = 1, b = 0; // Glow, Interior: a = brightness; Windows: a = darker than this share of white is a pane
+                            // (below 0: the blue ones are); Glass: a = its alpha's share; Panes: windows drawn as glass
+                            // before a dark room, lit or not; Day: a night course's tower block by day; Haze: its skyline;
+                            // Lamp: a, b = the lamp's place (u, v)
+    };
+    std::unordered_map<u64, Rule> rules;
+
+    // Signs put up along the road: a cell of `sign_picture` on both sides of a board, whose light falls around it.
+    struct Sign {
+        float pos[3] = {0, 0, 0}; // its middle
+        float yaw = 0;            // the way it faces (degrees, 0 along +z, 90 along +x)
+        float w = 1, h = 1;       // metres
+        int cell = 0;
+        int node = -1;            // the scenery node it stands with (drawn when that is)
+    };
+    struct Cell {
+        float x = 0, y = 0, w = 0, h = 0; // texels
+        float rgb[3] = {1, 1, 1};         // its light
+    };
+    std::vector<Sign> signs;
+    std::vector<Cell> cells;
+    scene::Texture sign_picture;
+
+    // Daylight over a night course: its street lamps are off.
+    bool day() const { return std::max({ambient[0], ambient[1], ambient[2]}) > 1; }
+    bool empty() const { return rules.empty(); }
+};
+
+// The key of a picture: its size and its texels (RGBA8).
+u64 picture_key(const scene::Texture& t);
+
+// [light] of a course INI and its list (`list`: the text of the file its `pictures` names; a line per picture:
+// "<key in hex> glow [brightness]", "... interior [brightness]", "... windows <threshold>", "... glass [share]",
+// "... panes", "... day", "... haze", "... lamp <u> <v>"; "cell <x> <y> <w> <h> <r> <g> <b>" a part of the signs' picture,
+// "sign <x> <y> <z> <yaw> <w> <h> <cell> <node>"; ';' starts a comment). Throws FormatError.
+NightLook night_look(const IniDocument& ini, std::string_view list);
+// The list's file ("" when the course has no [light]), and the signs' picture ("": none).
+std::string night_list(const IniDocument& ini);
+std::string night_signs(const IniDocument& ini);
+
+// A light: a street lamp's head, or a sign (model space).
+struct NightLamp {
+    float pos[3] = {0, 0, 0};
+    float rgb[3] = {1, 1, 1};
+    float reach = 26;
+    bool post = true; // a street lamp: light down from it, a glow at its head
+};
+
+// The lamps `m`'s pictures show (and those of the nodes left out of it), and the signs.
+std::vector<NightLamp> night_lamps(const scene::Model& m, const NightLook& look, const std::vector<gtm1::AnimatedNodes>* animated = nullptr);
+// Lights `m` (and the nodes left out of it) for the night. Its textures keep their places; others are added after them.
+// `signs`: puts up the signs too.
+void apply_night(scene::Model& m, const NightLook& look, const std::vector<NightLamp>& lamps,
+                 std::vector<gtm1::AnimatedNodes>* animated = nullptr, bool signs = false);
+
+} // namespace gt3r::course

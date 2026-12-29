@@ -135,7 +135,7 @@ private:
 };
 } // namespace
 
-CourseScene::CourseScene(render::GpuContext& ctx, ByteSpan data, const std::string& name, bool sheen)
+CourseScene::CourseScene(render::GpuContext& ctx, ByteSpan data, const std::string& name, bool sheen, const course::NightLook* night)
     : frame_alpha_(sheen) {
     course::CourseModelOptions o;
     o.reflections = sheen; // road sheen (masked second pass)
@@ -143,6 +143,7 @@ CourseScene::CourseScene(render::GpuContext& ctx, ByteSpan data, const std::stri
     o.backdrop = false;
     o.sky = false;
     o.course_line = false; // its own model, below
+    o.night = night, o.night_lamps = &night_lamps_;
     std::vector<gtm1::ClutSet> scenery_cluts, backdrop_cluts, env_cluts;
     std::vector<gtm1::AnimatedNodes> scenery_nodes, backdrop_nodes;
     scene::Model scenery = course::build_course_model(data, o, name, &scenery_cluts, &scenery_nodes);
@@ -188,6 +189,7 @@ CourseScene::CourseScene(render::GpuContext& ctx, ByteSpan data, const std::stri
     course::CourseModelOptions bo;
     bo.scenery = bo.course_line = bo.sky = false;
     bo.backdrop = true;
+    bo.night = night, bo.lamps_known = &night_lamps_;
     scene::Model backdrop = course::build_course_model(data, bo, name + "/backdrop", &backdrop_cluts, &backdrop_nodes);
     occluder_.add(backdrop);
     if (!backdrop.meshes.empty()) {
@@ -237,6 +239,7 @@ CourseScene::CourseScene(render::GpuContext& ctx, ByteSpan data, const std::stri
     course::CourseModelOptions eo;
     eo.scenery = eo.course_line = eo.backdrop = eo.sky = false;
     eo.scenery2 = true;
+    eo.night = night, eo.lamps_known = &night_lamps_;
     scene::Model env_scenery = course::build_course_model(data, eo, name + "/env", &env_cluts);
     if (!env_scenery.meshes.empty()) {
         env_scenery_ = std::make_unique<render::GpuModel>(ctx, env_scenery);

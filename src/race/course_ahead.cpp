@@ -42,18 +42,18 @@ void start_course_ahead(const Vfs* vfs, const std::string& path, const std::stri
 }
 
 void build_course_ahead(std::shared_ptr<Vfs> vfs, render::GpuContext& gpu, const std::string& path, const std::string& label,
-                        bool sheen) {
+                        bool sheen, std::shared_ptr<const course::NightLook> night) {
     if (!vfs || path.empty()) return;
     const Vfs* key = vfs.get();
     // (`vfs` is kept by the thread: the disc may be closed meanwhile.)
-    start_course_ahead(key, path, label, sheen, [vfs = std::move(vfs), gpu = &gpu, path, label, sheen] {
+    start_course_ahead(key, path, label, sheen, [vfs = std::move(vfs), gpu = &gpu, path, label, sheen, night = std::move(night)] {
         auto made = std::make_unique<CourseAhead>();
         try {
             std::optional<Bytes> f = vfs->read(path);
             if (!f) return made;
             made->file = std::make_shared<const Bytes>(std::move(*f));
             render::DeferredUploads::Scope scope(made->uploads);
-            made->scene = std::make_unique<CourseScene>(*gpu, *made->file, label, sheen);
+            made->scene = std::make_unique<CourseScene>(*gpu, *made->file, label, sheen, night.get());
         } catch (const std::exception& e) {
             made->scene.reset(); // (its models' uploads are skipped)
             made->uploads = {};

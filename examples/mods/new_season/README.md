@@ -1,4 +1,4 @@
-# New Season: nineteen new GT Mode events
+# New Season: twenty new GT Mode events
 
 Copy this folder into the game's `mods` folder and the events appear in GT Mode's own league pages. Everything is in
 the event files (see "Adding events" in [docs/MODDING.md](../../../docs/MODDING.md)) and the pictures are original.
@@ -16,6 +16,7 @@ the event files (see "Adding events" in [docs/MODDING.md](../../../docs/MODDING.
 | Amateur | Audi Sport quattro Cup | 5 (championship) | 16 |
 | Amateur | Drivetrain Wars | 5 (championship, 280 PS limit) | 16 |
 | Amateur | Boost v Breathing | 5 (championship, 300 PS limit) | 16 |
+| Amateur | Day for Night | 3 (championship; the last one wet, at night) | 16 |
 | Rally | World Rally All-Stars | 5 (championship) | 6 |
 | Rally | Race to the Clouds | 2 (point to point) | 2 |
 | Professional | Ford v Chevy: Track | 4 (championship) | 16 |
@@ -31,3 +32,7 @@ passing lines where a course has none (Complex String): on an older one its cars
 Five courses with weather come with it, for Quick Race and time trials too: Deep Forest (rain), Trial Mountain (downpour),
 Midfield (thunderstorm), Grand Valley (the storm) and Cote d'Azur (downpour). They are recipes (docs/MODDING.md "Course
 recipes"): each is your own disc's course with the wet Route 5's sky and light.
+
+Three more are lit for another time of day (docs/MODDING.md "Night and day"): Tokyo R246 on a wet night, its neon and
+street lamps on the road, and Special Stage Routes 5 and 11 by day. The neon signs are drawn for this mod with free
+typefaces (Dela Gothic One, Reggae One and Potta One, SIL Open Font License); the shops on them are made up.

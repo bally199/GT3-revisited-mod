@@ -32,7 +32,7 @@ struct CourseAhead {
 // The thread keeps `vfs` (and so its disc) open while it reads. No thread is made (the race's load builds as before) when
 // `vfs` is null, `path` is empty or the system has no thread to give.
 void build_course_ahead(std::shared_ptr<Vfs> vfs, render::GpuContext& gpu, const std::string& path, const std::string& label,
-                        bool sheen);
+                        bool sheen, std::shared_ptr<const course::NightLook> night = nullptr);
 // The one started for exactly these, once made (waiting for it); null when none was. One started for something else is
 // let go here.
 std::unique_ptr<CourseAhead> take_course_ahead(const Vfs* vfs, const std::string& path, const std::string& label, bool sheen);

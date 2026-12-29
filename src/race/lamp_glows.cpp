@@ -76,8 +76,8 @@ float clip_depth(const render::Mat4& proj, float z) {
 // several threads); box_visibility: the visibility, `first` (>= 0) being this frame's grid already cast.
 float open_fraction(float px, float py, float z, const SDL_FRect& rect, const render::Frustum& fr,
                     const render::Mat4& view, const render::Vec3& eye, const Blocked& blocked,
-                    const OcclusionHistory* hist, const void* key, int car, const std::array<float, 2>& sh) {
-    float zt = z - 0.2f;
+                    const OcclusionHistory* hist, const void* key, int car, const std::array<float, 2>& sh, float margin = 0.2f) {
+    float zt = z - margin;
     if (zt <= 0) return 1; // tested at the near plane: everything is behind it
     const render::Vec3 ax{view.at(0, 0), view.at(0, 1), view.at(0, 2)}, ay{view.at(1, 0), view.at(1, 1), view.at(1, 2)},
         az{view.at(2, 0), view.at(2, 1), view.at(2, 2)};
@@ -97,11 +97,11 @@ float open_fraction(float px, float py, float z, const SDL_FRect& rect, const re
 
 float box_visibility(float px, float py, float z, const SDL_FRect& rect, const render::Frustum& fr,
                      const render::Mat4& view, const render::Vec3& eye, const Blocked& blocked,
-                     OcclusionHistory* hist, const void* key, int car = 0, float first = -1) {
-    if (z - 0.2f <= 0) return 1;
+                     OcclusionHistory* hist, const void* key, int car = 0, float first = -1, float margin = 0.2f) {
+    if (z - margin <= 0) return 1;
     const auto grid = [&](const std::array<float, 2>& sh) {
         if (first >= 0) return std::exchange(first, -1.0f);
-        return open_fraction(px, py, z, rect, fr, view, eye, blocked, hist, key, car, sh);
+        return open_fraction(px, py, z, rect, fr, view, eye, blocked, hist, key, car, sh, margin);
     };
     const float f = hist ? hist->test(key, car, grid) : grid({0, 0});
     return std::min(1.0f, 2.0f * f);
@@ -240,6 +240,7 @@ const Flare::Mesh& Flare::disc_mesh() {
 
 void LampGlows::load(SDL_Renderer* r, render::GpuContext* gpu, ByteSpan g, ByteSpan env, ByteSpan vls0, ByteSpan flare) {
     lists_.clear();
+    night_.clear();
     count_ = 0;
     if (env.size() < 0xE60 || std::memcmp(env.data(), "Env0", 4) != 0 || !(rd32(env, 0x10) & 0x200000)) return;
     for (int i = 0; i < 8; ++i) {
@@ -287,10 +288,29 @@ void LampGlows::load(SDL_Renderer* r, render::GpuContext* gpu, ByteSpan g, ByteS
              vis_.empty() ? "absent" : "on", flare_.empty() ? "missing" : "loaded");
 }
 
+void LampGlows::add_night(SDL_Renderer* r, render::GpuContext* gpu, ByteSpan flare, const std::vector<render::Vec3>& at,
+                          const std::array<float, 3>& rgb) {
+    LampType& t = types_[8];
+    t = {};
+    t.rgb = rgb;
+    // (Between Route 5's and Route 11's.)
+    t.intensity = 0.85f, t.glow = 3.2f, t.halo = 1.5f, t.halo_gain = 0.55f;
+    t.att_c = 1.0f, t.att_l = 0.010f, t.max_dist = 260;
+    for (const render::Vec3& p : at) {
+        Lamp l;
+        l.type = 8, l.pos = p, l.dir = {0, -1, 0};
+        night_.push_back(l);
+    }
+    count_ += night_.size();
+    if (night_.empty()) return;
+    if (flare_.empty()) flare_.load(flare);
+    if (flare_.empty() && !glow_.valid()) make_sprite(glow_, r, gpu);
+}
+
 void LampGlows::collect_world_lamps(std::vector<WorldLamp>& out) const {
     out.clear();
-    if (lists_.empty()) return;
     out.reserve(count_);
+    for (const Lamp& l : night_) out.push_back({l.pos, types_[8].rgb, types_[8].intensity, types_[8].max_dist});
     for (const std::vector<Lamp>& list : lists_) {
         for (const Lamp& l : list) {
             const LampType& ty = types_[size_t(l.type) & 7u];
@@ -311,7 +331,7 @@ void LampGlows::draw(SDL_Renderer* r, const SDL_FRect& rect, const render::Mat4&
 void LampGlows::add(render::ScreenBatch& b, const SDL_FRect& rect, const render::Mat4& view, const render::Vec3& eye,
                     const render::Frustum& fr, const Blocked& blocked, const render::Mat4* proj,
                     OcclusionHistory* hist, bool skip_stars) const {
-    if (lists_.empty() || (flare_.empty() && !glow_.valid())) return;
+    if ((lists_.empty() && night_.empty()) || (flare_.empty() && !glow_.valid())) return;
     // The lamps the original keeps this frame: the lists of the nodes visible from the
     // camera, in that order (every list without visibility data), at most 100 that pass the
     // screen test, whether or not they face the camera.
@@ -324,6 +344,8 @@ void LampGlows::add(render::ScreenBatch& b, const SDL_FRect& rect, const render:
         float open = 0;
     };
     std::vector<Kept> kept;
+    // (A made night's lamp is a point in its lamp's own picture, which would hide it.)
+    const auto margin_of = [](const Lamp& l) { return l.type == 8 ? 0.7f : 0.2f; };
     auto visit = [&](const std::vector<Lamp>& list) {
         for (const Lamp& l : list) {
             if (kept.size() >= 100) return;
@@ -355,6 +377,7 @@ void LampGlows::add(render::ScreenBatch& b, const SDL_FRect& rect, const render:
     } else {
         for (const std::vector<Lamp>& list : lists_) visit(list);
     }
+    visit(night_);
 
     // The rays to them all first, on every core that helps (a night course has a hundred lamps in view:
     // on one core of a console this was most of the frame).
@@ -366,7 +389,7 @@ void LampGlows::add(render::ScreenBatch& b, const SDL_FRect& rect, const render:
     frame_parallel((stars.size() + kRun - 1) / kRun, [&](size_t run) {
         for (size_t i = run * kRun; i < std::min(stars.size(), (run + 1) * kRun); ++i) {
             Kept& k = *stars[i];
-            k.open = open_fraction(k.px, k.py, -k.v.z, rect, fr, view, eye, blocked, hist, k.lamp, 0, shift);
+            k.open = open_fraction(k.px, k.py, -k.v.z, rect, fr, view, eye, blocked, hist, k.lamp, 0, shift, margin_of(*k.lamp));
         }
     });
 
@@ -380,7 +403,7 @@ void LampGlows::add(render::ScreenBatch& b, const SDL_FRect& rect, const render:
         if (ty.blink > 0) att *= 0.5f + 0.5f * float(std::sin(2 * 3.14159265 * (time_ / ty.blink + l.phase)));
         const float zp = z - 0.5f; // pulled 0.5 m towards the camera along the view ray
         if (k.star) {
-            float vis = box_visibility(k.px, k.py, z, rect, fr, view, eye, blocked, hist, &l, 0, k.open);
+            float vis = box_visibility(k.px, k.py, z, rect, fr, view, eye, blocked, hist, &l, 0, k.open, margin_of(l));
             const float c = ty.intensity * att * D;
             if (vis > 0 && !flare_.empty()) {
                 const float f = zp / z;

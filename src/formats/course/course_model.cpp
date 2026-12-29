@@ -1,5 +1,7 @@
 #include "formats/course/course_model.h"
 
+#include "formats/course/night.h"
+
 #include "formats/model/coplanar_overlays.h"
 #include "formats/model/gtm1.h"
 
@@ -151,6 +153,13 @@ scene::Model build_course_model(ByteSpan data, const CourseModelOptions& opt, co
     if (opt.road_reflection) add(9, "reflection");
     if (opt.road_reflection_mask) add(13, "reflection_mask");
     if (opt.backdrop) add(kSlotBackdrop, "backdrop");
+    if (opt.night && !model.meshes.empty()) {
+        std::vector<NightLamp> lamps;
+        if (opt.lamps_known) lamps = *opt.lamps_known;
+        else if (opt.scenery) lamps = night_lamps(model, *opt.night, animated);
+        apply_night(model, *opt.night, lamps, animated, opt.scenery);
+        if (opt.night_lamps) *opt.night_lamps = std::move(lamps);
+    }
     if (opt.sky_object) add(kSlotSkyObject, "sky_object");
     if (opt.sky) add(kSlotSky, "sky");
     if (opt.sky_low) add(kSlotSky2, "sky2");

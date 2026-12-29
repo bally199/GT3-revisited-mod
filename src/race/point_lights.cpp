@@ -18,7 +18,8 @@ float rdf(ByteSpan d, size_t o) {
 } // namespace
 
 void CoursePointLights::load(ByteSpan g) {
-    active_ = false;
+    active_ = near_ = false;
+    night_ambient_ = {};
     lamps_.clear();
     if (g.size() < 0x60 || std::memcmp(g.data(), "GTRW", 4) != 0) return;
     active_ = g[0x21] == 1;
@@ -35,6 +36,12 @@ void CoursePointLights::load(ByteSpan g) {
     }
 }
 
+void CoursePointLights::set_night(std::vector<CourseLamp> lamps, const std::array<float, 3>& ambient) {
+    active_ = near_ = true;
+    night_ambient_ = ambient;
+    lamps_ = std::move(lamps);
+}
+
 int first_candidate(int hint, int n) {
     if (n <= 0) return 0;
     int start = hint - 4;
@@ -47,15 +54,17 @@ std::vector<SelectedLamp> CoursePointLights::candidates(const SunParams& env, co
     std::vector<SelectedLamp> out;
     int n = int(lamps_.size());
     if (n == 0) return out;
-    int scan = std::min(n, 9);
-    int start = first_candidate(hint, n);
+    int scan = near_ ? n : std::min(n, 9);
+    int start = near_ ? 0 : first_candidate(hint, n);
     for (int k = 0; k < scan; ++k) {
         int idx = (start + k) % n;
         const CourseLamp& l = lamps_[size_t(idx)];
+        if (near_ && render::dot(l.pos - p, l.pos - p) > 70.0f * 70.0f) continue;
         const SunParams::LampType& t = env.lamps[size_t(l.type)];
         SelectedLamp s;
         s.type = l.type;
         s.lamp = idx;
+        s.rgb = l.rgb;
         if (l.kind == 0) {
             s.dir = render::normalize(l.pos);
             s.w = 1;
@@ -74,6 +83,7 @@ std::vector<SelectedLamp> CoursePointLights::candidates(const SunParams& env, co
         out.push_back(s);
     }
     std::stable_sort(out.begin(), out.end(), [](const SelectedLamp& a, const SelectedLamp& b) { return a.w > b.w; });
+    if (out.size() > 9) out.resize(9);
     return out;
 }
 
@@ -93,6 +103,7 @@ std::vector<ReflectionDisc> CoursePointLights::reflection_discs(const SunParams&
         ReflectionDisc d;
         d.pos = l.pos;
         d.rgba = t.disc_rgba;
+        for (size_t i = 0; i < 3; ++i) d.rgba[i] *= l.rgb[i];
         d.sqrt_w = std::sqrt(std::max(0.0f, s.w));
         d.size = t.disc_size;
         out.push_back(d);

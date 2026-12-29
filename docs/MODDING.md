@@ -1417,6 +1417,50 @@ is shown in Settings → Display → Weather effects (Automatic, Full, Reduced, 
 `[weather]` does not know, or a key it does not have, leaves the course out, with the error
 in the mod's errors.
 
+### Night and day
+
+A course's INI file can light a day course for the night, or a night course for the day. The
+course file stays as it is: the game lights its models again as it loads them, so a frame costs
+what the course's own does. New Season's `n_akasaka` (Tokyo R246 on a wet night), `d_route5`
+and `d_route11` (Special Stage Routes 5 and 11 by day) are made this way.
+
+```ini
+[parts]
+sky = route11                       ; the sky and the environment (fog, cars' light) are parts, as ever
+environment = route11
+
+[light]
+pictures = courses/night/akasaka.txt ; what the scenery's pictures are (a file of the mod)
+signs = courses/night/neon.png       ; the picture of the signs it puts up, if any
+ambient = 0.19, 0.21, 0.33           ; what is left of the course's own light: red, green, blue (above 1: brighter)
+windows = 0.5                        ; the share of windows lit
+glow = 1                             ; the brightness of signs and interiors
+lamp = 1.0, 0.80, 0.52               ; the street lamps' color
+lamp_light = 1.35                    ; how much light they give
+lamp_reach = 26                      ; and how far, in metres
+```
+
+The list has a line per picture: its key (16 hexadecimal digits: FNV-1a, 64 bit, of its width, its height
+and its texels, `course::picture_key`; the same on every release of the disc) and what it is. `;` starts a comment.
+
+| Line | The picture is |
+|---|---|
+| `<key> glow [brightness]` | a sign or a light: it shines |
+| `<key> interior [brightness]` | a shop window's inside: it shines, warm |
+| `<key> windows <threshold>` | a building's front: texels darker than the threshold (below 0: the blue ones) are panes, lit here and there |
+| `<key> panes` | the same, for a picture of panes alone |
+| `<key> glass [share]` | glass that shows a painted sky: this share of it is left |
+| `<key> lamp <u> <v>` | a street lamp, its bulb at that place of the picture: it glows, and lights the road and walls near it |
+| `<key> day` | a night course's tower block: pale walls, its lit windows dark glass |
+| `<key> haze` | a night skyline, by day |
+| `cell <x> <y> <w> <h> <r> <g> <b>` | a part of the signs' picture (texels), and the light it gives |
+| `sign <x> <y> <z> <yaw> <w> <h> <cell> <node>` | a sign standing there (metres, degrees; cell: counted from 0), drawn with that node of the scenery |
+
+Pictures the list does not name are plain surfaces. At night the cars are lit by the lamps and signs near them, as on
+the disc's night courses. With an `ambient` above 1 the course is a day's: its own street lamps no longer light the cars. On a wet road everything that shines is in the road's reflection. A key or a line it
+does not know leaves the course out, with the error in the mod's errors. `[light]` is not carried in a course sent to
+the other players of an online room: they need the mod.
+
 ### Building a course's layout in Blender
 
 A course `.glb` (`gt3tool course-obj <iso> <course> <outdir> glb`) holds what the race reads of

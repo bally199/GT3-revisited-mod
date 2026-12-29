@@ -268,15 +268,15 @@ CarLook RaceScreen::car_look(const sim::VehicleState& s, bool player, size_t slo
         render::Vec3 p{s.position.x, s.position.y, s.position.z};
         std::vector<SelectedLamp> sel = point_lights_.select(e, p, car_lamp_index(s, slot));
         render::ItemLights& il = item_lights_.emplace_back();
-        for (int i = 0; i < 3; ++i) il.ambient[i] = e.global_ambient[size_t(i)];
+        for (int i = 0; i < 3; ++i) il.ambient[i] = e.global_ambient[size_t(i)] + point_lights_.night_ambient()[size_t(i)];
         for (const SelectedLamp& l : sel) {
             const SunParams::LampType& t = e.lamps[size_t(l.type)];
             int k = il.count++;
             for (int i = 0; i < 3; ++i) {
-                il.ambient[i] += t.ambient[size_t(i)] * l.w;
+                il.ambient[i] += t.ambient[size_t(i)] * l.w * l.rgb[size_t(i)];
                 il.dir[k][i] = (&l.dir.x)[i];
-                il.diffuse[k][i] = t.diffuse[size_t(i)] * l.w;
-                il.specular[k][i] = t.specular[size_t(i)] * l.w;
+                il.diffuse[k][i] = t.diffuse[size_t(i)] * l.w * l.rgb[size_t(i)];
+                il.specular[k][i] = t.specular[size_t(i)] * l.w * l.rgb[size_t(i)];
             }
             look.lamp_shear[k] = render::Vec3{-l.dir.x, 0, -l.dir.z} * e.shadow_len;
             look.lamp_alpha[k] = t.shadow_alpha * l.w;
@@ -1653,7 +1653,10 @@ size_t RaceScreen::add_wet_road(const render::Vec3& eye, const render::Mat4& vie
         if (!v) return;
         render::Mat4 mir;
         if (!CarVisual::road_mirror(s, mir)) return;
-        if (wet_.params().cars) v->add_mirror_items(wet_items_, s, su, eye, mirrored);
+        // (Where the reflection is made, on bigger pictures than GT3's: a far car is its lamps' streaks alone, a few blurred texels.)
+        const render::Vec3 away{s.position.x - eye.x, s.position.y - eye.y, s.position.z - eye.z};
+        const bool near = !wet_.made() || (dot(away, away) < 60.0f * 60.0f && dot(away, fwd) > -6.0f);
+        if (wet_.params().cars && near) v->add_mirror_items(wet_items_, s, su, eye, mirrored);
         if (!v->lamps().empty()) cars.push_back({&v->lamps(), v->body_matrix(s, su), mir, brake_lamps_.factor(idx), brake_lamps_.now(idx)});
     };
     add(car_visual_.get(), render_state_, vehicle_->setup(), 0);

@@ -152,12 +152,14 @@ void RaceScreen::start(App& app, const Replay* replay) {
             if (!h.hit || h.normal.y < 0.05f) return std::nullopt;
             return h.height;
         });
+        if (ahead && ahead->scene && db_.course_night(ce.label)) ahead->scene.reset(); // (built by day)
         if (ahead && ahead->scene) {
             course_scene_ = std::move(ahead->scene);
             ahead->uploads.run();
             LOG_INFO("Race: course %s built ahead by the menus", ce.label.c_str());
         } else {
-            course_scene_ = std::make_unique<CourseScene>(*app.gpu(), *course, ce.label, preset_.sheen);
+            course_scene_ = std::make_unique<CourseScene>(*app.gpu(), *course, ce.label, preset_.sheen,
+                                                          db_.course_night(ce.label).get());
         }
         for (race::SceneryFade& f : scenery_fades_) f.reset();
         // The brake parts inside the race cars' wheels (loaded before every race).
@@ -242,6 +244,18 @@ void RaceScreen::start(App& app, const Replay* replay) {
                 course_scene_->set_lights(cl);
             }
             point_lights_.load(cf.section(*course, course::kSlotRoad)); // night lamp list (point-light courses)
+            const std::shared_ptr<const course::NightLook> relit = db_.course_night(ce.label);
+            if (relit && relit->day()) point_lights_ = {}; // (by day its cars are lit by the sun)
+            if (relit && !relit->day() && course_scene_ && !course_scene_->night_lamps().empty() && !point_lights_.active()) {
+                std::vector<race::CourseLamp> lit;
+                for (const course::NightLamp& l : course_scene_->night_lamps()) {
+                    race::CourseLamp c;
+                    c.pos = {l.pos[0], l.pos[1], l.pos[2]};
+                    for (size_t k = 0; k < 3; ++k) c.rgb[k] = l.rgb[k];
+                    lit.push_back(c);
+                }
+                point_lights_.set_night(std::move(lit), relit->ambient);
+            }
             if (app.gpu()) smoke_.load(*app.gpu(), cf.section(*course, 32), cf.section(*course, 26)); // tyre smoke / dust
             vol_spray_.load(cf.section(*course, 32)); // (the smoke's colors per surface, for the volumetric spray)
             // A mod course's weather (race/weather.h), at the player's level: the rain's streaks, the lightning's
@@ -270,12 +284,20 @@ void RaceScreen::start(App& app, const Replay* replay) {
             pylons_.load(app.gpu(), *course); // pylons / cones (GTRW list + slot 36 types)
             if (sun_.params().has_shadow) pylons_.set_shadow(sun_.params().shadow_rgb, sun_.params().shadow_alpha);
             wet_last_ = nullptr;
-            if (app.gpu()) wet_.load(*app.gpu(), *app.vfs(), *course, cf.section(*course, 32)); // wet-road reflection
+            if (app.gpu()) wet_.load(*app.gpu(), *app.vfs(), *course, cf.section(*course, 32), db_.course_night(ce.label).get(),
+                                      course_scene_ ? &course_scene_->night_lamps() : nullptr); // wet-road reflection
             if (point_lights_.active()) LOG_INFO("Race: %zu course lamps (point-light mode)", point_lights_.lamps().size());
             // Street / stadium lamps (slot 29, the lists picked by slot 2's visibility lists).
             std::optional<Bytes> flare = app.vfs()->read("race/flare.bin");
             lamps_.load(app.renderer(), app.gpu(), cf.section(*course, 29), cf.section(*course, 32), cf.section(*course, 2),
                         flare ? ByteSpan(*flare) : ByteSpan{});
+            if (const auto night = db_.course_night(ce.label); night && course_scene_ && !course_scene_->night_lamps().empty()) {
+                std::vector<render::Vec3> at;
+                for (const course::NightLamp& l : course_scene_->night_lamps())
+                    if (l.post) at.push_back({l.pos[0], l.pos[1], l.pos[2]});
+                lamps_.add_night(app.renderer(), app.gpu(), flare ? ByteSpan(*flare) : ByteSpan{}, at, night->lamp);
+                LOG_INFO("Race: night: %zu street lamps, %zu signs, %zu pictures known", at.size(), night->signs.size(), night->rules.size());
+            }
             car_lamps_.load(app.renderer(), app.gpu(), cf.section(*course, 32),
                             flare ? ByteSpan(*flare) : ByteSpan{}); // car lamp glows
             LOG_INFO("Race: car models from %s, car lamp glows %s", car_folder_.c_str(), car_lamps_.active() ? "on" : "off");

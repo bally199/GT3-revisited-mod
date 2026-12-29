@@ -2377,6 +2377,57 @@ std::vector<scene::Mesh> AnimatedNodes::meshes() const {
     return out;
 }
 
+void AnimatedNodes::relight(const std::function<void(scene::Mesh&, bool, std::vector<u32>&)>& f) {
+    std::map<const Part*, Matrix> placed; // (where a node first draws it; a flip-book's pictures come in turn)
+    const State start = state();
+    for (int step = 0; step < 400 && placed.size() < parts_.size(); ++step) {
+        for (size_t i = 0; i < nodes_.size(); ++i)
+            for (const Draw& d : draws(i))
+                if (const auto it = parts_.find(key(d)); it != parts_.end())
+                    placed.emplace(&it->second, d.has_matrix ? d.matrix : Draw{}.matrix);
+        update(0.1f);
+    }
+    set_state(start);
+    for (auto& [k, p] : parts_) {
+        const auto at = placed.find(&p);
+        const Matrix m = at == placed.end() ? Draw{}.matrix : at->second;
+        // The way back (rows of cofactors over the determinant).
+        const float c0 = m[5] * m[10] - m[6] * m[9], c1 = m[6] * m[8] - m[4] * m[10], c2 = m[4] * m[9] - m[5] * m[8];
+        const float det = m[0] * c0 + m[1] * c1 + m[2] * c2;
+        const bool there = std::fabs(det) > 1e-9f;
+        const float inv[9] = {c0, m[2] * m[9] - m[1] * m[10], m[1] * m[6] - m[2] * m[5], c1, m[0] * m[10] - m[2] * m[8],
+                              m[2] * m[4] - m[0] * m[6], c2, m[1] * m[8] - m[0] * m[9], m[0] * m[5] - m[1] * m[4]};
+        const bool morphs = p.key1.size() != p.key0.size() || !std::equal(p.key0.begin(), p.key0.end(), p.key1.begin(), [](const scene::Vertex& a, const scene::Vertex& b) {
+            return std::equal(a.pos, a.pos + 3, b.pos) && a.uv[0] == b.uv[0] && a.uv[1] == b.uv[1];
+        });
+        scene::Mesh mesh;
+        mesh.vertices = p.key0, mesh.indices = p.indices, mesh.primitives = p.primitives;
+        if (there)
+            for (scene::Vertex& v : mesh.vertices) {
+                const float q[3] = {v.pos[0], v.pos[1], v.pos[2]};
+                for (size_t i = 0; i < 3; ++i) v.pos[i] = m[i] * q[0] + m[4 + i] * q[1] + m[8 + i] * q[2] + m[12 + i];
+            }
+        std::vector<u32> from;
+        f(mesh, morphs, from);
+        if (there)
+            for (scene::Vertex& v : mesh.vertices) {
+                const float q[3] = {v.pos[0] - m[12], v.pos[1] - m[13], v.pos[2] - m[14]};
+                for (size_t i = 0; i < 3; ++i) v.pos[i] = (inv[3 * i] * q[0] + inv[3 * i + 1] * q[1] + inv[3 * i + 2] * q[2]) / det;
+            }
+        if (morphs) {
+            if (from.size() != mesh.vertices.size()) continue;
+            std::vector<scene::Vertex> key0, key1;
+            for (size_t i = 0; i < from.size(); ++i) {
+                key0.push_back(p.key0[from[i]]), key1.push_back(from[i] < p.key1.size() ? p.key1[from[i]] : p.key0[from[i]]);
+                key0.back().color = key1.back().color = mesh.vertices[i].color;
+            }
+            p.key0 = std::move(key0), p.key1 = std::move(key1);
+        } else
+            p.key0 = p.key1 = std::move(mesh.vertices);
+        p.indices = std::move(mesh.indices), p.primitives = std::move(mesh.primitives);
+    }
+}
+
 void AnimatedNodes::rebase_textures(int base) {
     for (auto& [k, p] : parts_)
         for (scene::Primitive& q : p.primitives)

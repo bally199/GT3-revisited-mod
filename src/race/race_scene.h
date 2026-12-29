@@ -9,6 +9,7 @@
 #include "race/clut_animations.h"
 #include "race/driver_seat.h"
 #include "race/hood_camera.h"
+#include "formats/course/night.h"
 #include "race/occluder.h"
 #include "race/procedural_cameras.h"
 #include "race/scenery_fade.h"
@@ -39,7 +40,11 @@ public:
 
     // Builds the models from a decompressed course file.
     // `sheen`: draw the road sheen passes (gtm1::Options::road_sheen).
-    CourseScene(render::GpuContext& ctx, ByteSpan course_file, const std::string& name, bool sheen = true);
+    // `night`: a day course lit for the night (formats/course/night.h), null: as it is.
+    CourseScene(render::GpuContext& ctx, ByteSpan course_file, const std::string& name, bool sheen = true,
+                const course::NightLook* night = nullptr);
+    // The night's street lamps (none by day).
+    const std::vector<course::NightLamp>& night_lamps() const { return night_lamps_; }
 
     // Appends draw items for a camera at `eye`: sky, backdrop, scenery and, on courses that
     // have one, the licence course line right after the scenery. The game draws that line in
@@ -130,6 +135,7 @@ private:
     int moving_built_ = 0;
     bool frame_alpha_ = false; // the scenery draws with the PS2's frame alpha (sheen masks)
     Occluder occluder_;
+    std::vector<course::NightLamp> night_lamps_;
     std::unique_ptr<render::GpuModel> scenery_, line_, backdrop_, sky_, sky_low_;
     CourseStats stats_;
     float horizon_[3] = {0.62f, 0.70f, 0.80f};

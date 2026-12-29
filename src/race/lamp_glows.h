@@ -101,6 +101,9 @@ public:
     // `vls0` = slot 2 (which lamp lists to visit), `flare` = race/flare.bin (empty: a
     // procedural stand-in sprite). `gpu`: the sprites for the 3D views too.
     void load(SDL_Renderer* r, render::GpuContext* gpu, ByteSpan gtfx, ByteSpan env0, ByteSpan vls0, ByteSpan flare);
+    // The street lamps of a day course lit for the night (formats/course/night.h), after load(): beside its own.
+    void add_night(SDL_Renderer* r, render::GpuContext* gpu, ByteSpan flare, const std::vector<render::Vec3>& at,
+                   const std::array<float, 3>& rgb);
     size_t count() const { return count_; }
     void tick(double seconds) { time_ += seconds; }
     // Every course lamp whose type has a positive intensity: its position, color, intensity and range (the
@@ -134,7 +137,8 @@ public:
 private:
     std::vector<std::vector<Lamp>> lists_; // GTFX lists, one per slot 1 node
     size_t count_ = 0;
-    std::array<LampType, 8> types_{};
+    std::vector<Lamp> night_;                // add_night's
+    std::array<LampType, 9> types_{};      // the course's eight, the night lamps'
     course::Visibility vis_;
     Flare flare_;
     render::SpriteTexture glow_; // stand-in when race/flare.bin is missing

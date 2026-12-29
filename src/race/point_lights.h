@@ -30,6 +30,7 @@ struct CourseLamp {
     int type = 0;
     render::Vec3 axis{0, 1, 0}, pos;
     float kind = 1;
+    std::array<float, 3> rgb{1, 1, 1}; // (a made night's lamps: over the record's colours)
 };
 
 struct SelectedLamp {
@@ -37,6 +38,7 @@ struct SelectedLamp {
     float w = 0;
     int type = 0;
     int lamp = -1; // index into lamps()
+    std::array<float, 3> rgb{1, 1, 1};
 };
 
 // A lamp's disc in the car reflection map (GT3 draws them over the sky / scenery map before
@@ -60,6 +62,10 @@ class CoursePointLights {
 public:
     // `gtrw` = course file slot 28. Inactive (day course) when byte +0x21 is 0.
     void load(ByteSpan gtrw);
+    // Ours: a day course lit for the night (formats/course/night.h). Its road names no lamps: a car takes the nine
+    // strongest of those near it. `ambient`: the night's light from all round.
+    void set_night(std::vector<CourseLamp> lamps, const std::array<float, 3>& ambient);
+    const std::array<float, 3>& night_ambient() const { return night_ambient_; }
     bool active() const { return active_ && !lamps_.empty(); }
     const std::vector<CourseLamp>& lamps() const { return lamps_; }
     // Up to four lamps for a car at `p` whose front-left wheel is over lamp index `hint`
@@ -73,7 +79,8 @@ public:
 private:
     // The nine lamps around `hint` with their weights, strongest first (stable).
     std::vector<SelectedLamp> candidates(const SunParams& env, const render::Vec3& p, int hint) const;
-    bool active_ = false;
+    bool active_ = false, near_ = false;
+    std::array<float, 3> night_ambient_{};
     std::vector<CourseLamp> lamps_;
 };
 

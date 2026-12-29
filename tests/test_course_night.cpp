@@ -1,0 +1,196 @@
+// Courses lit for another time of day (formats/course/night.h, docs/MODDING.md "Night and day"): the list's lines, what
+// each kind of picture becomes, and the New Season mod's three courses against the disc.
+
+#include "test_framework.h"
+
+#include "base/file.h"
+#include "formats/course/course_model.h"
+#include "formats/course/night.h"
+#include "formats/model/gtm1.h"
+#include "game/data/car_database.h"
+#include "vfs/vfs.h"
+#include "vfs/vfs.h"
+
+#include <algorithm>
+#include <cmath>
+#include <cstdio>
+#include <filesystem>
+
+using namespace gt3r;
+using namespace gt3r::course;
+
+namespace {
+
+scene::Texture picture(const char* name, u32 w, u32 h, auto&& texel) {
+    scene::Texture t;
+    t.name = name, t.width = w, t.height = h;
+    std::vector<u32> px;
+    for (u32 y = 0; y < h; ++y)
+        for (u32 x = 0; x < w; ++x) px.push_back(texel(x, y));
+    t.rgba = std::move(px);
+    return t;
+}
+
+// A 10 m square facing up at height y, in `texture`.
+void square(scene::Mesh& m, float x, float y, float z, int texture, u32 color, u32 flags = scene::kUnlit) {
+    const u32 base = u32(m.vertices.size());
+    for (int k = 0; k < 4; ++k) {
+        scene::Vertex v;
+        v.pos[0] = x + float(k & 1) * 10, v.pos[1] = y, v.pos[2] = z + float(k >> 1) * 10;
+        v.uv[0] = float(k & 1), v.uv[1] = float(k >> 1), v.color = color;
+        m.vertices.push_back(v);
+    }
+    scene::Primitive p;
+    p.texture = texture, p.flags = flags, p.first_index = u32(m.indices.size()), p.index_count = 6;
+    for (const u32 i : {0u, 1u, 2u, 2u, 1u, 3u}) m.indices.push_back(base + i);
+    m.primitives.push_back(p);
+}
+
+std::string hex(u64 k) {
+    char b[24];
+    std::snprintf(b, sizeof b, "%016llx", static_cast<unsigned long long>(k));
+    return b;
+}
+
+float red(const scene::Mesh& m, const scene::Primitive& p) {
+    float most = 0;
+    for (u32 i = p.first_index; i < p.first_index + p.index_count; ++i)
+        most = std::max(most, float(m.vertices[m.indices[i]].color & 0xFF) / (p.flags & scene::kVertexColor2x ? 128.0f : 255.0f));
+    return most;
+}
+
+} // namespace
+
+TEST(course_night_list) {
+    const IniDocument ini = IniDocument::parse("[light]\npictures = a.txt\nsigns = s.png\nambient = 0.1, 0.2, 0.3\nwindows = 0.5\n");
+    CHECK(night_list(ini) == "a.txt" && night_signs(ini) == "s.png");
+    CHECK(night_list(IniDocument::parse("[course]\nname = A\n")).empty());
+    const NightLook n = night_look(ini, "; a comment\n0123456789abcdef glow 0.8 ; a sign\n0000000000000001 windows 0.4\n"
+                                        "0000000000000002 lamp 0.5 0.25\ncell 0 0 32 64 1 0 0\nsign 1 2 3 90 2 4 0 7\n\n");
+    CHECK(n.rules.size() == 3 && n.signs.size() == 1 && n.cells.size() == 1);
+    CHECK(n.rules.at(0x0123456789abcdefull).kind == NightLook::Rule::Glow && n.rules.at(2).b == 0.25f);
+    CHECK(n.signs[0].node == 7 && n.signs[0].yaw == 90 && n.windows == 0.5f && n.ambient[2] == 0.3f && !n.day());
+    CHECK(night_look(IniDocument::parse("[light]\npictures = a\nambient = 2, 2, 2\n"), "0000000000000001 day\n").day());
+    auto throws = [](const char* text, const char* list) {
+        try {
+            const IniDocument i = IniDocument::parse(text);
+            night_list(i);
+            night_look(i, list);
+        } catch (const FormatError&) {
+            return true;
+        }
+        return false;
+    };
+    const char* good = "[light]\npictures = a\n";
+    CHECK(!throws(good, "0000000000000001 glow\n"));
+    for (const char* list : {"", "01 glow\n", "000000000000000g glow\n", "0000000000000001 shines\n", "0000000000000001 lamp 0.5\n", "0000000000000001 glow x\n",
+                             "0000000000000001 glow\nsign 1 2 3\n", "0000000000000001 glow\nsign 1 2 3 0 1 1 0 0\n", "0000000000000001 glow\ncell 0 0 1 nan 1 1 1\n"})
+        CHECK(throws(good, list));
+    for (const char* text : {"[light]\n", "[light]\npictures = a\nmoon = 1\n", "[light]\npictures = a\nambient = 1, 2\n", "[light]\npictures = a\nwindows = 2\n"})
+        CHECK(throws(text, "0000000000000001 glow\n"));
+}
+
+TEST(course_night_model) {
+    scene::Model m;
+    m.textures.push_back(picture("road", 4, 4, [](u32, u32) { return 0xFF808080u; }));
+    m.textures.push_back(picture("sign", 4, 4, [](u32, u32) { return 0xFF2020F0u; }));
+    m.textures.push_back(picture("front", 32, 32, [](u32 x, u32 y) { return x % 8 < 5 && y % 8 < 5 ? 0xFF201810u : 0xFFC0C0C0u; }));
+    m.textures.push_back(picture("lamp", 4, 4, [](u32 x, u32) { return x < 2 ? 0xFFFFFFFFu : 0u; }));
+    scene::Mesh me;
+    square(me, 0, 0, 0, 0, 0xFFFFFFFFu);     // the road under the lamp
+    square(me, 300, 0, 0, 0, 0xFFFFFFFFu);   // and away from it
+    square(me, 300, 20, 0, 1, 0xFF808080u);  // a sign
+    square(me, 300, 40, 0, 2, 0xFFFFFFFFu);  // a building's front
+    square(me, 0, 8, 0, 3, 0xFFFFFFFFu);     // the lamp's head
+    m.meshes.push_back(me);
+    const std::string list = hex(picture_key(m.textures[1])) + " glow 1\n" + hex(picture_key(m.textures[2])) + " windows 0.4\n" +
+                             hex(picture_key(m.textures[3])) + " lamp 0.5 0.5\n";
+    const NightLook night = night_look(IniDocument::parse("[light]\npictures = a\nambient = 0.2, 0.2, 0.3\nwindows = 0.5\n"), list);
+    const std::vector<NightLamp> lamps = night_lamps(m, night);
+    CHECK(lamps.size() == 1);
+    CHECK(std::fabs(lamps[0].pos[0] - 5.0f) < 0.01f);
+    CHECK(std::fabs(lamps[0].pos[1] - 8.0f) < 0.01f);
+    scene::Model dark = m;
+    apply_night(dark, night, lamps);
+    const scene::Mesh& d = dark.meshes[0];
+    CHECK(d.primitives.size() == 5);
+    for (const u32 i : d.indices) CHECK(i < d.vertices.size());
+    CHECK(std::fabs(red(d, d.primitives[1]) - 0.2f) < 0.01f); // what is left of the day
+    CHECK(red(d, d.primitives[0]) > 0.5f);          // the lamp's light under it
+    CHECK(red(d, d.primitives[2]) > 0.95f);         // the sign shines
+    CHECK(d.primitives[0].index_count > 6);         // (cut finer for the light to show)
+    // The front is a picture of its own, some of its panes lit and some dark; the disc's pictures stay as they are.
+    const int front = d.primitives[3].texture;
+    CHECK(front >= 4 && size_t(front) < dark.textures.size());
+    CHECK(picture_key(dark.textures[2]) == picture_key(m.textures[2]));
+    int lit = 0, unlit = 0;
+    for (u32 y = 2; y < 32; y += 8)
+        for (u32 x = 2; x < 32; x += 8) (int(dark.textures[size_t(front)].rgba.vec()[y * 32 + x] & 0xFF) > 90 ? lit : unlit) += 1;
+    CHECK(lit > 1 && unlit > 1);
+    // Daylight over a night course: brighter than its pictures alone.
+    const NightLook day = night_look(IniDocument::parse("[light]\npictures = a\nambient = 1.8, 1.8, 1.8\n"), list);
+    scene::Model bright = m;
+    apply_night(bright, day, {});
+    CHECK(std::fabs(red(bright.meshes[0], bright.meshes[0].primitives[1]) - 1.8f) < 0.02f);
+}
+
+// New Season's Tokyo by night and Special Stage Routes by day: they load, and their lists know the disc's pictures.
+TEST(course_night_new_season) {
+    Disc* disc = test::test_disc();
+    if (!disc) SKIP("needs GT3R_DISC");
+    const std::filesystem::path mods = test::temp_dir("course_night_mod") / "mods";
+    std::filesystem::create_directories(mods);
+    std::filesystem::copy(std::filesystem::path(GT3R_SOURCE_DIR) / "examples/mods/new_season", mods / "new_season", std::filesystem::copy_options::recursive);
+    auto vfs = std::make_shared<Vfs>(&disc->volume());
+    vfs->scan_mods(mods.generic_string(), nullptr);
+    data::CarDatabase db;
+    CHECK(db.load([vfs](const std::string& p) { return vfs->read(p); }));
+    CHECK(!db.course_night("s_trialmt") && !db.course_night("akasaka"));
+    for (const char* label : {"n_akasaka", "d_route5", "d_route11"}) {
+        const auto look = db.course_night(label);
+        CHECK(look != nullptr);
+        if (!look) continue;
+        CHECK(look->day() == (label[0] == 'd'));
+        const std::optional<Bytes> file = vfs->read(course_file_path(*vfs, label));
+        CHECK(file.has_value());
+        if (!file) continue;
+        CourseModelOptions o;
+        o.backdrop = true;
+        std::vector<gtm1::AnimatedNodes> moving;
+        const scene::Model m = build_course_model(*file, o, label, nullptr, &moving);
+        size_t known = 0;
+        std::vector<u64> seen;
+        for (const scene::Texture& t : m.textures) {
+            const u64 k = picture_key(t);
+            if (look->rules.count(k) && std::find(seen.begin(), seen.end(), k) == seen.end()) seen.push_back(k), ++known;
+        }
+        std::printf("  %s: %zu of %zu pictures of the list are the disc's, %zu signs\n", label, known, look->rules.size(), look->signs.size());
+        CHECK(known * 10 >= look->rules.size() * 9);
+        if (label[0] == 'd') continue;
+        // Some of its street lamps stand in the nodes whose flags and crowds move: those are lit like the others.
+        CHECK(night_lamps(m, *look).size() > 200);
+        CHECK(night_lamps(m, *look, &moving).size() > night_lamps(m, *look).size() + 40);
+        CourseModelOptions dark = o;
+        dark.night = look.get();
+        std::vector<gtm1::AnimatedNodes> lit;
+        const scene::Model n = build_course_model(*file, dark, label, nullptr, &lit);
+        CHECK(lit.size() == moving.size());
+        int darker = 0, brighter = 0;
+        for (size_t i = 0; i < std::min(lit.size(), moving.size()); ++i) {
+            const std::vector<scene::Mesh> was = moving[i].meshes(), is = lit[i].meshes();
+            CHECK(was.size() == is.size());
+            for (size_t k = 0; k < std::min(was.size(), is.size()); ++k) {
+                // The same place: its bounds are the ones it had.
+                for (int axis = 0; axis < 3; ++axis) {
+                    float lo[2] = {1e9f, 1e9f}, hi[2] = {-1e9f, -1e9f};
+                    for (const scene::Vertex& v : was[k].vertices) lo[0] = std::min(lo[0], v.pos[axis]), hi[0] = std::max(hi[0], v.pos[axis]);
+                    for (const scene::Vertex& v : is[k].vertices) lo[1] = std::min(lo[1], v.pos[axis]), hi[1] = std::max(hi[1], v.pos[axis]);
+                    CHECK(std::fabs(lo[0] - lo[1]) < 0.02f && std::fabs(hi[0] - hi[1]) < 0.02f);
+                }
+                for (const u32 at : is[k].indices) CHECK(at < is[k].vertices.size());
+                for (const scene::Vertex& v : is[k].vertices) ((v.color & 0xFF) < 0x48 ? darker : brighter) += 1;
+            }
+        }
+        CHECK(darker > 100 && brighter > 100);
+    }
+}

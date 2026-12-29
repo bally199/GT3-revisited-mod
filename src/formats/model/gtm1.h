@@ -23,6 +23,7 @@
 #include "scene/model.h"
 
 #include <array>
+#include <functional>
 #include <map>
 #include <memory>
 #include <optional>
@@ -512,6 +513,9 @@ public:
     void build(size_t i, const std::vector<Draw>& draws, scene::Mesh& mesh) const;
     // Adds `base` to the parts' texture indices (their model's textures appended to others).
     void rebase_textures(int base);
+    // Has `f` light each part again (course::apply_night), given as a mesh placed where its node first draws it. `f`
+    // may cut a part finer, but not one that `morphs`, and says in `from` which vertex each of a morphing part's is.
+    void relight(const std::function<void(scene::Mesh& part, bool morphs, std::vector<u32>& from)>& f);
     // The same nodes as data, at the animators' start values (throws FormatError for a draw two
     // animators move, which no disc model has).
     MovingParts moving_parts() const;
