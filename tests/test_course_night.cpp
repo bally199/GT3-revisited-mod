@@ -159,7 +159,7 @@ TEST(course_night_new_season) {
     data::CarDatabase db;
     CHECK(db.load([vfs](const std::string& p) { return vfs->read(p); }));
     CHECK(!db.course_night("s_trialmt") && !db.course_night("akasaka"));
-    for (const char* label : {"n_akasaka", "n_trialmt", "n_grandvalley", "n_deepforest", "n_apricot", "n_montecarlo", "d_route5", "d_route11"}) {
+    for (const char* label : {"n_akasaka", "n_trialmt", "w_trialmt", "n_grandvalley", "n_deepforest", "n_apricot", "n_montecarlo", "d_route5", "d_route11"}) {
         const auto look = db.course_night(label);
         CHECK(look != nullptr);
         if (!look) continue;
