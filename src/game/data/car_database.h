@@ -292,6 +292,7 @@ struct ModCourse {
     std::string map;     // the course picker's map
     std::string picture; // the still behind the course picker (4:3)
     course::CourseWeather weather; // [weather]: drawn and played over the course (race/weather.h), not in its file
+    std::string base;    // a recipe's base course by its label, whose pictures stand for those it has none of its own
 };
 
 struct Regulation {

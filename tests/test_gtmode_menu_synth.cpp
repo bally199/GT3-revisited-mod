@@ -1545,6 +1545,53 @@ TEST(gtmode_synth_game_complete_prize) {
     CHECK(draws_named(f, "gtmode_complete").size() == 1 && draws_named(f, "solo_race_clear").empty());
 }
 
+// Two prize cars at once (a series' and the whole game's): one page shows them in turn, and OK comes with the last. A Confirm
+// while the prize money counts makes no refusal sound.
+TEST(gtmode_menu_prize_cars_on_one_page) {
+    World world;
+    auto data = std::make_shared<game::GtData>();
+    CHECK(data->load(world.read));
+    GameFlow f(world.read, "US");
+    game::GtModeSession* s = start_title(f);
+    CHECK(s != nullptr);
+    if (!s) return;
+    game::GtMode& gt = s->gt();
+    gt.state().credits = 100000;
+    CHECK(gt.buy_car(w::kCoupe) == 0);
+    for (const std::string& c : data->race_codes)
+        if (c != "Gsyn_e_0001") gt.state().race_best[c] = 0;
+    for (const char* k : {"gt_mode", "r_r", "beginner", "Gsyn_e_0001"}) choose(f, k);
+    CHECK(f.controller()->set_focus("Gsyn_e_0001"));
+    choose(f, "Gsyn_e_0001");
+    choose(f, "menu1");
+    std::optional<GameRequest> r = wait_request(f);
+    CHECK(r.has_value());
+    if (!r) return;
+    finish_game(f, win(*r));
+    CHECK(page(f) == "gtmode_mini");
+    f.take_sounds();
+    for (int i = 0; i < 3; ++i) press(f, MenuKey::Confirm);
+    const std::vector<std::string> sounds = f.take_sounds();
+    CHECK(std::find(sounds.begin(), sounds.end(), "disable") == sounds.end());
+    for (int i = 0; i < 300; ++i) f.tick(0);
+    press(f, MenuKey::Confirm);
+    CHECK(page(f) == "car_get" && gt.state().garage.size() == 3);
+    std::set<std::string> shown;
+    int frames = 0;
+    for (; frames < 4000 && f.controller()->ignoring_control(); ++frames) {
+        std::string car;
+        int paint = 0;
+        if (game::car_for_widget("car_get", "render_model", car, paint)) shown.insert(car);
+        CHECK(page(f) == "car_get" && !f.controller()->item_enabled(0));
+        f.tick(0);
+    }
+    CHECK(shown.size() == 2 && f.controller()->item_enabled(0));
+    f.tick(0);
+    press(f, MenuKey::Confirm);
+    for (int i = 0; i < 120; ++i) f.tick(0);
+    CHECK(page(f) != "car_get");
+}
+
 namespace {
 
 // Ticks `frames` frames; for each condition the frame (0 = now) on which it first held, -1

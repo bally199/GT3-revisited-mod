@@ -57,13 +57,14 @@ scene::Model GridBoxes::build(const std::vector<Place>& places, const Ground& gr
                 const float along = length * float(i + (k == 1 || k == 2)) / float(n), across = (k >= 2 ? 0.5f : -0.5f) * width;
                 const float ahead = a[0] + ux * along - uy * across, side = a[1] + uy * along + ux * across;
                 const float x = p.pos.x + f.x * ahead + right.x * side, z = p.pos.z + f.z * ahead + right.z * side;
-                float h = 0, light = 1;
+                float h = 0;
+                render::Vec3 light{1, 1, 1};
                 on = ground(x, z, p.pos.y + 1.0f, h, light) && std::fabs(h - p.pos.y) < 1.0f;
-                const u32 c = u32(std::lround(std::clamp(light, 0.0f, 1.0f) * 255));
+                const auto c = [](float l) { return u32(std::lround(std::clamp(l, 0.0f, 1.0f) * 255)); };
                 v[k].pos[0] = x, v[k].pos[1] = h + kLift, v[k].pos[2] = z;
                 v[k].normal[1] = 1;
                 v[k].uv[0] = x / 1.6f, v[k].uv[1] = z / 1.6f;
-                v[k].color = c | c << 8 | c << 16 | 0xFF000000u;
+                v[k].color = c(light.x) | c(light.y) << 8 | c(light.z) << 16 | 0xFF000000u;
             }
             if (!on) continue;
             const u32 first = u32(mesh.vertices.size());

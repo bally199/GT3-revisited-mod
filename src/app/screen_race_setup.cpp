@@ -1114,23 +1114,35 @@ void RaceScreen::load_grid_boxes(App& app) {
     grid_boxes_.clear();
     const track::Track* rt = track_ ? track_->runtime() : nullptr;
     if (!app.gpu() || !field_ || !rt || dirt_course()) return;
+    if (courses_[size_t(course_sel_)].label.find("montecarlo") != std::string::npos) return; // (its own paint goes on past 20)
     std::vector<race::GridBoxes::Place> places;
     for (const auto& [pos, fwd] : race::made_grid_places(*field_)) {
         const float len = std::sqrt(fwd.x * fwd.x + fwd.z * fwd.z);
         if (len > 0.1f) places.push_back({{pos.x, pos.y, pos.z}, {fwd.x / len, 0, fwd.z / len}});
     }
     if (places.empty()) return;
-    // (As bright as the scenery around: in the shade of the trees less, at night by the street lamps alone.)
-    const bool night = car_lamps_.active() && !weather_.any();
-    grid_boxes_.load(*app.gpu(), places, [&](float x, float z, float y, float& height, float& light) {
+    // The light on them: the course's light on a car's roof, less in the shade of the trees. (Under a sky borrowed for the
+    // rain the scenery keeps its daylight, and the paint too.)
+    render::DrawOptions lit;
+    sun_.params().day_car_lights(lit);
+    render::Vec3 sky{0.95f, 0.95f, 0.95f};
+    if (!weather_.any() && sun_.params().has_env && sun_.params().car_light_mask) {
+        const float up = std::max(0.0f, lit.light_dir.y);
+        const auto one = [&](int k) { return std::min(0.95f, 1.1f * (lit.light_ambient[k] + lit.light_diffuse[k] * up)); };
+        const float mean = (one(0) + one(1) + one(2)) / 3; // (half its tint; at night no darker than the lines beside)
+        const auto tint = [&](int k) { return std::max(0.22f, 0.9f * (one(k) + mean) / 2); };
+        sky = {tint(0), tint(1), tint(2)};
+    }
+    grid_boxes_.load(*app.gpu(), places, [&](float x, float z, float y, float& height, render::Vec3& light) {
         const sim::SurfaceHit h = track_->query().probe(x, z, y);
         if (!h.hit) return false;
         const RoadShade s = road_shade(rt->road(), x, z, y);
         height = h.height;
-        light = (night ? 0.30f : 0.95f) * (s.hit && !night ? 0.45f + 0.55f * s.a : 1.0f);
+        light = sky * (s.hit && !point_lights_.active() ? 0.45f + 0.55f * s.a : 1.0f);
         return true;
     });
-    LOG_INFO("Race: %zu start boxes painted behind the course's own%s", places.size(), grid_boxes_.active() ? "" : " (none on the road)");
+    LOG_INFO("Race: %zu start boxes painted behind the course's own%s (light %.2f %.2f %.2f)", places.size(), grid_boxes_.active() ? "" : ", none on the road",
+             double(sky.x), double(sky.y), double(sky.z));
 }
 
 // The opponents' cars as drawn and heard (a race's field, a free practice's): their paints (the event's entry ids, else the

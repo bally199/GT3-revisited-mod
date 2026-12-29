@@ -1349,9 +1349,13 @@ reflection mirrors that course's scenery.
 - `like = <course>` takes that course's road reflection settings (its environment's reflection
   pass: blend, blur, fog, mirrored cars and lamp streaks). The reflection itself needs its
   models: a base that has them (the Route 5 and Route 11 families), or the `road_reflection` part.
-  The other courses have none, and `like` alone changes nothing you see there.
+  On the other courses the game makes it when the road is wet: their own scenery mirrored below
+  the road, a mask from the road's wet surfaces and the sky's mean color, with the settings of
+  `like`.
 - The rest of a wet course's look (the overcast sky, the light) is the course's `sky` and
   `environment`: take them from the wet Route 5 as parts.
+
+A recipe without an `icon`, `logo` or `map` of its own shows its base course's in the menus.
 
 A recipe that sets neither `surface` nor `road` takes its base course's category (a recipe based
 on the wet Route 5 gets wet tires). Errors (an unknown part, a missing course or file) leave the
@@ -1385,6 +1389,7 @@ like = route5
 rain = heavy            ; off, light, heavy, or a number from 0 to 1
 lightning = on          ; or off
 darkness = 0.3          ; 0 to 1: the share of light taken from the picture
+car_light = 2.5         ; 0.25 to 4: how much of the environment's light the cars take
 ```
 
 - **rain**: streaks falling around the camera, slanted as the camera moves through them, and
@@ -1396,6 +1401,8 @@ darkness = 0.3          ; 0 to 1: the share of light taken from the picture
   replay flash at the same moments.
 - **darkness**: the picture darkened by that share; the lamps and the cars' lights glow through
   it. Each flash lifts it for a moment.
+- **car_light**: the cars' light times this. The wet Route 5's `environment` is a night's: over a
+  day course's scenery it leaves the cars almost black, and 2 to 3 brings them back.
 
 The weather lives in the INI only: it is not part of the course file. A recipe makes the
 same file with or without `[weather]`, `gt3tool course-recipe` writes no weather, and a mod

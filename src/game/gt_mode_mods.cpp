@@ -584,6 +584,14 @@ void patch_course_layout(const menu::flow::FileReader& read, MenuScene& scene) {
                 t.name = c.label;
                 set_picture(t, icons[c.label]);
                 hidden->elements.push_back(std::move(t));
+            } else if (!c.base.empty()) { // (a recipe without pictures: its base's)
+                for (size_t k = 0; k < hidden->elements.size(); ++k)
+                    if (hidden->elements[k].name == c.base) {
+                        Element t = hidden->elements[k];
+                        t.name = c.label;
+                        hidden->elements.push_back(std::move(t));
+                        break;
+                    }
             }
             Element d = doc_from;
             d.name = c.label + "_doc";
@@ -612,9 +620,19 @@ void add_course_art(MenuScene& scene, Page& pg, const data::CarDatabase& db) {
         hidden->elements.push_back(std::move(e));
     };
     for (const data::ModCourse& c : db.mod_courses()) {
-        add(c.label + "_mini", c.icon);
-        add(c.label + "_logo", c.logo);
-        add(c.label, c.map);
+        for (const auto& [suffix, path] : {std::pair<const char*, const std::string&>{"_mini", c.icon}, {"_logo", c.logo}, {"", c.map}}) {
+            if (!path.empty() || c.base.empty()) {
+                add(c.label + suffix, path);
+                continue;
+            }
+            for (size_t k = 0; k < hidden->elements.size(); ++k) // (a recipe without pictures: its base's)
+                if (hidden->elements[k].name == c.base + suffix) {
+                    Element e = hidden->elements[k];
+                    e.name = c.label + suffix;
+                    hidden->elements.push_back(std::move(e));
+                    break;
+                }
+        }
     }
 }
 

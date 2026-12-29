@@ -507,10 +507,11 @@ struct Car {
         u8 on = 0;     // the frame had a clutch pedal
         F engage;      // 1 the pedal up (the clutch engaged) .. 0 pressed home (open)
     } pedal;
-    // Ours too (RaceSetup::free_stuck): the steps a computer's car has pushed against something without moving, and the
-    // steps it still has to back away.
+    // Ours too (RaceSetup::free_stuck): where a computer's car was when it was last on the move, the steps it has had its
+    // throttle down without getting away from there, the steps it still has to back away, and how often it has tried.
     struct Stuck {
-        u16 held = 0, back = 0;
+        F x, y;
+        u16 held = 0, back = 0, tries = 0, moved = 0;
     } stuck;
 };
 

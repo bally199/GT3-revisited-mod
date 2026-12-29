@@ -21,8 +21,8 @@ public:
     struct Place {
         render::Vec3 pos, forward;
     };
-    // The road at (x, z) at or under y: its height, false off the road; `light` how bright the paint is there (0..1).
-    using Ground = std::function<bool(float x, float z, float y, float& height, float& light)>;
+    // The road at (x, z) at or under y: its height, false off the road; `light` the light on the paint there (0..1 each).
+    using Ground = std::function<bool(float x, float z, float y, float& height, render::Vec3& light)>;
     // The boxes as a model: one primitive over one texture. Pieces off the road are left out.
     static scene::Model build(const std::vector<Place>& places, const Ground& ground);
     void load(render::GpuContext& ctx, const std::vector<Place>& places, const Ground& ground);

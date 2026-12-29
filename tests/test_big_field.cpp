@@ -11,6 +11,7 @@
 #include "sim/exact/exact_snapshot.h"
 #include "race/backend.h"
 #include "race/exact_field.h"
+#include "race/grid_boxes.h"
 #include "race/exact_setup.h"
 #include "race/hud.h"
 #include "race/results.h"
@@ -694,6 +695,28 @@ TEST(big_field_made_passing_lines) {
     CHECK(ex::RaceRecord::parse(r.serialize()).free_stuck);
 }
 
+// The boxes painted for a bigger field's places: on the road ahead of the car, one a place, none off the road.
+TEST(big_field_grid_boxes) {
+    const auto flat = [](float x, float, float, float& h, render::Vec3& light) {
+        h = 2, light = {0.5f, 1, 1};
+        return x < 100;
+    };
+    const race::GridBoxes::Place at{{10, 2, 20}, {1, 0, 0}};
+    const scene::Model one = race::GridBoxes::build({at}, flat), two = race::GridBoxes::build({at, {{30, 2, 20}, {1, 0, 0}}}, flat);
+    CHECK(one.meshes.size() == 1 && one.meshes[0].indices.size() * 2 == two.meshes[0].indices.size());
+    for (const scene::Vertex& v : one.meshes[0].vertices) {
+        CHECK(v.pos[0] > 11.0f && v.pos[0] < 13.0f && v.pos[2] > 18.2f && v.pos[2] < 21.8f && v.pos[1] > 2.0f && v.pos[1] < 2.05f);
+        CHECK(v.color == 0xFFFFFF80u);
+    }
+    CHECK(race::GridBoxes::build({{{200, 2, 20}, {1, 0, 0}}}, flat).meshes.empty());
+    if (!database() || !program()) return;
+    // The places themselves: those past the course's table, none in a field GT3's size.
+    BigField own = make_field("Gsunday_e_0001", 5, false), big = make_field("Gsunday_e_0001", 19, true);
+    if (!own.race || !big.race) return;
+    CHECK(own.race->made_places().empty());
+    CHECK(big.race->made_places().size() == 20 - big.race->course().query->grid().size());
+}
+
 // RaceSetup::free_stuck: a computer's car that stands still with its throttle down backs away after 3 s, for a little over a second.
 TEST(stuck_car_backs_away) {
     ex::Car c;
@@ -701,11 +724,24 @@ TEST(stuck_car_backs_away) {
     int first = -1, steps = 0;
     for (int t = 0; t < 300; ++t)
         if (ex::back_away(c, true)) first = first < 0 ? t : first, ++steps;
-    CHECK(first == 179 && steps > 60 && steps < 120);
+    CHECK(first == 179 && steps > 60 && steps < 125);
+    // A wheel climbing a wall makes its speed jump about: still stuck, and each try goes further back.
+    c.stuck = {};
+    int runs = 0, longest = 0;
+    for (int t = 0, run = 0; t < 1500; ++t) {
+        c.speed = ex::F((t & 7) == 0 ? 2.0f : 0.0f);
+        run = ex::back_away(c, true) ? run + 1 : 0;
+        runs += run == 1, longest = std::max(longest, run);
+    }
+    CHECK(runs >= 4 && longest > steps);
+    c.speed = {};
     c.stuck = {};
     for (int t = 0; t < 300; ++t) CHECK(!ex::back_away(c, false)); // (not before the start)
     c.driver_kind = 3; // nor in the pits
     for (int t = 0; t < 300; ++t) CHECK(!ex::back_away(c, true));
-    c.driver_kind = 0, c.speed = ex::F(5.0f); // nor on the move
-    for (int t = 0; t < 300; ++t) CHECK(!ex::back_away(c, true));
+    c.driver_kind = 0; // nor on the move
+    for (int t = 0; t < 300; ++t) {
+        c.pos.x = ex::F(0.08f * float(t));
+        CHECK(!ex::back_away(c, true));
+    }
 }

@@ -508,7 +508,8 @@ bool CarDatabase::load_mod_course_file(const std::string& file, const Reader& re
         const std::string p = ini->get("course", field).value_or("");
         return p.empty() || p[0] == '/' || p.find("://") != std::string::npos ? p : root + p;
     };
-    mod_courses_.push_back({id, name, picture("icon"), picture("logo"), picture("map"), picture("picture"), weather});
+    mod_courses_.push_back({id, name, picture("icon"), picture("logo"), picture("map"), picture("picture"), weather, {}});
+    if (const std::string b = ini->get("course", "base").value_or(""); !b.empty() && !course::recipe_value_is_file(b)) mod_courses_.back().base = b;
     return true;
 }
 

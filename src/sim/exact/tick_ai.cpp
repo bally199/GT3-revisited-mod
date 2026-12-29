@@ -6,6 +6,8 @@
 #include "sim/exact/course_query.h"
 #include "sim/exact/tick.h"
 
+#include <algorithm>
+
 namespace gt3r::sim::exact {
 
 namespace {
@@ -56,15 +58,21 @@ void ai_steer(Car& c, F target) { slew(c.ai.steer, target, c.ai.steer_rate * c.d
 
 bool back_away(Car& c, bool started) {
     const s32 second = s32((kOne / c.dt).host() + 0.5f);
-    if (c.stuck.back) {
-        --c.stuck.back;
+    Car::Stuck& k = c.stuck;
+    if (k.back) {
+        --k.back;
         return true;
     }
-    const float v = c.speed.host();
-    const bool held = started && c.control != 0 && c.driver_kind == 0 && !c.ai.reverse && c.ai.throttle.host() >= 0.5f && v < 0.5f && v > -0.5f;
-    c.stuck.held = held ? u16(c.stuck.held + 1) : u16(0);
-    if (c.stuck.held < 3 * second) return false;
-    c.stuck.held = 0, c.stuck.back = u16(second + second / 4);
+    const float dx = (c.pos.x - k.x).host(), dy = (c.pos.y - k.y).host(), away = dx * dx + dy * dy;
+    if (!started || c.control == 0 || c.driver_kind != 0 || away > 1.5f * 1.5f) { // (a wheel against a wall makes the speed jump about)
+        k.x = c.pos.x, k.y = c.pos.y, k.held = 0;
+        if (k.moved < 12 && ++k.moved == 12) k.tries = 0; // (18 m on: free)
+        return false;
+    }
+    if (c.ai.throttle.host() < 0.5f) return false; // (waiting for the car ahead)
+    if (++k.held < 3 * second) return false;
+    // Further back each time it is still there.
+    k.held = k.moved = 0, k.tries = u16(std::min<int>(k.tries + 1, 3)), k.back = u16(second * (3 + 2 * k.tries) / 4);
     return true;
 }
 
