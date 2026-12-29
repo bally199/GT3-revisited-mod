@@ -289,8 +289,9 @@ void LampGlows::load(SDL_Renderer* r, render::GpuContext* gpu, ByteSpan g, ByteS
 }
 
 void LampGlows::add_night(SDL_Renderer* r, render::GpuContext* gpu, ByteSpan flare, const std::vector<render::Vec3>& at,
-                          const std::array<float, 3>& rgb) {
-    LampType& t = types_[8];
+                          const std::array<float, 3>& rgb, bool floods) {
+    const int kind = floods ? 9 : 8;
+    LampType& t = types_[size_t(kind)];
     t = {};
     t.rgb = rgb;
     // (Between Route 5's and Route 11's.)
@@ -298,10 +299,10 @@ void LampGlows::add_night(SDL_Renderer* r, render::GpuContext* gpu, ByteSpan fla
     t.att_c = 1.0f, t.att_l = 0.010f, t.max_dist = 260;
     for (const render::Vec3& p : at) {
         Lamp l;
-        l.type = 8, l.pos = p, l.dir = {0, -1, 0};
+        l.type = kind, l.pos = p, l.dir = {0, -1, 0};
         night_.push_back(l);
     }
-    count_ += night_.size();
+    count_ += at.size();
     if (night_.empty()) return;
     if (flare_.empty()) flare_.load(flare);
     if (flare_.empty() && !glow_.valid()) make_sprite(glow_, r, gpu);
@@ -310,7 +311,7 @@ void LampGlows::add_night(SDL_Renderer* r, render::GpuContext* gpu, ByteSpan fla
 void LampGlows::collect_world_lamps(std::vector<WorldLamp>& out) const {
     out.clear();
     out.reserve(count_);
-    for (const Lamp& l : night_) out.push_back({l.pos, types_[8].rgb, types_[8].intensity, types_[8].max_dist});
+    for (const Lamp& l : night_) out.push_back({l.pos, types_[size_t(l.type)].rgb, types_[size_t(l.type)].intensity, types_[size_t(l.type)].max_dist});
     for (const std::vector<Lamp>& list : lists_) {
         for (const Lamp& l : list) {
             const LampType& ty = types_[size_t(l.type) & 7u];
@@ -345,7 +346,7 @@ void LampGlows::add(render::ScreenBatch& b, const SDL_FRect& rect, const render:
     };
     std::vector<Kept> kept;
     // (A made night's lamp is a point in its lamp's own picture, which would hide it.)
-    const auto margin_of = [](const Lamp& l) { return l.type == 8 ? 0.7f : 0.2f; };
+    const auto margin_of = [](const Lamp& l) { return l.type >= 8 ? 0.9f : 0.2f; };
     auto visit = [&](const std::vector<Lamp>& list) {
         for (const Lamp& l : list) {
             if (kept.size() >= 100) return;

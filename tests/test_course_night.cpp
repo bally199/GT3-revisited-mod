@@ -15,6 +15,7 @@
 #include <cmath>
 #include <cstdio>
 #include <filesystem>
+#include <string_view>
 
 using namespace gt3r;
 using namespace gt3r::course;
@@ -84,7 +85,8 @@ TEST(course_night_list) {
     const char* good = "[light]\npictures = a\n";
     CHECK(!throws(good, "0000000000000001 glow\n"));
     for (const char* list : {"", "01 glow\n", "000000000000000g glow\n", "0000000000000001 shines\n", "0000000000000001 lamp 0.5\n", "0000000000000001 glow x\n",
-                             "0000000000000001 glow\nsign 1 2 3\n", "0000000000000001 glow\nsign 1 2 3 0 1 1 0 0\n", "0000000000000001 glow\ncell 0 0 1 nan 1 1 1\n"})
+                             "0000000000000001 glow\nsign 1 2 3\n", "0000000000000001 glow\nsign 1 2 3 0 1 1 0 0\n", "0000000000000001 glow\ncell 0 0 1 nan 1 1 1\n",
+                             "0000000000000001 glow\nlight 1 2 3 1 1 1 30\n"})
         CHECK(throws(good, list));
     for (const char* text : {"[light]\n", "[light]\npictures = a\nmoon = 1\n", "[light]\npictures = a\nambient = 1, 2\n", "[light]\npictures = a\nwindows = 2\n"})
         CHECK(throws(text, "0000000000000001 glow\n"));
@@ -127,6 +129,17 @@ TEST(course_night_model) {
     for (u32 y = 2; y < 32; y += 8)
         for (u32 x = 2; x < 32; x += 8) (int(dark.textures[size_t(front)].rgba.vec()[y * 32 + x] & 0xFF) > 90 ? lit : unlit) += 1;
     CHECK(lit > 1 && unlit > 1);
+    // A floodlight of the mod's: a lamp beside the course's, its mast drawn once, and the road away from the lamp lit.
+    const NightLook masts = night_look(IniDocument::parse("[light]\npictures = a\nambient = 0.2, 0.2, 0.3\nheadlamps = 1.5\n"), list + "light 305 10 5 0.5 0.8 1 30 10\n");
+    CHECK(masts.floods.size() == 1 && masts.headlamps == 1.5f);
+    const std::vector<NightLamp> more = night_lamps(m, masts);
+    CHECK(more.size() == 2 && more[1].flood && more[1].post && !more[0].flood);
+    for (const bool signs : {false, true}) {
+        scene::Model lit = m;
+        apply_night(lit, masts, more, nullptr, signs);
+        CHECK(lit.meshes.size() == (signs ? 2u : 1u));
+        CHECK(red(lit.meshes[0], lit.meshes[0].primitives[1]) > 0.35f);
+    }
     // Daylight over a night course: brighter than its pictures alone.
     const NightLook day = night_look(IniDocument::parse("[light]\npictures = a\nambient = 1.8, 1.8, 1.8\n"), list);
     scene::Model bright = m;
@@ -146,7 +159,7 @@ TEST(course_night_new_season) {
     data::CarDatabase db;
     CHECK(db.load([vfs](const std::string& p) { return vfs->read(p); }));
     CHECK(!db.course_night("s_trialmt") && !db.course_night("akasaka"));
-    for (const char* label : {"n_akasaka", "d_route5", "d_route11"}) {
+    for (const char* label : {"n_akasaka", "n_trialmt", "n_grandvalley", "n_deepforest", "n_apricot", "n_montecarlo", "d_route5", "d_route11"}) {
         const auto look = db.course_night(label);
         CHECK(look != nullptr);
         if (!look) continue;
@@ -166,7 +179,8 @@ TEST(course_night_new_season) {
         }
         std::printf("  %s: %zu of %zu pictures of the list are the disc's, %zu signs\n", label, known, look->rules.size(), look->signs.size());
         CHECK(known * 10 >= look->rules.size() * 9);
-        if (label[0] == 'd') continue;
+        CHECK((std::string_view(label) == "n_akasaka" || label[0] == 'd') == look->floods.empty());
+        if (std::string_view(label) != "n_akasaka") continue;
         // Some of its street lamps stand in the nodes whose flags and crowds move: those are lit like the others.
         CHECK(night_lamps(m, *look).size() > 200);
         CHECK(night_lamps(m, *look, &moving).size() > night_lamps(m, *look).size() + 40);

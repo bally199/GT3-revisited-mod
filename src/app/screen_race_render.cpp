@@ -181,6 +181,7 @@ CarShadowParams RaceScreen::shadow_params() const {
     }
     p.brightness = 1; // F per frame from the road shade (car_look)
     p.headlamp = e.headlamp_pool;
+    p.beam = night_headlamps_;
     float el = -e.shadow_elev * 3.14159265f / 180.0f, az = -e.shadow_az * 3.14159265f / 180.0f;
     p.shear = render::Vec3{std::sin(az), 0, std::cos(az)} * (e.shadow_len * std::cos(el));
     return p;
@@ -264,6 +265,7 @@ CarLook RaceScreen::car_look(const sim::VehicleState& s, bool player, size_t slo
     look.slot = int(slot);
     const SunParams& e = sun_.params();
     const track::Track* rt = track_ ? track_->runtime() : nullptr;
+    if (track_ && night_headlamps_ > 0) look.road = &track_->query();
     if (rt && e.has_env && point_lights_.active()) {
         render::Vec3 p{s.position.x, s.position.y, s.position.z};
         std::vector<SelectedLamp> sel = point_lights_.select(e, p, car_lamp_index(s, slot));

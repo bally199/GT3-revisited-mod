@@ -161,6 +161,7 @@ struct CarShadowParams {
     // Node 5, the headlamp pool on the road ahead (night / dusk courses): Env0 +0x58 scales
     // its vertex alpha; drawn additively (Cs As + Cd) in the ground frame. 0 = not drawn.
     float headlamp = 0;
+    float beam = 0; // ours, on a course lit for the night: the headlamps' light on the road ahead, in node 5's place
 };
 
 // The view drawing the cars, for their wheels (race/wheel_fx.h): GT3 picks each wheel's detail
@@ -217,6 +218,7 @@ struct CarLook {
     // on the road (node 5; the lighting's beams light the road instead).
     bool cast_shadow = true;
     bool headlamp_pool = true;
+    const sim::TrackQuery* road = nullptr; // what the headlamps' beam (CarShadowParams::beam) lies on
 };
 
 // A car's build among the ones made with it.
@@ -368,6 +370,7 @@ private:
     // to recolour.
     std::array<std::unique_ptr<render::GpuModel>, 3> shadow_;
     std::array<scene::Model, 3> shadow_src_;
+    std::array<std::unique_ptr<render::GpuModel>, 3> beam_; // the headlamps' beam (CarShadowParams::beam), by stretch
     CarShadowParams shadow_params_;
     render::GpuContext* ctx_ = nullptr;
     bool shadow_set_ = false;

@@ -30,6 +30,7 @@ struct NightLook {
     float lamp_reach = 26;                             // and how far (m)
     float glow = 1.0f;                                 // the signs' and interiors' brightness
     float windows = 0.4f;                              // the share of windows lit
+    float headlamps = 0;                               // how much light the cars' headlamps throw on the road (0: GT3's own small pool)
 
     // What a picture is, by its texels' hash (picture_key): the list names those that are not plain surfaces.
     struct Rule {
@@ -53,6 +54,14 @@ struct NightLook {
         float x = 0, y = 0, w = 0, h = 0; // texels
         float rgb[3] = {1, 1, 1};         // its light
     };
+    // Floodlights put up along a road that has no lamps, on a mast or (0) under a roof.
+    struct Flood {
+        float pos[3] = {0, 0, 0}; // its head
+        float rgb[3] = {1, 1, 1};
+        float reach = 30;
+        float mast = 0; // metres down to its foot
+    };
+    std::vector<Flood> floods;
     std::vector<Sign> signs;
     std::vector<Cell> cells;
     scene::Texture sign_picture;
@@ -68,7 +77,7 @@ u64 picture_key(const scene::Texture& t);
 // [light] of a course INI and its list (`list`: the text of the file its `pictures` names; a line per picture:
 // "<key in hex> glow [brightness]", "... interior [brightness]", "... windows <threshold>", "... glass [share]",
 // "... panes", "... day", "... haze", "... lamp <u> <v>"; "cell <x> <y> <w> <h> <r> <g> <b>" a part of the signs' picture,
-// "sign <x> <y> <z> <yaw> <w> <h> <cell> <node>"; ';' starts a comment). Throws FormatError.
+// "sign <x> <y> <z> <yaw> <w> <h> <cell> <node>"; "light <x> <y> <z> <r> <g> <b> <reach> <mast>"; ';' starts a comment). Throws FormatError.
 NightLook night_look(const IniDocument& ini, std::string_view list);
 // The list's file ("" when the course has no [light]), and the signs' picture ("": none).
 std::string night_list(const IniDocument& ini);
@@ -80,12 +89,13 @@ struct NightLamp {
     float rgb[3] = {1, 1, 1};
     float reach = 26;
     bool post = true; // a street lamp: light down from it, a glow at its head
+    bool flood = false; // (a post) one the mod put up
 };
 
 // The lamps `m`'s pictures show (and those of the nodes left out of it), and the signs.
 std::vector<NightLamp> night_lamps(const scene::Model& m, const NightLook& look, const std::vector<gtm1::AnimatedNodes>* animated = nullptr);
 // Lights `m` (and the nodes left out of it) for the night. Its textures keep their places; others are added after them.
-// `signs`: puts up the signs too.
+// `signs`: puts up the signs and the floodlights' masts too.
 void apply_night(scene::Model& m, const NightLook& look, const std::vector<NightLamp>& lamps,
                  std::vector<gtm1::AnimatedNodes>* animated = nullptr, bool signs = false);
 

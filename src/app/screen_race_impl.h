@@ -1071,6 +1071,7 @@ private:
     bool dirt_dims_ = true;               // false on the wet Route 5 (GT3 uses 0 there)
     std::string course_label_for_dirt_;   // course label (course table category)
     CoursePointLights point_lights_;
+    float night_headlamps_ = 0; // (a course lit for the night: its [light] headlamps)
     // Point-light courses: each car's lamp index (by car_look slot), set from its front-left
     // wheel's road attribute A on a road hit and kept while the wheel finds no road.
     mutable std::vector<int> lamp_index_;

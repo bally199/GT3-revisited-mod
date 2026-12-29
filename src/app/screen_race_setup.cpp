@@ -245,6 +245,7 @@ void RaceScreen::start(App& app, const Replay* replay) {
             }
             point_lights_.load(cf.section(*course, course::kSlotRoad)); // night lamp list (point-light courses)
             const std::shared_ptr<const course::NightLook> relit = db_.course_night(ce.label);
+            night_headlamps_ = relit && !relit->day() ? relit->headlamps : 0.0f;
             if (relit && relit->day()) point_lights_ = {}; // (by day its cars are lit by the sun)
             if (relit && !relit->day() && course_scene_ && !course_scene_->night_lamps().empty() && !point_lights_.active()) {
                 std::vector<race::CourseLamp> lit;
@@ -292,11 +293,19 @@ void RaceScreen::start(App& app, const Replay* replay) {
             lamps_.load(app.renderer(), app.gpu(), cf.section(*course, 29), cf.section(*course, 32), cf.section(*course, 2),
                         flare ? ByteSpan(*flare) : ByteSpan{});
             if (const auto night = db_.course_night(ce.label); night && course_scene_ && !course_scene_->night_lamps().empty()) {
-                std::vector<render::Vec3> at;
-                for (const course::NightLamp& l : course_scene_->night_lamps())
-                    if (l.post) at.push_back({l.pos[0], l.pos[1], l.pos[2]});
-                lamps_.add_night(app.renderer(), app.gpu(), flare ? ByteSpan(*flare) : ByteSpan{}, at, night->lamp);
-                LOG_INFO("Race: night: %zu street lamps, %zu signs, %zu pictures known", at.size(), night->signs.size(), night->rules.size());
+                size_t lit = 0;
+                for (const bool floods : {false, true}) {
+                    std::vector<render::Vec3> at;
+                    std::array<float, 3> rgb = night->lamp;
+                    for (const course::NightLamp& l : course_scene_->night_lamps())
+                        if (l.post && l.flood == floods) {
+                            at.push_back({l.pos[0], l.pos[1], l.pos[2]});
+                            if (floods) rgb = {l.rgb[0], l.rgb[1], l.rgb[2]};
+                        }
+                    if (!at.empty()) lamps_.add_night(app.renderer(), app.gpu(), flare ? ByteSpan(*flare) : ByteSpan{}, at, rgb, floods);
+                    lit += at.size();
+                }
+                LOG_INFO("Race: night: %zu street lamps, %zu signs, %zu pictures known", lit, night->signs.size(), night->rules.size());
             }
             car_lamps_.load(app.renderer(), app.gpu(), cf.section(*course, 32),
                             flare ? ByteSpan(*flare) : ByteSpan{}); // car lamp glows

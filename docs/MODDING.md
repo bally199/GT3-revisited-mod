@@ -1422,7 +1422,8 @@ in the mod's errors.
 A course's INI file can light a day course for the night, or a night course for the day. The
 course file stays as it is: the game lights its models again as it loads them, so a frame costs
 what the course's own does. New Season's `n_akasaka` (Tokyo R246 on a wet night), `d_route5`
-and `d_route11` (Special Stage Routes 5 and 11 by day) are made this way.
+and `d_route11` (Special Stage Routes 5 and 11 by day) are made this way, and so are Trial Mountain,
+Grand Valley, Deep Forest, Apricot Hill and the Côte d'Azur under floodlights (`n_trialmt` ...).
 
 ```ini
 [parts]
@@ -1438,6 +1439,7 @@ glow = 1                             ; the brightness of signs and interiors
 lamp = 1.0, 0.80, 0.52               ; the street lamps' color
 lamp_light = 1.35                    ; how much light they give
 lamp_reach = 26                      ; and how far, in metres
+headlamps = 1                        ; the light the cars' headlamps throw on the road (0: GT3's small pool alone)
 ```
 
 The list has a line per picture: its key (16 hexadecimal digits: FNV-1a, 64 bit, of its width, its height
@@ -1455,6 +1457,7 @@ and its texels, `course::picture_key`; the same on every release of the disc) an
 | `<key> haze` | a night skyline, by day |
 | `cell <x> <y> <w> <h> <r> <g> <b>` | a part of the signs' picture (texels), and the light it gives |
 | `sign <x> <y> <z> <yaw> <w> <h> <cell> <node>` | a sign standing there (metres, degrees; cell: counted from 0), drawn with that node of the scenery |
+| `light <x> <y> <z> <r> <g> <b> <reach> <mast>` | a floodlight there, its light and how far it goes (metres, to 40), on a mast that tall (0: none, as under a tunnel's roof) |
 
 Pictures the list does not name are plain surfaces. At night the cars are lit by the lamps and signs near them, as on
 the disc's night courses. With an `ambient` above 1 the course is a day's: its own street lamps no longer light the cars. On a wet road everything that shines is in the road's reflection. A key or a line it

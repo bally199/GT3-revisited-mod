@@ -762,11 +762,61 @@ render::Mat4 CarVisual::body_matrix(const sim::VehicleState& s, const sim::Vehic
     return car_matrix(s) * render::translate({0, body_lift(setup), 0});
 }
 
+namespace {
+
+// The headlamps' light on the road, from the first to the last of these distances ahead of the car's middle (m): three
+// stretches, each round one of those between and faded into the next, so that each can lie on the road's slope there.
+constexpr std::array<float, 5> kBeam{2.4f, 7.0f, 13.0f, 21.0f, 34.0f};
+
+// One of them, on the ground under the car (+z its back): bright some metres ahead, wider and fainter to its end.
+scene::Model headlamp_beam(size_t stretch, float strength) {
+    constexpr int kRows = 8, kColumns = 10;
+    scene::Mesh me;
+    me.name = "headlamp_beam";
+    for (int i = 0; i <= kRows; ++i) {
+        const float from = kBeam[stretch], mid = kBeam[stretch + 1], to = kBeam[stretch + 2];
+        const float d = i <= kRows / 2 ? from + (mid - from) * 2 * float(i) / kRows : mid + (to - mid) * (2 * float(i) / kRows - 1);
+        const float share = stretch == 0 && d < mid ? 1 : stretch == 2 && d > mid ? 1 : d < mid ? (d - from) / (mid - from) : (to - d) / (to - mid);
+        const float in = std::clamp((d - kBeam.front()) / 4.0f, 0.0f, 1.0f), out = std::clamp((kBeam.back() - d) / 14, 0.0f, 1.0f);
+        const float along = share * in * in * (3 - 2 * in) * out * std::exp(-std::max(0.0f, d - 7) / 15);
+        for (int k = 0; k <= kColumns; ++k) {
+            const float u = 2 * float(k) / kColumns - 1, side = 1 - u * u;
+            scene::Vertex v;
+            v.pos[0] = u * (1.2f + 0.27f * d), v.pos[2] = -d, v.normal[1] = 1;
+            v.color = 0xFF000000u;
+            constexpr float rgb[3] = {0.32f, 0.30f, 0.25f};
+            for (int q = 0; q < 3; ++q) v.color |= u32(std::min(1.0f, rgb[q] * along * side * side * strength) * 255 + 0.5f) << (8 * q);
+            me.vertices.push_back(v);
+        }
+    }
+    for (u32 i = 0; i < u32(kRows); ++i)
+        for (u32 k = 0; k < u32(kColumns); ++k) {
+            const u32 a = i * (kColumns + 1) + k, b = a + kColumns + 1;
+            me.indices.insert(me.indices.end(), {a, a + 1, b, b, a + 1, b + 1});
+        }
+    scene::Primitive p;
+    p.index_count = u32(me.indices.size()), p.texture = -1;
+    p.flags = scene::kAdditive | scene::kUnlit | scene::kNoDepthWrite | scene::kDoubleSided;
+    me.primitives.push_back(p);
+    scene::Model m;
+    m.meshes.push_back(std::move(me));
+    return m;
+}
+
+} // namespace
+
 void CarVisual::set_shadow(const CarShadowParams& p) {
     shadow_params_ = p;
     shadow_set_ = true;
     for (int k = 0; k < 3; ++k) {
         shadow_[size_t(k)].reset();
+        if (k == 2) {
+            for (size_t i = 0; i < beam_.size(); ++i) {
+                beam_[i].reset();
+                if (p.enabled && p.beam > 0) beam_[i] = std::make_unique<render::GpuModel>(*ctx_, headlamp_beam(i, p.beam));
+            }
+            if (beam_[0]) continue;
+        }
         if (!p.enabled || shadow_src_[size_t(k)].meshes.empty()) continue;
         scene::Model m = shadow_src_[size_t(k)];
         if (k == 2) { // headlamp pool: vertex colour kept, alpha x Env0 +0x58
@@ -866,6 +916,29 @@ size_t CarVisual::add_items(std::vector<render::DrawItem>& items, const sim::Veh
             if (shadow_[0] && look.cast_shadow && look.lamp_shadows == 0 && look.shadow * shadow_params_.brightness > 0.01f)
                 shadow(shadow_[0].get(), bias * g * sh, look.shadow * shadow_params_.brightness); // > 1: blend clamps
             if (shadow_[2] && look.headlamp_pool) shadow(shadow_[2].get(), bias * g * flat, 1);
+            if (beam_[0] && look.headlamp_pool) { // (each stretch on the road under it: its height, and its slope across)
+                std::array<float, kBeam.size()> rise{}, cant{};
+                for (size_t i = 0; i < kBeam.size() && look.road; ++i) {
+                    if (i) rise[i] = 2 * rise[i - 1] - (i > 1 ? rise[i - 2] : 0), cant[i] = cant[i - 1];
+                    const float half = 1.2f + 0.12f * kBeam[i];
+                    float h[2];
+                    bool on = true;
+                    for (int side = 0; side < 2; ++side) {
+                        const render::Vec3 p = o - f * kBeam[i] + rr * (side ? half : -half);
+                        const sim::SurfaceHit hit = look.road->probe(p.x, p.z, p.y + 0.6f + 0.12f * kBeam[i]);
+                        on = on && hit.hit && std::fabs(hit.height - p.y) < 1 + 0.25f * kBeam[i];
+                        h[side] = (hit.height - p.y) / up.y;
+                    }
+                    if (on) rise[i] = 0.5f * (h[0] + h[1]), cant[i] = (h[1] - h[0]) / (2 * half);
+                }
+                for (size_t i = 0; i < beam_.size(); ++i) {
+                    render::Mat4 lie;
+                    const float slope = (rise[i + 2] - rise[i]) / (kBeam[i + 2] - kBeam[i]);
+                    lie.at(1, 0) = cant[i + 1], lie.at(1, 1) = 1e-3f;
+                    lie.at(1, 2) = -slope, lie.at(1, 3) = rise[i + 1] + 0.03f - slope * kBeam[i + 1];
+                    shadow(beam_[i].get(), bias * g * lie, 1);
+                }
+            }
             if (shadow_[1]) shadow(shadow_[1].get(), bias * g * flat, look.cast_shadow ? 1.0f : 0.85f);
         }
     }

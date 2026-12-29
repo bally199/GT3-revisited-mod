@@ -286,8 +286,9 @@ NightLook night_look(const IniDocument& ini, std::string_view list) {
         else if (key == "lamp_light") n.lamp_light = number(value, 0, 4, "lamp_light");
         else if (key == "lamp_reach") n.lamp_reach = number(value, 4, 40, "lamp_reach");
         else if (key == "glow") n.glow = number(value, 0, 2, "glow");
+        else if (key == "headlamps") n.headlamps = number(value, 0, 4, "headlamps");
         else if (key == "windows") n.windows = number(value, 0, 1, "windows");
-        else throw FormatError("[light] has no key '" + key + "' (pictures, signs, ambient, lamp, lamp_light, lamp_reach, glow, windows)");
+        else throw FormatError("[light] has no key '" + key + "' (pictures, signs, ambient, lamp, lamp_light, lamp_reach, glow, windows, headlamps)");
     }
     std::istringstream in{std::string(list)};
     std::string line;
@@ -296,15 +297,16 @@ NightLook night_look(const IniDocument& ini, std::string_view list) {
         std::istringstream words(line);
         std::string hex, kind, a, b;
         if (!(words >> hex)) continue;
-        if (hex == "sign" || hex == "cell") {
+        if (hex == "sign" || hex == "cell" || hex == "light") {
             float v[8];
-            const int want = hex == "sign" ? 8 : 7;
+            const int want = hex == "cell" ? 7 : 8;
             int n_read = 0;
             while (n_read < want && words >> v[n_read]) ++n_read;
             bool good = n_read == want;
             for (int k = 0; k < n_read; ++k) good = good && std::isfinite(v[k]) && std::fabs(v[k]) < 1e5f;
             if (!good) throw FormatError("[light] pictures: line " + std::to_string(at) + ": '" + line + "'");
             if (hex == "sign") n.signs.push_back({{v[0], v[1], v[2]}, v[3], v[4], v[5], int(v[6]), int(v[7])});
+            else if (hex == "light") n.floods.push_back({{v[0], v[1], v[2]}, {v[3], v[4], v[5]}, std::clamp(v[6], 4.0f, 40.0f), v[7]});
             else n.cells.push_back({v[0], v[1], v[2], v[3], {v[4], v[5], v[6]}});
             continue;
         }
@@ -375,6 +377,12 @@ std::vector<NightLamp> night_lamps(const scene::Model& m, const NightLook& look,
     if (animated)
         for (const gtm1::AnimatedNodes& a : *animated)
             for (const scene::Mesh& me : a.meshes()) find(me);
+    for (const NightLook::Flood& q : look.floods) {
+        NightLamp l;
+        l.reach = q.reach, l.flood = true;
+        for (int k = 0; k < 3; ++k) l.pos[k] = q.pos[k], l.rgb[k] = q.rgb[k];
+        lamps.push_back(l);
+    }
     for (const NightLook::Sign& q : look.signs) {
         NightLamp l;
         l.post = false, l.reach = 9 + 1.6f * std::sqrt(q.w * q.h);
@@ -473,6 +481,33 @@ void apply_night(scene::Model& m, const NightLook& look, const std::vector<Night
     if (animated)
         for (gtm1::AnimatedNodes& a : *animated)
             a.relight([&](scene::Mesh& part, bool morphs, std::vector<u32>& from) { relight(part, morphs, &from, 9.0f); });
+    if (signs && !look.floods.empty()) { // the masts, and the lamps on them: two crossed boards each
+        scene::Mesh me;
+        me.name = "night_masts";
+        for (const NightLook::Flood& q : look.floods) {
+            auto board = [&](float dx, float dz, float up0, float up1, float half, u32 color) {
+                const u32 base = u32(me.vertices.size());
+                for (int i = 0; i < 4; ++i) {
+                    scene::Vertex v;
+                    const float a = i == 0 || i == 3 ? -half : half;
+                    v.pos[0] = q.pos[0] + dx * a, v.pos[1] = q.pos[1] + (i < 2 ? up1 : up0), v.pos[2] = q.pos[2] + dz * a;
+                    v.normal[0] = dz, v.normal[2] = -dx, v.color = color;
+                    me.vertices.push_back(v);
+                }
+                me.indices.insert(me.indices.end(), {base, base + 1, base + 2, base, base + 2, base + 3});
+            };
+            u32 lit = 0xFF000000u;
+            for (int k = 0; k < 3; ++k) lit |= u32(std::clamp(q.rgb[k], 0.0f, 1.0f) * 255) << (8 * k);
+            for (const auto& [dx, dz] : {std::pair{1.0f, 0.0f}, std::pair{0.0f, 1.0f}}) {
+                if (q.mast > 0) board(dx, dz, -q.mast, 0.25f, 0.09f, 0xFF2A2420u);
+                board(dx, dz, -0.16f, 0.16f, q.mast > 0 ? 0.70f : 0.45f, lit);
+            }
+        }
+        scene::Primitive p;
+        p.index_count = u32(me.indices.size()), p.texture = -1, p.flags = scene::kUnlit | scene::kDoubleSided;
+        me.primitives.push_back(p);
+        m.meshes.push_back(std::move(me));
+    }
     if (!look.signs.empty() && look.sign_picture.width && signs) {
         const int picture = int(m.textures.size()), halo = picture + 1;
         m.textures.push_back(look.sign_picture);
