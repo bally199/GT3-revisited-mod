@@ -2,6 +2,8 @@
 
 #include "base/log.h"
 #include "formats/course/course_model.h"
+#include "formats/course/road.h"
+#include "formats/model/gltf.h"
 #include "formats/gs_memory.h"
 #include "formats/tex1.h"
 #include "formats/texture_pack.h"
@@ -9,9 +11,13 @@
 #include "render/gpu_model.h"
 #include "vfs/vfs.h"
 
+#include <SDL3/SDL_timer.h>
+
 #include <algorithm>
 #include <cmath>
 #include <cstring>
+#include <iterator>
+#include <unordered_map>
 
 namespace gt3r::race {
 
@@ -44,6 +50,8 @@ std::unique_ptr<render::GpuModel> make_quad(render::GpuContext& ctx, const std::
     return std::make_unique<render::GpuModel>(ctx, m);
 }
 
+// How much of the made reflection shows over the road (load_made).
+constexpr float kMadeWeight = 0.45f;
 constexpr u32 kQuadFlags = scene::kUnlit | scene::kNoDepthWrite | scene::kDoubleSided;
 
 } // namespace
@@ -58,6 +66,7 @@ bool WetRoad::load(render::GpuContext& ctx, const Vfs& vfs, ByteSpan course, Byt
     for (FrameQuads& q : quads_) q = FrameQuads{};
     for (auto& q : blur_quad_) q.reset();
     p_ = {};
+    std::fill(std::begin(sky_), std::end(sky_), 0.0f);
     if (env.size() < 0xE80 || std::memcmp(env.data(), "Env0", 4) != 0) return false;
     try {
         course::CourseModelOptions o;
@@ -65,7 +74,7 @@ bool WetRoad::load(render::GpuContext& ctx, const Vfs& vfs, ByteSpan course, Byt
         o.road_reflection = true;
         std::vector<gtm1::ClutSet> cluts;
         scene::Model refl = course::build_course_model(course, o, "reflection", &cluts);
-        if (refl.meshes.empty()) return false;
+        if (refl.meshes.empty()) return load_made(ctx, vfs, course, env);
         reflection_ = std::make_unique<render::GpuModel>(ctx, refl);
         cluts_ = {};
         cluts_.add(reflection_.get(), std::move(cluts));
@@ -98,9 +107,105 @@ bool WetRoad::load(render::GpuContext& ctx, const Vfs& vfs, const scene::Model& 
     for (auto& q : blur_quad_) q.reset();
     cluts_ = {};
     p_ = p;
+    std::fill(std::begin(sky_), std::end(sky_), 0.0f);
     if (reflection.meshes.empty() || mask.meshes.empty()) return false;
     reflection_ = std::make_unique<render::GpuModel>(ctx, reflection);
     mask_ = std::make_unique<render::GpuModel>(ctx, mask, true);
+    finish(ctx, vfs);
+    return true;
+}
+
+bool WetRoad::load_made(render::GpuContext& ctx, const Vfs& vfs, ByteSpan course, ByteSpan env) {
+    const course::CourseFile file = course::CourseFile::parse(course);
+    const ByteSpan gtrw = file.section(course, course::kSlotRoad);
+    if (gtrw.empty()) return false;
+    const course::Road road = course::Road::parse(gtrw);
+    // The wet surfaces, on a grid of 4 m by where they lie.
+    struct Tri {
+        course::Vec3 a, b, c;
+    };
+    std::unordered_map<u64, std::vector<Tri>> wet;
+    auto cell = [](float x, float z) { return u64(u32(s32(std::floor(x / 4)))) << 32 | u32(s32(std::floor(z / 4))); };
+    size_t all = 0, count = 0;
+    for (const course::RoadSegment& seg : road.segments)
+        for (const course::RoadTriangle& t : seg.triangles) {
+            ++all;
+            // (Bit 1: the wet kind; the sealed ones: tarmac, curbs and materials 7 and 9, docs/formats/course.md.)
+            if (!(t.flags & 2) || !(t.material == 0 || t.material == 1 || t.material == 7 || t.material == 9)) continue;
+            if (t.a >= seg.vertices.size() || t.b >= seg.vertices.size() || t.c >= seg.vertices.size()) continue;
+            ++count;
+            const Tri tri{seg.vertices[t.a], seg.vertices[t.b], seg.vertices[t.c]};
+            const float x0 = std::min({tri.a.x, tri.b.x, tri.c.x}), x1 = std::max({tri.a.x, tri.b.x, tri.c.x});
+            const float z0 = std::min({tri.a.z, tri.b.z, tri.c.z}), z1 = std::max({tri.a.z, tri.b.z, tri.c.z});
+            if (x1 - x0 > 400 || z1 - z0 > 400) continue;
+            for (float x = std::floor(x0 / 4) * 4; x <= x1; x += 4)
+                for (float z = std::floor(z0 / 4) * 4; z <= z1; z += 4) wet[cell(x, z)].push_back(tri);
+        }
+    if (count * 3 < all) return false; // (a dry course)
+    const u64 t0 = SDL_GetTicksNS();
+    auto on_wet = [&](float x, float y, float z) {
+        const auto it = wet.find(cell(x, z));
+        if (it == wet.end()) return false;
+        for (const Tri& t : it->second) {
+            const float d = (t.b.z - t.c.z) * (t.a.x - t.c.x) + (t.c.x - t.b.x) * (t.a.z - t.c.z);
+            if (std::fabs(d) < 1e-6f) continue;
+            const float u = ((t.b.z - t.c.z) * (x - t.c.x) + (t.c.x - t.b.x) * (z - t.c.z)) / d;
+            const float v = ((t.c.z - t.a.z) * (x - t.c.x) + (t.a.x - t.c.x) * (z - t.c.z)) / d, w = 1 - u - v;
+            if (u < -0.01f || v < -0.01f || w < -0.01f) continue;
+            if (std::fabs(u * t.a.y + v * t.b.y + w * t.c.y - y) < 0.12f) return true;
+        }
+        return false;
+    };
+    course::CourseModelOptions o;
+    o.backdrop = o.sky = o.course_line = false;
+    const scene::Model scenery = course::build_course_model(course, o, "scenery");
+    // A surface of the scenery reflects when most of it lies on the wet road.
+    std::vector<std::vector<GlbSurface>> surfaces(scenery.meshes.size());
+    for (size_t mi = 0; mi < scenery.meshes.size(); ++mi) {
+        const scene::Mesh& m = scenery.meshes[mi];
+        surfaces[mi].resize(m.primitives.size());
+        const render::Mat4 at = render::Mat4::from(m.transform);
+        for (size_t pi = 0; pi < m.primitives.size(); ++pi) {
+            const scene::Primitive& p = m.primitives[pi];
+            float on = 0, area = 0;
+            for (u32 i = p.first_index; i + 2 < p.first_index + p.index_count && i + 2 < m.indices.size(); i += 3) {
+                render::Vec3 q[3];
+                for (u32 k = 0; k < 3; ++k) {
+                    const float* v = m.vertices[m.indices[i + k]].pos;
+                    q[k] = at.transform_point({v[0], v[1], v[2]});
+                }
+                const render::Vec3 c = (q[0] + q[1] + q[2]) * (1.0f / 3.0f);
+                const float flat = 0.5f * std::fabs((q[1].x - q[0].x) * (q[2].z - q[0].z) - (q[2].x - q[0].x) * (q[1].z - q[0].z));
+                area += flat;
+                if (flat > 0 && on_wet(c.x, c.y, c.z)) on += flat;
+            }
+            if (area > 0 && on > 0.6f * area) surfaces[mi][pi].roughness = 0.5f * (1.0f - kMadeWeight);
+        }
+    }
+    course::RoadReflectionModels made = course::make_road_reflection(scenery, surfaces);
+    if (made.empty()) return false;
+    reflection_ = std::make_unique<render::GpuModel>(ctx, made.mirror);
+    mask_ = std::make_unique<render::GpuModel>(ctx, made.mask, true);
+    cluts_ = {};
+    reflection_vis_ = mask_vis_ = course::Visibility::parse(file.section(course, course::kSlotSceneryVisMain));
+    p_ = WetRoadParams::from_env0(env);
+    p_.mode = 0x54; // (the reflection over the road's own colour)
+    // The sky's mean colour where nothing else stands above the road.
+    course::CourseModelOptions so;
+    so.scenery = so.backdrop = so.course_line = false;
+    so.sky = true;
+    const scene::Model sky = course::build_course_model(course, so, "sky");
+    double sum[3] = {}, texels = 0;
+    for (const scene::Texture& t : sky.textures)
+        for (size_t i = 0; i < t.rgba.size(); i += 7, ++texels)
+            for (int k = 0; k < 3; ++k) sum[k] += double((t.rgba[i] >> (8 * k)) & 0xFF) / 255.0;
+    if (texels > 0)
+        for (int k = 0; k < 3; ++k) sky_[k] = float(sum[k] / texels);
+    size_t tris[2] = {};
+    for (const scene::Mesh& m : made.mirror.meshes) tris[0] += m.indices.size() / 3;
+    for (const scene::Mesh& m : made.mask.meshes) tris[1] += m.indices.size() / 3;
+    LOG_INFO("Wet road: reflection made from the scenery: %zu triangles mirrored, %zu of road, sky %.2f %.2f %.2f (%.0f ms)", tris[0], tris[1],
+             double(sky_[0]), double(sky_[1]), double(sky_[2]), double(SDL_GetTicksNS() - t0) / 1e6);
     finish(ctx, vfs);
     return true;
 }
@@ -216,7 +321,8 @@ void WetRoad::add_buffer_items(std::vector<render::DrawItem>& items, const rende
 
 render::DrawOptions WetRoad::buffer_options(const render::DrawOptions& main) const {
     render::DrawOptions o = main;
-    for (float& c : o.clear) c = 0;
+    for (int i = 0; i < 3; ++i) o.clear[i] = sky_[i];
+    o.clear[3] = 0;
     o.fixed_width = o.fixed_height = 0;
     o.cull = render::CullMode::None; // pre-mirrored scenery and mirrored cars
     o.quantize_rgb5 = false;

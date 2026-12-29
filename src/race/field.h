@@ -93,6 +93,7 @@ struct ExactFieldOptions {
     // A bigger field of ours, or a mod's course, without passing lines gets made ones (RaceSetup::passing_lines); off for a
     // test.
     bool passing_lines = true;
+    bool free_stuck = true; // RaceSetup::free_stuck (never online); off for a comparison
     int wear_x = 0;             // the tire wear multiplier (ours: Expert mode > Tire wear);
                                 // 0: the event's own (By event)
     ExactHuman player, second;

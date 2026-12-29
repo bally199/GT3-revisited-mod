@@ -13,6 +13,8 @@ struct CourseWeather {
     float rain = 0;         // rain = off | light | heavy | 0..1: how much rain falls (off 0, light 0.35, heavy 1)
     bool lightning = false; // lightning = off | on: flashes now and then, each with its thunder after it
     float darkness = 0;     // darkness = 0..1: the share of light taken from the picture (0: as the course is)
+    float car_light = 1;    // ours: car_light = 0.25..4: how much of the environment's light the cars take (a night course's
+                            // environment over a day course's scenery leaves them black)
     bool any() const { return rain > 0 || lightning || darkness > 0; }
     bool operator==(const CourseWeather&) const = default;
 };

@@ -39,8 +39,13 @@ CourseWeather course_weather(const IniDocument& ini) {
             const std::optional<float> f = share(v);
             if (!f) throw FormatError("[weather] darkness is a number from 0 to 1, not '" + value + "'");
             w.darkness = *f;
+        } else if (key == "car_light") {
+            char* end = nullptr;
+            const float f = std::strtof(v.c_str(), &end);
+            if (v.empty() || *end || !(f >= 0.25f && f <= 4.0f)) throw FormatError("[weather] car_light is a number from 0.25 to 4, not '" + value + "'");
+            w.car_light = f;
         } else {
-            throw FormatError("[weather] has no key '" + key + "' (rain, lightning, darkness)");
+            throw FormatError("[weather] has no key '" + key + "' (rain, lightning, darkness, car_light)");
         }
     }
     return w;

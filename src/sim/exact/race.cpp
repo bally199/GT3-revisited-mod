@@ -259,6 +259,9 @@ ExactRace::ExactRace(const RaceSetup& s) {
     flow_.result = -2, flow_.result_time = 0x157529FF, flow_.record = 0;
     // RacePS2Base::vf9: the particle system's reset seeds the VU0 random register with 0.1 (0x1A4630).
     rng_.init(Vu0Random::kRunSeed);
+    if (s.made_grid != MadeGrid::Off && !s.section && s.start_type != 3)
+        for (size_t i = 0; i < n; ++i)
+            if (size_t(s.entries[i].grid_slot) >= course_->query->grid().size()) made_places_.push_back({cars_[i].pos, cars_[i].fwd});
     hit_.assign(n, 0), hit_43c_.assign(n, 0);
     posed_.assign(n, 0);
     if (s.recorders) {

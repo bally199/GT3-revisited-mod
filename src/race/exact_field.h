@@ -47,6 +47,8 @@ std::vector<std::vector<sim::exact::SparkPoint>> exact_spark_points(
 // The exact race behind a field (nullptr for another field), and the pad frames its last step gave the cars (the players'
 // from their pads or inputs, empty frames for the others): for tests, replays and the online code.
 const sim::exact::ExactRace* exact_race_of(const RaceField& f);
+// The places of ExactRace::made_places in the world (y up): the middle of each car's place and the way it faced.
+std::vector<std::pair<sim::Vec3, sim::Vec3>> made_grid_places(const RaceField& f);
 const std::vector<sim::exact::PadFrame>* exact_frames_of(const RaceField& f);
 // Each car's best laps of the run (ms; sim::exact::kNoTime for none), player 1's first, then each opponent's (empty for another
 // field): the car's (car + 0x16C4: every lap, and in free practice its entry's at the start) and its race entry's best lap's

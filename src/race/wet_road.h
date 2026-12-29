@@ -54,6 +54,9 @@ public:
     ~WetRoad();
     // `course` = the course file, `env0` = its slot 32. Inactive without a slot 9 model.
     bool load(render::GpuContext& ctx, const Vfs& vfs, ByteSpan course, ByteSpan env0);
+    // Ours: the pass for a course whose road was made wet (a recipe's road = wet) and that has no reflection of its own: made
+    // from its scenery and road, with the settings of `env0` (the recipe's `like`) and the visibility lists of the scenery.
+    bool load_made(render::GpuContext& ctx, const Vfs& vfs, ByteSpan course, ByteSpan env0);
     // The pass from models of their own (a course made from a .glb: course::glb_road_reflection, settings from its
     // settings file's [road_reflection]): `reflection` slot 9's kind, `mask` slot 13's, each drawn whole (no
     // visibility lists). The composite takes `p`'s tint x gain. Inactive when either is empty.
@@ -107,6 +110,7 @@ private:
     FrameQuads& frame_quads(const render::Frustum& fr);
     render::GpuContext* ctx_ = nullptr;
     WetRoadParams p_;
+    float sky_[3] = {0, 0, 0}; // the buffer's clear colour (load_made: the sky's; GT3's: black)
     ClutAnimations cluts_;
     std::unique_ptr<render::GpuModel> reflection_, mask_;
     course::Visibility reflection_vis_, mask_vis_; // slots 10 and 14

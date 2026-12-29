@@ -133,7 +133,7 @@ struct RaceSetup {
     // Ours: on a course without passing lines (RaceCourse::passing) the CPU cars get made ones, so they overtake there too.
     // Off for GT3's own races.
     bool passing_lines = false;
-    // Ours, for the races passing_lines is for: a computer's car that has pushed against a wall for some seconds backs away.
+    // Ours, for every offline race: a computer's car that has pushed against a wall for some seconds backs away.
     // (GT3's driver only does once it points 60 degrees off the line: on a narrow road some never moved again.)
     bool free_stuck = false;
     // Ours: the computer's drivers of a field bigger than GT3's six cars take care of each other (tick.h AiRoom). No
@@ -225,6 +225,12 @@ public:
     void set_start_count(s32 n);
     s32 start_count() const { return info_.start_count; }
     s32 start_type() const { return info_.start_type; }
+    // The made places of the grid (RaceSetup::made_grid) the race's cars started on, standing: where each car stood and the
+    // way it faced, for the boxes painted there (race/grid_boxes.h). Empty on GT3's own grids, in a section and a rolling start.
+    struct StartPlace {
+        Vec3 pos, fwd;
+    };
+    const std::vector<StartPlace>& made_places() const { return made_places_; }
     const RaceInfoStart& info() const { return info_; }
     // The start type after the start (the race information's +0x54: the rolling start's hand-back reads it).
     void set_start_type(s32 t);
@@ -405,6 +411,7 @@ private:
     std::vector<u8> hit_, hit_43c_;
     std::vector<u8> posed_;
     std::vector<CarContact> car_contacts_;
+    std::vector<StartPlace> made_places_;
     bool free_stuck_ = false; // RaceSetup::free_stuck
     bool field_traffic_ = false; // RaceSetup::field_traffic, in a field bigger than GT3's six
     std::vector<CarInputs> inputs_; // run()'s per-car inputs (kept for their storage)

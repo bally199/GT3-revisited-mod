@@ -112,6 +112,8 @@ public:
     std::function<std::string(const std::string& page)> initial_item;
     // Enable predicate; disabled items stay focusable but refuse confirm.
     std::function<bool(const std::string& page, const MblItem& item)> enabled;
+    // Pages whose refused Confirm makes no sound (ours: a prize page's Confirm hurries its count along). Null = none.
+    std::function<bool(const std::string& page)> quiet;
     // Items a page's list leaves out (no button is built; the ones after it close up), e.g. the
     // GT-mode dealer pages by the game's language. Null = every item.
     std::function<bool(const std::string& page, const MblItem& item)> listed;
@@ -153,6 +155,8 @@ public:
     // and L1/R1), for control code driving pages without items.
     MenuKeys fired() const { return fired_; }
     MenuKeys pressed() const { return pressed_; }
+    // The same also while the page has the controls (ignoring_control): for control code that lets a key hurry it on.
+    MenuKeys keys_down() const { return keys_down_; }
 
     // Control code took over a cancel that ended the page (Exit) and stays on it: the page
     // takes input again (e.g. the arcade car page stepping back from AUTOMATIC / MANUAL).
@@ -276,6 +280,7 @@ private:
     int black_out_ = -1; // fade to black progress in frames (page flag 8), -1 = off
     u32 frame_ = 0;
     bool free_moved_ = false; // Left / Right on a free (name-entry) row since the last row change
+    MenuKeys keys_down_ = 0; // keys_down()
     bool ignore_control_ = false; // ignoring_control()
 };
 

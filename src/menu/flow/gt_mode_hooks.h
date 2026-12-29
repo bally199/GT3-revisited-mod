@@ -39,6 +39,8 @@ struct GtModeHooks {
     std::function<std::string(const std::string& page, const MblItem& item)> intercept;
     // Enable predicate for items (disabled items refuse confirm).
     std::function<bool(const std::string& page, const MblItem& item)> enabled;
+    // MenuController::quiet.
+    std::function<bool(const std::string& page)> quiet;
     // Items a page's list leaves out altogether (MenuController::listed).
     std::function<bool(const std::string& page, const MblItem& item)> listed;
     // The item a page opens on (MenuController::initial_item), "" for the flow's rules.

@@ -481,6 +481,7 @@ void RaceScreen::start(App& app, const Replay* replay) {
         open_prerace_menu(app);
     if (preset_.demo && !replay) start_demo();
     if (app.gpu()) app.gpu()->warm_pipelines_now(); // (OpenGL ES: once, in the loading's wait)
+    load_grid_boxes(app);
     LOG_INFO("Race: loaded in %.0f ms",
              double(SDL_GetPerformanceCounter() - t0) * 1000.0 / double(SDL_GetPerformanceFrequency()));
     if (debug_) {
@@ -1106,6 +1107,30 @@ void RaceScreen::bind_camera_car(CameraRig& cam, std::optional<const CarVisual*>
     bound = v;
     cam.set_hood_profile(v ? v->hood_profile() : HoodCameraProfile{});
     if (v) cam.set_car_mounts(v->mounts()); // the driver's eye and the chase point of that car (issue 249)
+}
+
+// Ours: the boxes painted for a bigger field's places past the course's own (race/grid_boxes.h); none on dirt.
+void RaceScreen::load_grid_boxes(App& app) {
+    grid_boxes_.clear();
+    const track::Track* rt = track_ ? track_->runtime() : nullptr;
+    if (!app.gpu() || !field_ || !rt || dirt_course()) return;
+    std::vector<race::GridBoxes::Place> places;
+    for (const auto& [pos, fwd] : race::made_grid_places(*field_)) {
+        const float len = std::sqrt(fwd.x * fwd.x + fwd.z * fwd.z);
+        if (len > 0.1f) places.push_back({{pos.x, pos.y, pos.z}, {fwd.x / len, 0, fwd.z / len}});
+    }
+    if (places.empty()) return;
+    // (As bright as the scenery around: in the shade of the trees less, at night by the street lamps alone.)
+    const bool night = car_lamps_.active() && !weather_.any();
+    grid_boxes_.load(*app.gpu(), places, [&](float x, float z, float y, float& height, float& light) {
+        const sim::SurfaceHit h = track_->query().probe(x, z, y);
+        if (!h.hit) return false;
+        const RoadShade s = road_shade(rt->road(), x, z, y);
+        height = h.height;
+        light = (night ? 0.30f : 0.95f) * (s.hit && !night ? 0.45f + 0.55f * s.a : 1.0f);
+        return true;
+    });
+    LOG_INFO("Race: %zu start boxes painted behind the course's own%s", places.size(), grid_boxes_.active() ? "" : " (none on the road)");
 }
 
 // The opponents' cars as drawn and heard (a race's field, a free practice's): their paints (the event's entry ids, else the

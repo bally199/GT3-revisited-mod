@@ -71,6 +71,7 @@ void install_gt_mode_menu() {
     h.take_event_sounds = [] { return std::exchange(menu_state().event_sounds, {}); };
     h.intercept = intercept;
     h.enabled = enabled;
+    h.quiet = presentation_page;
     h.listed = listed;
     h.initial_item = initial_item;
     h.widget_text = widget_text;

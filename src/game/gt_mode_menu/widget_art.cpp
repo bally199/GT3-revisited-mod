@@ -507,6 +507,11 @@ bool car_get_scene(CarGetScene& out) {
     }
     out.others = rl.others_opacity();
     out.shade = rl.shade();
+    if (sh.car_get.fade >= 0) { // (ours: the light goes down on it before the next car's)
+        const float dim = std::max(0.0f, 1.0f - float(sh.car_get.fade) / float(kNextCarFade));
+        out.shade *= dim;
+        for (CarGetScene::Car& c : out.cars) c.light *= dim;
+    }
     out.light_half = rl.side.host() * 0.5f;
     out.light_y = CarGetRoulette::kSpotDrop;
     // CarGetMenuCamera::vf3 (0x13C668): eye and look-at from the springs; the up vector

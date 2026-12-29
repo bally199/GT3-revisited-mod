@@ -426,6 +426,7 @@ void RaceScreen::collect_items(const render::Vec3& eye, const sim::Vec3& right, 
     fade.update(course_scene_->visible_nodes(eye, scenery), eye, fade_frames_[f] == frame_serial_ ? 0.0f : float(frame_dt_));
     fade_frames_[f] = frame_serial_;
     course_scene_->add_items(items_, eye, scenery, &fade);
+    grid_boxes_.add_items(items_); // (ours)
     // The sun disc after the sky dome, before the backdrop and the scenery (presentation §I6): the
     // main view and the 2P halves only, in the camera's screen plane.
     const render::Vec3 cam_r{right.x, right.y, right.z};
@@ -865,6 +866,11 @@ render::DrawOptions RaceScreen::draw_options() const {
     // paint's material; see scene::Material).
     o.gt3_lighting = true;
     if (env.has_env && env.car_light_mask) env.day_car_lights(o); // Env0 car lights 0..3
+    if (const float k = weather_.car_light; k != 1) { // (ours: a course's [weather] car_light)
+        for (int i = 0; i < 3; ++i) o.light_ambient[i] *= k, o.light_diffuse[i] *= k, o.light_specular[i] *= k;
+        for (int n = 0; n < o.fill_count; ++n)
+            for (int i = 0; i < 3; ++i) o.fill_diffuse[n][i] *= k, o.fill_specular[n][i] *= k;
+    }
     if (env.has_env) o.panorama[0] = env.panorama[0], o.panorama[1] = env.panorama[1];
     // Reflections: the course's sky and horizon colours around the car (stand-in for GT3's
     // per-frame sphere map), GT3's Fresnel-like weight 1 - 0.8 cos.

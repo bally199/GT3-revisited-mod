@@ -302,6 +302,7 @@ void GameFlow::open_control(const std::string& set, const std::string& page, int
         }
         ctl_->intercept = h.intercept;
         ctl_->enabled = h.enabled;
+        ctl_->quiet = h.quiet;
         ctl_->listed = h.listed;
         ctl_->initial_item = h.initial_item;
     } else if (set == "arcade") {
@@ -309,6 +310,7 @@ void GameFlow::open_control(const std::string& set, const std::string& page, int
         const GtModeHooks& h = gt_mode_hooks();
         ctl_->intercept = h.intercept;
         ctl_->enabled = h.enabled;
+        ctl_->quiet = h.quiet;
     }
     if (set == "option")
         // The option pages' multi items show the stored values.

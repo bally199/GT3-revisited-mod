@@ -349,7 +349,7 @@ public:
         // (Never GT3's own races; nor online, where every machine runs the race alike, those of other versions too.)
         rs.passing_lines = (made || db.mod_course(opts_.course)) && opts_.passing_lines && opts_.kind != ex::Conductor::BattleMP;
         if (rs.passing_lines && course_->passing()) LOG_INFO("Race (exact): %s has no passing lines: made beside its racing line", opts_.course.c_str());
-        rs.free_stuck = (made || db.mod_course(opts_.course)) && opts_.kind != ex::Conductor::BattleMP;
+        rs.free_stuck = opts_.free_stuck && opts_.kind != ex::Conductor::BattleMP; // (GT3's own races too: the car on the wall at Tahiti Maze's hairpin)
         rs.field_traffic = cfg_.made_grid && opts_.kind != ex::Conductor::BattleMP; // (never online, on any disc)
         rs.section = opts_.section && opts_.kind == ex::Conductor::SinglePlayer;
         rs.section_start = opts_.section_start, rs.section_finish = opts_.section_finish;
@@ -1574,6 +1574,13 @@ std::vector<std::vector<ex::SparkPoint>> exact_spark_points(
 const sim::exact::ExactRace* exact_race_of(const RaceField& f) {
     const auto* e = dynamic_cast<const ExactField*>(&f);
     return e ? &e->race() : nullptr;
+}
+
+std::vector<std::pair<sim::Vec3, sim::Vec3>> made_grid_places(const RaceField& f) {
+    std::vector<std::pair<sim::Vec3, sim::Vec3>> out;
+    if (const sim::exact::ExactRace* race = exact_race_of(f))
+        for (const sim::exact::ExactRace::StartPlace& p : race->made_places()) out.emplace_back(exact_to_world(p.pos), exact_to_world(p.fwd));
+    return out;
 }
 
 ExactBestLaps exact_best_laps(const RaceField& f) {

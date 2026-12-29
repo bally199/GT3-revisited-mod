@@ -70,7 +70,14 @@ std::optional<Show> race_prize_show(const GtMode& gt, const std::string& code, i
 // does anything) until it gives them back.
 bool car_get_holding() {
     const MenuState& ms = menu_state();
-    return ms.show && ms.show->page == "car_get" && !ms.show->car_get.roulette.released;
+    return ms.show && ms.show->page == "car_get" && (!ms.show->car_get.roulette.released || car_get_next());
+}
+
+// Ours: more than one car won at once. They follow each other on the one page, each lit for a while (kNextCar; Confirm
+// hurries it on), and OK comes with the last. GT3 opened the page again for each.
+bool car_get_next() {
+    const MenuState& ms = menu_state();
+    return ms.show && ms.show->page == "car_get" && !ms.shows.empty() && ms.shows.front().page == "car_get";
 }
 
 bool car_get_ok() { return !car_get_holding(); }
@@ -82,13 +89,32 @@ namespace {
 // the roulette steps; the controls come back on its release.
 void car_get_frame(MenuController& ctl, Show& sh) {
     CarGetRoulette& rl = sh.car_get.roulette;
+    if (rl.released && car_get_next()) { // (ours)
+        MenuState& ms = menu_state();
+        const bool hurry = (ctl.keys_down() & menu::flow::key_bit(menu::flow::MenuKey::Confirm)) != 0;
+        int& fade = sh.car_get.fade;
+        if (fade >= 0) ++fade;
+        else if (ms.show_frames - sh.car_get.released_frame >= kNextCar || (hurry && ms.show_frames - sh.car_get.released_frame > 20)) fade = 0;
+        if (fade >= kNextCarFade) {
+            ctl.set_layer("after", 0);
+            ms.show = ms.shows.front(); // (`sh` is this)
+            ms.shows.erase(ms.shows.begin());
+            ms.show_frames = 0;
+            ++ms.show_serial;
+            start_car_get(*ms.show);
+            // (A car alone turns in the dark for 3.5 s at first: 1 s of it here.)
+            if (ms.show->car_get.roulette.n == 1)
+                for (int i = 0; i < CarGetRoulette::kHoldOneFrames - 60; ++i) ms.show->car_get.roulette.step();
+            return;
+        }
+    }
     if (rl.released) ctl.set_layer("after", 1);
     ++menu_state().show_frames;
     const bool held = !rl.released;
     rl.step();
     if (held && rl.released) {
         sh.car_get.released_frame = menu_state().show_frames;
-        ctl.give_control();
+        if (!car_get_next()) ctl.give_control();
     }
 }
 

@@ -122,6 +122,10 @@ bool listed(const std::string& page, const MblItem& it) {
     return dealer_item_listed(it.name, lang);
 }
 
+bool presentation_page(const std::string& page) {
+    return page == "license_get" || page == "trophy_get" || page == "arcade_mini" || page == "gtmode_mini" || page == "consolation_prize";
+}
+
 bool enabled(const std::string& page, const MblItem& it) {
     const MenuState& ms = menu_state();
     GtModeSession* s = S();

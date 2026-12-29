@@ -57,6 +57,7 @@ struct Show {
         int pick = 0;
         CarGetRoulette roulette;
         int released_frame = -1; // presentation frame the roulette gave the controls back on
+        int fade = -1;           // ours, another car to come: frames into the light going down on this one
     } car_get;
 };
 
@@ -71,6 +72,8 @@ constexpr int kTrophyMess0End = 180, kTrophyMoney = 270, kTrophyCountDelay = 360
 // Race prizes (presentation §F): the arcade cup accepts OK after 180 frames; the GT-mode cup and
 // the consolation prize once the prize-money counter (presentations.cpp) has finished.
 constexpr int kMiniFadeFrames = 30, kArcadeMiniOk = 180;
+// Ours: several prize cars on one page: how long each stays lit before the next, and its light's way down.
+constexpr int kNextCar = 150, kNextCarFade = 24;
 
 // GT Mode map pointer (MapButtonList, spec menus): a direction picks the building that
 // maximises cos^2 / distance among those within 90 degrees of it; the pointer eases
@@ -228,6 +231,8 @@ bool start_session(const GtData::Reader& read, std::string* data_error, bool* lo
 
 // --- prechecks.cpp: popups instead of an item, enable rules.
 std::string intercept(const std::string& page, const MblItem& it);
+// The presentations whose OK comes only when they are over: a Confirm before then makes no sound (it hurries the count along).
+bool presentation_page(const std::string& page);
 bool enabled(const std::string& page, const MblItem& it);
 // Items a page's list leaves out: the dealer region pages' Opel or Vauxhall button by the game's
 // language (docs/dev/GT_MODE.md "Language", dealer_item_listed).
@@ -256,6 +261,7 @@ bool counter_done(const Show& sh);
 bool trophy_ok();
 // Prize car (car_get): the roulette still holds the controls; OK once it has given them back.
 bool car_get_holding();
+bool car_get_next();
 bool car_get_ok();
 // The car_get page opens: its roulette over the show's candidates (sizes from the database,
 // headings from the shared state).

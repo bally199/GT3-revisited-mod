@@ -446,6 +446,7 @@ void MenuController::tick(MenuKeys held) {
     const bool input = phase_ == Phase::Idle && !finished_ && !ignore_control_;
     fired_ = input ? fired : 0;
     pressed_ = input ? pressed : 0;
+    keys_down_ = phase_ == Phase::Idle && !finished_ ? pressed : 0;
     switch (phase_) {
     case Phase::Idle: break;
     case Phase::Feedback:
@@ -573,7 +574,7 @@ void MenuController::confirm() {
         return;
     }
     if (!item_enabled(index)) {
-        sound("disable");
+        if (!quiet || !quiet(lv.name)) sound("disable");
         return;
     }
     if (intercept) {

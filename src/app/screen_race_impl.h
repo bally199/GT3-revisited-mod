@@ -91,6 +91,7 @@
 #include "race/weather.h"
 #include "render/video_settings.h"
 #include "race/wet_road.h"
+#include "race/grid_boxes.h"
 #include "race/road_shade.h"
 #include "race/replay.h"
 #include "race/replay_options.h"
@@ -1021,6 +1022,8 @@ private:
     std::optional<sim::exact::Conductor> solo_conductor() const;
     bool build_exact_solo(App& app);
     void load_opponent_cars(App& app, const RaceField& f);
+    void load_grid_boxes(App& app);
+    race::GridBoxes grid_boxes_;
     void build_player_visual(App& app, const std::string& model, ByteSpan car_file);
     void load_player_engines(App& app, bool force = false);
     // The rig's car: its bonnet-camera mounts (race/hood_camera.h) and its camera points (the
