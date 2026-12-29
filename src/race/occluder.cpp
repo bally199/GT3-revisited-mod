@@ -258,7 +258,7 @@ bool Occluder::solid_at(const Tri& t, float u, float v) const {
     return a > k.ref;
 }
 
-float Occluder::nearest(const Vec3& o, const Vec3& d, float max_dist) const {
+float Occluder::nearest(const Vec3& o, const Vec3& d, float max_dist, bool solid_only) const {
     if (nodes_.empty()) return max_dist;
     float best = max_dist;
     const float id[3] = {1.0f / (d.x != 0 ? d.x : 1e-30f), 1.0f / (d.y != 0 ? d.y : 1e-30f), 1.0f / (d.z != 0 ? d.z : 1e-30f)};
@@ -285,6 +285,7 @@ float Occluder::nearest(const Vec3& o, const Vec3& d, float max_dist) const {
         }
         for (u32 i = n.first; i < n.first + n.count; ++i) {
             const Tri& t = tris_[i];
+            if (solid_only && t.cut != kSolid) continue;
             Vec3 pv = cross(d, t.e2);
             float det = dot(t.e1, pv);
             if (std::fabs(det) < 1e-8f) continue;

@@ -21,6 +21,8 @@
 #include "render/view3d.h"
 #include "scene/model.h"
 
+#include <climits>
+#include <functional>
 #include <memory>
 #include <string_view>
 #include <vector>
@@ -56,6 +58,37 @@ private:
     std::vector<LightningStrike> strikes_;
 };
 
+// What stands over the ground around a camera (a tunnel, a bridge, a grandstand's roof): the rain falls on it, not
+// under it. The first thing straight above each place of a grid that moves with the camera, looked up as the camera
+// comes near it and kept while it is.
+class RainCover {
+public:
+    static constexpr int kCells = 24;       // across the streaks' lattice (Rain): 1 m a cell
+    static constexpr float kReach = 60.0f;  // a roof higher than this keeps no rain off
+    static constexpr float kOpen = 1e9f;
+    // `up`(point): the distance to the first thing straight above it, or kReach and more when none.
+    using Up = std::function<float(const render::Vec3&)>;
+    // Brings the grid to `eye`.
+    void move(const render::Vec3& eye, const Up& up);
+    void clear() { *this = {}; }
+    // Whether a roof keeps the rain off `p` (within the grid; elsewhere false).
+    bool covers(const render::Vec3& p) const;
+    // How far the camera itself is under cover: 0 in the open .. 1 well inside.
+    float shelter() const { return shelter_; }
+    size_t looked_up() const { return looked_up_; } // by the last move
+
+private:
+    struct Cell {
+        int x = INT_MIN, z = INT_MIN;
+        float from = 0;     // the height it was looked up from
+        float roof = kOpen; // the roof's height
+    };
+    const Cell* cell(float x, float z) const;
+    std::vector<Cell> cells_;
+    float shelter_ = 0;
+    size_t looked_up_ = 0;
+};
+
 // The falling rain of one or more views. Each streak keeps its place in the world (a lattice repeating every 24 m
 // across and 12 m up), so the rain does not move with the camera.
 class Rain {
@@ -69,6 +102,7 @@ public:
         render::Vec3 velocity;           // the camera's velocity (m/s): the streaks slant against it
         float proj_x = 1.5f;             // the projection's x scale (1 / tan of half the horizontal field of view)
         float pixels_across = 1280;      // the picture's width in pixels
+        const RainCover* cover = nullptr; // no streaks under its roofs (null: open sky everywhere)
     };
     // Writes the streaks of `amount` (0..1 of the capacity) at time `t` (seconds) seen from `v`, brighter by `flash`
     // (0..1), and appends the item (DrawItem::late). Nothing when amount is 0.

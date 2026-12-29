@@ -247,6 +247,7 @@ void RaceScreen::start(App& app, const Replay* replay) {
             // A mod course's weather (race/weather.h), at the player's level: the rain's streaks, the lightning's
             // schedule from the course's label, the sounds made for it.
             weather_ = db_.course_weather(ce.label);
+            for (WeatherEye& e : weather_eye_) e = {}; // (the last course's roofs)
             weather_level_ = render::weather_effects_level(render::weather_effects_setting(app.config()), platform::lean_defaults());
             lightning_ = race::LightningSchedule(race::weather_seed(ce.label));
             if (app.gpu() && weather_on() && weather_.rain > 0)

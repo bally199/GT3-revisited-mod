@@ -32,7 +32,8 @@ public:
     bool blocked(const render::Vec3& o, const render::Vec3& d, float max_dist) const;
     // The nearest hit along the ray from `o` along unit `d` within `max_dist` (its distance), or
     // `max_dist` when none (photo mode's crosshair).
-    float nearest(const render::Vec3& o, const render::Vec3& d, float max_dist) const;
+    // `solid_only`: cut-outs (leaves, fences) are passed through.
+    float nearest(const render::Vec3& o, const render::Vec3& d, float max_dist, bool solid_only = false) const;
     bool segment_blocked(const render::Vec3& a, const render::Vec3& b) const {
         render::Vec3 d = b - a;
         float len = std::sqrt(dot(d, d));

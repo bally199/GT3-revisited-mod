@@ -41,6 +41,7 @@
 #include "race/lamp_glows.h"
 #include "race/occlusion_history.h"
 #include "race/occluder.h"
+#include "race/weather.h"
 #include "race/occlusion_history.h"
 #include "race/race_audio.h"
 #include "race/replay.h"
@@ -3057,6 +3058,51 @@ TEST(race_occluder_car_body) {
     CHECK(!o.segment_blocked({5, 0.5f, -100}, {5, 0.5f, 100}));  // past its side
     CHECK(!o.segment_blocked({0, 2, -100}, {0, 2, 100}));        // over it
     CHECK(!o.segment_blocked({0, 0.5f, 1}, {0, 0.5f, 10}));      // through the glass only
+}
+
+// The rain's roofs (RainCover): none falls in a tunnel, on any side of its mouth it does; leaves overhead (a cut-out)
+// keep none off, though they hide a lamp; the places are looked up once as the camera comes near them.
+TEST(race_rain_cover) {
+    scene::Model m;
+    scene::Texture leaf;
+    leaf.width = leaf.height = 1;
+    leaf.rgba = {0xFFFFFFFFu};
+    m.textures.push_back(leaf);
+    scene::Mesh& mesh = m.meshes.emplace_back();
+    auto roof = [&](float x0, float x1, float y, u32 flags, int tex) { // over x x0..x1, z -100..100
+        const u32 first = u32(mesh.indices.size()), base = u32(mesh.vertices.size());
+        for (const auto& p : {std::array<float, 2>{x0, -100.0f}, {x1, -100.0f}, {x1, 100.0f}, {x0, 100.0f}}) {
+            scene::Vertex v{};
+            v.pos[0] = p[0], v.pos[1] = y, v.pos[2] = p[1], v.color = 0xFFFFFFFFu;
+            mesh.vertices.push_back(v);
+        }
+        for (u32 i : {0u, 1u, 2u, 0u, 2u, 3u}) mesh.indices.push_back(base + i);
+        scene::Primitive pr;
+        pr.first_index = first, pr.index_count = 6, pr.flags = flags, pr.texture = tex;
+        mesh.primitives.push_back(pr);
+    };
+    roof(0, 50, 5, 0, -1);
+    roof(-200, -100, 5, scene::kAlphaTest, 0);
+    race::Occluder o;
+    o.add(m);
+    o.build();
+    const render::Vec3 up{0, 1, 0};
+    CHECK(o.nearest({-150, 1, 0}, up, 60) < 5 && o.nearest({-150, 1, 0}, up, 60, true) == 60);
+    CHECK(o.nearest({20, 1, 0}, up, 60, true) < 5);
+    auto look = [&](const render::Vec3& p) { return o.nearest(p, up, race::RainCover::kReach, true); };
+    race::RainCover c;
+    CHECK(!c.covers({20, 1, 0}) && c.shelter() == 0);
+    c.move({-30, 1, 0}, look); // in the open
+    CHECK(c.looked_up() == size_t(race::RainCover::kCells * race::RainCover::kCells) && c.shelter() == 0 && !c.covers({-25, 1, 0}));
+    c.move({0.5f, 1, 0}, look); // at the mouth: dry one side, wet the other
+    CHECK(c.covers({4, 1, 3}) && !c.covers({-4, 1, 3}) && !c.covers({4, 6, 3}) && c.shelter() > 0.3f && c.shelter() < 0.8f);
+    CHECK(!c.covers({40, 1, 0})); // (beyond the grid: not known)
+    c.move({20, 1, 0}, look);
+    CHECK(c.shelter() == 1 && c.covers({12, 1, -8}));
+    c.move({21, 1.5f, 0}, look); // a metre on: one row
+    CHECK(c.looked_up() == size_t(race::RainCover::kCells) && c.shelter() == 1);
+    c.move({-150, 1, 0}, look); // under the leaves
+    CHECK(c.shelter() == 0 && !c.covers({-150, 1, 0}));
 }
 
 // A car hides a lamp behind its wheels, where they stand, as behind its body: beside them, over them and short of

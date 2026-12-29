@@ -1394,7 +1394,9 @@ car_light = 2.5         ; 0.25 to 4: light from all round on the cars
 
 - **rain**: streaks falling around the camera, slanted as the camera moves through them, and
   the rain's hiss. `light` is 0.35, `heavy` 1. Drawn in every race view and replay, in both
-  halves of a two-player race; not in the rear-view mirror or on the wet road's reflection.
+  halves of a two-player race; not in the rear-view mirror or on the wet road's reflection. It
+  does not fall under a roof: in a tunnel or under a bridge (anything solid up to 60 m above; not
+  leaves) the air is dry, the hiss drops and the lightning is dimmer.
 - **lightning**: every 8 to 22 seconds (the first 4 to 10 seconds into the run) a flash of one
   to three pulses lights the sky, and the thunder follows 1 to 6 seconds later, the weaker
   flashes' later. The times come from the course's label: every run on the course and its

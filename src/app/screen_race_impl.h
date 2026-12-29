@@ -1250,9 +1250,11 @@ private:
     struct WeatherEye {
         render::Vec3 eye, velocity;
         u64 frame = 0;
+        race::RainCover cover; // what stands over the ground around it
     } weather_eye_[2];
     bool weather_on() const { return weather_level_ != render::WeatherEffects::Off && weather_.any(); }
     float weather_flash();
+    float rain_shelter() const;
     void add_rain(const render::Vec3& eye, const render::Vec3& right, const TyreSmoke::View& v, int seat);
     render::CinemaFluidFrame fluid_frame_;
     std::vector<render::CinemaLight> cinema_lights_; // tier3's lights this frame

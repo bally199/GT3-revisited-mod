@@ -144,7 +144,8 @@ void RaceScreen::update_weather_sound(App& app) {
     for (size_t k : lightning_.thunder_between(weather_heard_t_, weather_t_))
         thunder.push_back(0.45f + 0.55f * lightning_.strike(k).strength);
     weather_heard_t_ = weather_t_;
-    weather_sound_.update(app.audio().voices(), weather_on() && !paused_, 0.5f * weather_.rain, thunder);
+    weather_sound_.update(app.audio().voices(), weather_on() && !paused_,
+                          0.5f * weather_.rain * (1.0f - 0.7f * rain_shelter()), thunder); // (hushed under a roof)
 }
 
 RaceScreen::SoundListener RaceScreen::sound_listener() const {

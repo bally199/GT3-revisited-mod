@@ -26,6 +26,10 @@ float pulse(double dt) {
     return float(std::exp(-(dt - 0.02) / 0.07));
 }
 
+int positive_mod(int v) { // (into RainCover's grid)
+    const int r = v % RainCover::kCells;
+    return r < 0 ? r + RainCover::kCells : r;
+}
 float positive_mod(float x, float m) {
     const float r = std::fmod(x, m);
     return r < 0 ? r + m : r;
@@ -89,6 +93,38 @@ std::vector<size_t> LightningSchedule::thunder_between(double from, double to) {
     return out;
 }
 
+void RainCover::move(const render::Vec3& eye, const Up& up) {
+    looked_up_ = 0;
+    if (cells_.empty()) cells_.resize(size_t(kCells) * kCells);
+    const int cx = int(std::floor(eye.x)), cz = int(std::floor(eye.z));
+    int under = 0, near = 0;
+    for (int z = cz - kCells / 2; z < cz + kCells / 2; ++z)
+        for (int x = cx - kCells / 2; x < cx + kCells / 2; ++x) {
+            Cell& c = cells_[size_t(positive_mod(z)) * kCells + size_t(positive_mod(x))];
+            if (c.x != x || c.z != z || std::abs(c.from - eye.y) > 2.5f) {
+                const render::Vec3 from{float(x) + 0.5f, eye.y, float(z) + 0.5f};
+                const float d = up(from);
+                c = {x, z, eye.y, d < kReach ? eye.y + d : kOpen};
+                ++looked_up_;
+            }
+            const int dx = x - cx, dz = z - cz;
+            if (dx * dx + dz * dz <= 9) ++near, under += c.roof < kOpen;
+        }
+    shelter_ = near ? float(under) / float(near) : 0.0f;
+}
+
+const RainCover::Cell* RainCover::cell(float x, float z) const {
+    if (cells_.empty()) return nullptr;
+    const int ix = int(std::floor(x)), iz = int(std::floor(z));
+    const Cell& c = cells_[size_t(positive_mod(iz)) * kCells + size_t(positive_mod(ix))];
+    return c.x == ix && c.z == iz ? &c : nullptr;
+}
+
+bool RainCover::covers(const render::Vec3& p) const {
+    const Cell* c = cell(p.x, p.z);
+    return c && p.y < c->roof && c->roof < kOpen;
+}
+
 bool Rain::load(render::GpuContext& ctx, size_t max_streaks) {
     gpu_.reset();
     max_ = max_streaks;
@@ -150,6 +186,7 @@ void Rain::add_items(std::vector<render::DrawItem>& items, const View& v, double
         Vec3 dir = Vec3{0, -speed, 0} - cam * 0.6f;
         const float len = std::clamp(render::length(dir) * 0.045f, 0.35f, 2.2f);
         dir = render::normalize(dir);
+        if (v.cover && (v.cover->covers(p) || v.cover->covers(p + dir * len))) continue; // (a roof over it)
         Vec3 side = render::cross(dir, to);
         if (render::length(side) < 1e-4f) continue; // (looking along the streak)
         const float width = std::max(0.004f, 1.5f * pixel * d);

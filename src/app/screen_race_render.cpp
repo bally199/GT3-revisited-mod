@@ -319,7 +319,17 @@ CarLook RaceScreen::car_look(const sim::VehicleState& s, bool player, size_t slo
 // The lightning's flash now (0..1): at the run's clock between its last two ticks.
 float RaceScreen::weather_flash() {
     if (!weather_on() || !weather_.lightning) return 0;
-    return lightning_.flash(weather_t_ + (double(frame_alpha()) - 1.0) * step_.step());
+    // (Under a tunnel's roof only what comes in at its ends is seen.)
+    return lightning_.flash(weather_t_ + (double(frame_alpha()) - 1.0) * step_.step()) * (1.0f - 0.75f * rain_shelter());
+}
+
+// How far the view is under a roof, 0..1 (split screen: the more open of the two, whose rain is seen and heard).
+float RaceScreen::rain_shelter() const {
+    float s = 1;
+    bool any = false;
+    for (const WeatherEye& e : weather_eye_)
+        if (e.frame && e.frame + 1 >= frame_serial_) s = std::min(s, e.cover.shelter()), any = true;
+    return any ? s : 0.0f;
 }
 
 // The rain seen from `eye` (a view of `seat`): its camera's velocity from where it was the last frame (none across a
@@ -337,6 +347,12 @@ void RaceScreen::add_rain(const render::Vec3& eye, const render::Vec3& right, co
     rv.eye = eye, rv.right = right, rv.forward = v.forward, rv.velocity = we.velocity;
     rv.proj_x = v.proj_x > 0 ? v.proj_x : 1.5f;
     rv.pixels_across = view_ && view_->pixel_width() > 0 ? float(view_->pixel_width()) : 1280.0f;
+    if (course_scene_ && !course_scene_->occluder().empty()) {
+        we.cover.move(eye, [&](const render::Vec3& p) {
+            return course_scene_->occluder().nearest(p, render::Vec3{0, 1, 0}, race::RainCover::kReach, true);
+        });
+        rv.cover = &we.cover;
+    }
     const double t = weather_t_ + (double(frame_alpha()) - 1.0) * step_.step();
     rain_.add_items(items_, rv, t, weather_.rain, weather_flash());
 }
