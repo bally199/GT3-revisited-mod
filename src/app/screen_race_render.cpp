@@ -1636,9 +1636,10 @@ size_t RaceScreen::add_wet_road(const render::Vec3& eye, const render::Mat4& vie
     const render::Vec3 fwd{-view.at(2, 0), -view.at(2, 1), -view.at(2, 2)};
 #if GT3R_UWP || GT3R_SWITCH
     // Every other frame, and never twice running, the buffer of the frame before (not in photos and exports, whose
-    // renders each want their own, nor across a cut).
+    // renders each want their own, nor across a cut). A made reflection is light enough to draw every frame, and lags
+    // behind the road otherwise.
     const render::Vec3 moved = eye - wet_last_eye_;
-    if (wet_last_ && wet_last_view_ == view_.get() && !photo_ && !export_ && !ss_active() && !two_player_ && !paused_ &&
+    if (wet_last_ && !wet_.made() && wet_last_view_ == view_.get() && !photo_ && !export_ && !ss_active() && !two_player_ && !paused_ &&
         dot(moved, moved) < 25.0f && dot(fwd, wet_last_fwd_) > 0.99f) {
         SDL_GPUTexture* kept = std::exchange(wet_last_, nullptr);
         std::vector<render::DrawItem> frame;

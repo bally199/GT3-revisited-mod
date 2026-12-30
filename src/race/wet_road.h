@@ -116,9 +116,12 @@ private:
     render::GpuContext* ctx_ = nullptr;
     WetRoadParams p_;
     float sky_[3] = {0, 0, 0}; // the buffer's clear colour (load_made: the sky's; GT3's: black)
+    bool lights_ = false; // a night's made reflection: its lights, far brighter than a picture holds, added once more
     float far_ = 0; // the made reflection's reach (m; 0: all of it)
     ClutAnimations cluts_;
     std::unique_ptr<render::GpuModel> reflection_, mask_;
+    // The made reflection's: how much of it shows by the angle it is seen at (a dome round the eye), and its smear.
+    std::unique_ptr<render::GpuModel> grazing_, smear_;
     course::Visibility reflection_vis_, mask_vis_; // slots 10 and 14
     FrameQuads quads_[2];                       // the frame's alpha clear and composite, per view frustum
     u64 quad_uses_ = 0;

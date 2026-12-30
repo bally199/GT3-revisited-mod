@@ -2796,7 +2796,7 @@ void View3D::encode(SDL_GPUCommandBuffer* cmd, SDL_GPURenderPass* pass, const Ma
             key.blend = BlendMode::Opaque, key.depth_only = true;
         } else if (p.flags & scene::kAlphaOnly) {
             if (!v.item->frame_alpha && (!(p.flags & scene::kFrameAlpha) || key.coverage)) return;
-            key.blend = BlendMode::Opaque, key.alpha = AlphaWrite::Only;
+            key.blend = BlendMode::Opaque, key.alpha = v.item->scale_frame_alpha ? AlphaWrite::Scale : AlphaWrite::Only;
             frame_alpha_written_ = true;
         } else if ((v.item->frame_alpha || (p.flags & scene::kFrameAlpha)) && !key.coverage) {
             if ((p.flags & scene::kAdditive) && (p.flags & scene::kDestAlphaAdd)) {
@@ -2828,7 +2828,7 @@ void View3D::encode(SDL_GPUCommandBuffer* cmd, SDL_GPURenderPass* pass, const Ma
             key.stencil = key.stencil == 1 ? 2 : 0, key.depth_only = true, key.depth_write = false, key.blend = BlendMode::Opaque;
             key.alpha = AlphaWrite::Keep, key.plain = key.gs_filter = false;
         }
-        key.cover = half == 6 ? glass : glass ? (p.flags & scene::kFullAlphaAll) != 0 : cover_fa && key.blend == BlendMode::Opaque && !key.depth_only && key.alpha != AlphaWrite::Only;
+        key.cover = half == 6 ? glass : glass ? (p.flags & scene::kFullAlphaAll) != 0 : cover_fa && key.blend == BlendMode::Opaque && !key.depth_only && key.alpha < AlphaWrite::Only;
         if (half == 7 || half == 8) {
             if (!glass) return;
             key.depth_write = false, key.stencil = 5, key.cover = false, key.cover_alpha = u8(half - 6);
@@ -2856,7 +2856,7 @@ void View3D::encode(SDL_GPUCommandBuffer* cmd, SDL_GPURenderPass* pass, const Ma
         // then the particles' colour and transmittance, tested against it. One sample, no frame alpha, stencil or coverage.
         // The late items' colour passes taken off screen: those alpha-blended or added; the view's own late pass
         // (osp_rest_) draws the rest.
-        const bool own_pass = spin_mask || key.spin_copy || key.alpha == AlphaWrite::Only || half == 2 || half == 4 || half >= 6;
+        const bool own_pass = spin_mask || key.spin_copy || key.alpha >= AlphaWrite::Only || half == 2 || half == 4 || half >= 6;
         const bool off_screen = !own_pass && (key.blend == BlendMode::Alpha || key.blend == BlendMode::Additive);
         if (osp_rest_ && off_screen) return;
         if (osp_pass_) {
@@ -2871,7 +2871,7 @@ void View3D::encode(SDL_GPUCommandBuffer* cmd, SDL_GPURenderPass* pass, const Ma
         }
         // WetRoad stencil masking (1: alpha-zero clear + clear bit 0, 2: mask sets bit 0, 3: composite tests bit 0 == 1).
         if (v.item->wet_stencil && !osp_pass_ && !spin_mask && !opt.transmission && opt.clear[3] >= 1.0f) {
-            if (v.item->wet_stencil == 1 && key.alpha == AlphaWrite::Only) key.alpha_zero = true, key.plain = false;
+            if (v.item->wet_stencil == 1 && key.alpha >= AlphaWrite::Only) key.alpha_zero = true, key.plain = false;
             if (ctx_.stencil())
                 key.stencil = v.item->wet_stencil == 1 ? 1 : v.item->wet_stencil == 2 ? 2 : 6;
         }
@@ -2938,7 +2938,7 @@ void View3D::encode(SDL_GPUCommandBuffer* cmd, SDL_GPURenderPass* pass, const Ma
             prim_no_clip && v.item->fade >= 1.0f && !alpha_test_active && half == 0)
             key.no_discard = true;
         if (key.plain && !key.clipped && !key.fx && !key.gs_filter && !key.spin_copy && !key.half_samples &&
-            !key.depth_only && !key.depth_reset && !hdr_active_ && key.alpha != AlphaWrite::Only && !key.alpha_fill &&
+            !key.depth_only && !key.depth_reset && !hdr_active_ && key.alpha < AlphaWrite::Only && !key.alpha_fill &&
             !key.alpha_zero && prim_no_clip && v.item->fade >= 1.0f && !alpha_test_active && half <= 1)
             key.no_discard = true;
         if (!key.depth_only && !key.depth_reset && !key.spin_copy && !key.half_samples && !key.fx && !key.gs_filter &&
@@ -2978,7 +2978,7 @@ void View3D::encode(SDL_GPUCommandBuffer* cmd, SDL_GPURenderPass* pass, const Ma
                                 (p.flags & (scene::kFrameAlpha | scene::kAlphaTest | scene::kFullAlphaAll)) !=
                                     (scene::kFrameAlpha | scene::kAlphaTest | scene::kFullAlphaAll);
         key.alpha_coverage = v.item->alpha_coverage && (key.fast_plain || slow_plain) && alpha_test_active && !blended_p && half == 0 &&
-                             key.alpha != AlphaWrite::Only && !key.accum && !key.single && !key.offscreen && !osp_pass_ &&
+                             key.alpha < AlphaWrite::Only && !key.accum && !key.single && !key.offscreen && !osp_pass_ &&
                              !one_sample_pass_ && ctx_.sample_count() != SDL_GPU_SAMPLECOUNT_1;
         if (!bind(key)) return;
         use_mesh(v, false);

@@ -66,6 +66,7 @@ enum class AlphaWrite : u8 {
     Keep,  // never written (the default: the target stays opaque)
     Write, // the fragment's alpha replaces it, colour as the blend mode says
     Only,  // only the alpha is written (GS FBMSK 0x00FFFFFF)
+    Scale, // ours: only the alpha, times the fragment's (DrawItem::scale_frame_alpha)
 };
 enum class CullMode : u8 { None, Back, Front };
 

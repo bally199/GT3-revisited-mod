@@ -55,7 +55,7 @@ std::unique_ptr<render::GpuModel> make_quad(render::GpuContext& ctx, const std::
 }
 
 // How much of the made reflection shows over the road (load_made).
-constexpr float kMadeWeight = 0.45f;
+constexpr float kMadeWeight = 0.62f;
 constexpr u32 kQuadFlags = scene::kUnlit | scene::kNoDepthWrite | scene::kDoubleSided;
 
 } // namespace
@@ -66,11 +66,11 @@ WetRoad::~WetRoad() = default;
 bool WetRoad::load(render::GpuContext& ctx, const Vfs& vfs, ByteSpan course, ByteSpan env, const course::NightLook* night,
                    const std::vector<course::NightLamp>* lamps) {
     ctx_ = &ctx;
-    reflection_.reset(), mask_.reset(), streaks_.reset();
+    reflection_.reset(), mask_.reset(), streaks_.reset(), grazing_.reset(), smear_.reset();
     reflection_vis_ = mask_vis_ = {};
     for (FrameQuads& q : quads_) q = FrameQuads{};
     for (auto& q : blur_quad_) q.reset();
-    p_ = {}, far_ = 0;
+    p_ = {}, far_ = 0, lights_ = false;
     std::fill(std::begin(sky_), std::end(sky_), 0.0f);
     if (env.size() < 0xE80 || std::memcmp(env.data(), "Env0", 4) != 0) return false;
     try {
@@ -106,12 +106,12 @@ bool WetRoad::load(render::GpuContext& ctx, const Vfs& vfs, ByteSpan course, Byt
 bool WetRoad::load(render::GpuContext& ctx, const Vfs& vfs, const scene::Model& reflection, const scene::Model& mask,
                    const WetRoadParams& p) {
     ctx_ = &ctx;
-    reflection_.reset(), mask_.reset(), streaks_.reset();
+    reflection_.reset(), mask_.reset(), streaks_.reset(), grazing_.reset(), smear_.reset();
     reflection_vis_ = mask_vis_ = {};
     for (FrameQuads& q : quads_) q = FrameQuads{};
     for (auto& q : blur_quad_) q.reset();
     cluts_ = {};
-    p_ = p, far_ = 0;
+    p_ = p, far_ = 0, lights_ = false;
     std::fill(std::begin(sky_), std::end(sky_), 0.0f);
     if (reflection.meshes.empty() || mask.meshes.empty()) return false;
     reflection_ = std::make_unique<render::GpuModel>(ctx, reflection);
@@ -281,11 +281,11 @@ scene::Model light_mirror(const scene::Model& m, const std::function<bool(float,
             if (!l.post) continue;
             const std::optional<float> h = road_height(l.pos[0], l.pos[2]);
             if (!h) continue;
-            const float top = 2 * *h - l.pos[1] + 6.5f, low = 2 * *h - l.pos[1] - 6.0f;
+            const float top = 2 * *h - l.pos[1] + 7.5f, low = 2 * *h - l.pos[1] - 9.0f;
             for (int turn = 0; turn < 2; ++turn) {
                 scene::Vertex v[4];
                 for (int k = 0; k < 4; ++k) {
-                    const float side = k == 1 || k == 2 ? 0.32f : -0.32f, y = k < 2 ? top : low;
+                    const float side = k == 1 || k == 2 ? 0.5f : -0.5f, y = k < 2 ? top : low;
                     v[k].pos[0] = l.pos[0] + (turn ? 0 : side), v[k].pos[1] = y, v[k].pos[2] = l.pos[2] + (turn ? side : 0);
                     v[k].color = 0xFF000000u;
                     for (int i = 0; i < 3; ++i) v[k].color |= u32(std::clamp(l.rgb[i] * glow * (k < 2 ? 0.25f : 1.0f), 0.0f, 1.0f) * 255.0f) << (8 * i);
@@ -295,6 +295,40 @@ scene::Model light_mirror(const scene::Model& m, const std::function<bool(float,
             }
         }
     return out.model("road_reflection", scene::kUnlit | scene::kDoubleSided);
+}
+
+// Wet tarmac is no mirror: water stands in its dips and the stones stick out of it elsewhere. A tile of that: the share
+// of the reflection each place gives.
+constexpr float kFilmTile = 13.0f; // metres
+scene::Texture water_film() {
+    constexpr u32 kSide = 128;
+    const auto hash = [](u32 x, u32 y, u32 seed) {
+        u32 h = x * 374761393u + y * 668265263u + seed * 2246822519u;
+        h = (h ^ (h >> 13)) * 1274126177u;
+        return float((h ^ (h >> 16)) & 0xFFFF) / 65535.0f;
+    };
+    const auto noise = [&](float x, float y, u32 cells, u32 seed) { // (it repeats after `cells`)
+        const float fx = x * float(cells), fy = y * float(cells);
+        const u32 ix = u32(fx), iy = u32(fy);
+        float tx = fx - float(ix), ty = fy - float(iy);
+        tx = tx * tx * (3 - 2 * tx), ty = ty * ty * (3 - 2 * ty);
+        const auto at = [&](u32 a, u32 b) { return hash(a % cells, b % cells, seed); };
+        const float p = at(ix, iy) + (at(ix + 1, iy) - at(ix, iy)) * tx, q = at(ix, iy + 1) + (at(ix + 1, iy + 1) - at(ix, iy + 1)) * tx;
+        return p + (q - p) * ty;
+    };
+    scene::Texture t;
+    t.name = "water_film", t.width = t.height = kSide;
+    std::vector<u32> px(kSide * kSide);
+    for (u32 y = 0; y < kSide; ++y)
+        for (u32 x = 0; x < kSide; ++x) {
+            const float u = float(x) / kSide, v = float(y) / kSide;
+            const float pools = 0.62f * noise(u, v, 4, 1) + 0.38f * noise(u, v, 9, 2), grain = 0.55f * noise(u, v, 32, 3) + 0.45f * noise(u, v, 64, 4);
+            const float p = std::clamp((pools - 0.36f) / 0.34f, 0.0f, 1.0f), pool = p * p * (3 - 2 * p);
+            const float a = 0.36f + 0.64f * pool - 0.22f * (1 - pool) * grain;
+            px[size_t(y) * kSide + x] = 0x00FFFFFFu | u32(std::clamp(a, 0.0f, 1.0f) * 255 + 0.5f) << 24;
+        }
+    t.rgba = std::move(px);
+    return t;
 }
 
 scene::Model light_mask(const scene::Model& m) {
@@ -308,7 +342,71 @@ scene::Model light_mask(const scene::Model& m) {
                 out.add(v);
             }
         }
-    return out.model("road_reflection_mask", flags);
+    scene::Model made = out.model("road_reflection_mask", flags);
+    made.textures.push_back(water_film());
+    for (scene::Mesh& me : made.meshes) {
+        // (From its own corner of the tiling: small numbers for the texture's coordinates.)
+        const float x0 = me.vertices.empty() ? 0 : std::floor(me.vertices[0].pos[0] / kFilmTile), z0 = me.vertices.empty() ? 0 : std::floor(me.vertices[0].pos[2] / kFilmTile);
+        for (scene::Vertex& v : me.vertices) v.uv[0] = v.pos[0] / kFilmTile - x0, v.uv[1] = v.pos[2] / kFilmTile - z0;
+        for (scene::Primitive& p : me.primitives) p.texture = 0;
+    }
+    return made;
+}
+
+// Water reflects little of what is above it seen from over it and nearly all seen along it: the weight by the angle below
+// the level the eye looks down at, on a ball of 1 m round it.
+scene::Model grazing_dome() {
+    constexpr struct { float down, weight; } kRings[] = {{-30, 1}, {0, 1}, {2.5f, 0.97f}, {5, 0.87f}, {8, 0.74f}, {12, 0.60f}, {17, 0.50f}, {24, 0.42f}, {35, 0.34f}, {55, 0.26f}, {90, 0.22f}};
+    constexpr int kTurn = 24;
+    scene::Mesh me;
+    me.name = "grazing";
+    for (const auto& ring : kRings)
+        for (int k = 0; k <= kTurn; ++k) {
+            const float e = ring.down * 0.0174533f, a = float(k) * 6.2831853f / kTurn;
+            scene::Vertex v;
+            v.pos[0] = std::cos(e) * std::cos(a), v.pos[1] = -std::sin(e), v.pos[2] = std::cos(e) * std::sin(a);
+            v.color = 0x00FFFFFFu | u32(ring.weight * 255 + 0.5f) << 24;
+            me.vertices.push_back(v);
+        }
+    for (u32 r = 0; r + 1 < std::size(kRings); ++r)
+        for (u32 k = 0; k < u32(kTurn); ++k) {
+            const u32 a = r * (kTurn + 1) + k, b = a + kTurn + 1;
+            me.indices.insert(me.indices.end(), {a, a + 1, b, b, a + 1, b + 1});
+        }
+    scene::Primitive p;
+    p.index_count = u32(me.indices.size()), p.texture = -1, p.flags = scene::kAlphaOnly | kQuadFlags;
+    me.primitives.push_back(p);
+    scene::Model m;
+    m.name = "grazing";
+    m.meshes.push_back(std::move(me));
+    m.compute_bounds();
+    return m;
+}
+
+// The reflection drawn out up and down, as a rough wet surface does: the mean of its picture moved by these shares of its height.
+scene::Model smear_quads(int width) {
+    constexpr float kMoves[] = {0, -0.008f, 0.008f, -0.018f, 0.018f, -0.031f, 0.031f, -0.049f, 0.049f, -0.072f, 0.072f};
+    scene::Model m;
+    m.name = "smear";
+    for (size_t i = 0; i < std::size(kMoves); ++i) {
+        const float du = (i & 1 ? 0.6f : -0.6f) / float(width), dv = kMoves[i];
+        scene::Mesh me;
+        me.name = "smear";
+        const float xy[4][2] = {{-1, 1}, {1, 1}, {1, -1}, {-1, -1}}, uv[4][2] = {{0, 0}, {1, 0}, {1, 1}, {0, 1}};
+        for (int k = 0; k < 4; ++k) {
+            scene::Vertex v;
+            v.pos[0] = xy[k][0], v.pos[1] = xy[k][1], v.uv[0] = uv[k][0] + du, v.uv[1] = uv[k][1] + dv;
+            v.color = 0x00FFFFFFu | u32(std::lround(255.0f / float(i + 1))) << 24; // (the running mean)
+            me.vertices.push_back(v);
+        }
+        me.indices = {0, 1, 2, 0, 2, 3};
+        scene::Primitive p;
+        p.index_count = 6, p.texture = -1, p.flags = scene::kAlphaBlend | kQuadFlags;
+        me.primitives.push_back(p);
+        m.meshes.push_back(std::move(me));
+    }
+    m.compute_bounds();
+    return m;
 }
 
 } // namespace
@@ -437,9 +535,13 @@ bool WetRoad::load_made(render::GpuContext& ctx, const Vfs& vfs, ByteSpan course
     cluts_ = {};
     reflection_vis_ = mask_vis_ = {};
     far_ = kMirrorFar;
+    lights_ = night && !night->day();
     p_ = WetRoadParams::from_env0(env);
     p_.mode = 0x54; // (the reflection over the road's own colour)
-    p_.width *= 2, p_.height *= 2; // (made for screens finer than a PS2's)
+    p_.width = 160, p_.height = 144;
+    p_.gain *= 0.92f;
+    grazing_ = std::make_unique<render::GpuModel>(ctx, grazing_dome());
+    smear_ = std::make_unique<render::GpuModel>(ctx, smear_quads(p_.width));
     // The sky's mean colour where nothing else stands above the road.
     course::CourseModelOptions so;
     so.scenery = so.backdrop = so.course_line = false;
@@ -605,6 +707,12 @@ SDL_GPUTexture* WetRoad::render(render::View3D& v, const render::Mat4& view, con
     bo.fog = false;
     bo.frustum_cull = false;
     bo.sort_blended = false;
+    if (smear_) {
+        render::DrawItem it{smear_.get(), {}, 0};
+        it.texture = t;
+        it.in_order = true;
+        return v.render_offscreen(1, p_.width, p_.height, {}, {}, {0, 0, 0}, {it}, bo);
+    }
     for (int k = 0; k < p_.blur && blur_quad_[0]; ++k) {
         render::DrawItem it{blur_quad_[k & 1].get(), {}, 0};
         it.texture = t;
@@ -703,6 +811,13 @@ void WetRoad::add_frame_items(std::vector<render::DrawItem>& items, const render
         mk.wet_stencil = 2;
         mk.nodes = mask_vis_.visible(cam.at(0, 3), cam.at(1, 3), cam.at(2, 3)); // (the camera's position)
         items.push_back(mk);
+        if (grazing_) {
+            render::Mat4 at;
+            for (int i = 0; i < 3; ++i) at.at(i, 3) = cam.at(i, 3);
+            render::DrawItem g{grazing_.get(), at, 0};
+            g.in_order = g.frame_alpha = g.scale_frame_alpha = true;
+            items.push_back(g);
+        }
     }
     render::DrawItem comp{q.frame.get(), cam, 0};
     comp.in_order = true;
@@ -713,6 +828,10 @@ void WetRoad::add_frame_items(std::vector<render::DrawItem>& items, const render
     comp.dest_alpha_blend = p_.mode == 0x54 ? 1 : 2;
     if (mask_) comp.wet_stencil = 3;
     items.push_back(comp);
+    if (lights_) {
+        comp.dest_alpha_blend = 2;
+        items.push_back(comp);
+    }
 }
 
 } // namespace gt3r::race
