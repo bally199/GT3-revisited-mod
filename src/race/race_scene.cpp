@@ -921,15 +921,16 @@ size_t CarVisual::add_items(std::vector<render::DrawItem>& items, const sim::Veh
                 for (size_t i = 0; i < kBeam.size() && look.road; ++i) {
                     if (i) rise[i] = 2 * rise[i - 1] - (i > 1 ? rise[i - 2] : 0), cant[i] = cant[i - 1];
                     const float half = 1.2f + 0.12f * kBeam[i];
-                    float h[2];
+                    float h[3];
                     bool on = true;
-                    for (int side = 0; side < 2; ++side) {
-                        const render::Vec3 p = o - f * kBeam[i] + rr * (side ? half : -half);
+                    for (int side = 0; side < 3; ++side) {
+                        const render::Vec3 p = o - f * kBeam[i] + rr * (side == 2 ? 0 : side ? half : -half);
                         const sim::SurfaceHit hit = look.road->probe(p.x, p.z, p.y + 0.6f + 0.12f * kBeam[i]);
                         on = on && hit.hit && std::fabs(hit.height - p.y) < 1 + 0.25f * kBeam[i];
                         h[side] = (hit.height - p.y) / up.y;
                     }
-                    if (on) rise[i] = 0.5f * (h[0] + h[1]), cant[i] = (h[1] - h[0]) / (2 * half);
+                    // (Over the crown of a road that has one, or its middle would come through.)
+                    if (on) rise[i] = std::max(0.5f * (h[0] + h[1]), h[2]), cant[i] = (h[1] - h[0]) / (2 * half);
                 }
                 for (size_t i = 0; i < beam_.size(); ++i) {
                     render::Mat4 lie;

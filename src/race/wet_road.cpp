@@ -79,7 +79,13 @@ bool WetRoad::load(render::GpuContext& ctx, const Vfs& vfs, ByteSpan course, Byt
         o.road_reflection = true;
         std::vector<gtm1::ClutSet> cluts;
         scene::Model refl = course::build_course_model(course, o, "reflection", &cluts);
-        if (refl.meshes.empty()) return load_made(ctx, vfs, course, env, night, lamps);
+        // (GT4 Prologue's courses have a dozen triangles here that mirror nothing, and no mask: as if there was none.)
+        size_t faces = 0;
+        for (const scene::Mesh& me : refl.meshes) faces += me.indices.size() / 3;
+        course::CourseModelOptions of_mask = o;
+        of_mask.road_reflection = false, of_mask.road_reflection_mask = true;
+        if (faces < 24 && (faces == 0 || course::build_course_model(course, of_mask, "reflection_mask").meshes.empty()))
+            return load_made(ctx, vfs, course, env, night, lamps);
         reflection_ = std::make_unique<render::GpuModel>(ctx, refl);
         cluts_ = {};
         cluts_.add(reflection_.get(), std::move(cluts));

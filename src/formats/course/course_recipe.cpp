@@ -16,6 +16,8 @@ constexpr u16 kWetFlag = 0x02; // GTRW triangle flag: the wet surfaces (docs/for
 // (lamp streaks), the pass block +0xC10..+0xC57 and the streaks +0xE60..+0xE7F.
 constexpr u32 kReflectionFlags = 0x30000;
 constexpr std::pair<size_t, size_t> kReflectionRanges[] = {{0xC10, 0xC58}, {0xE60, 0xE80}};
+// The spray of wheels on a wet road (the last of the six smoke classes at +0x4D0) and how the puffs are drawn.
+constexpr std::pair<size_t, size_t> kSprayRanges[] = {{0x624, 0x668}, {0x910, 0x920}};
 
 bool has_magic_glb(ByteSpan d) { return d.size() >= 4 && std::memcmp(d.data(), "glTF", 4) == 0; }
 
@@ -94,6 +96,9 @@ Bytes env0_with_road_reflection(ByteSpan env0, ByteSpan like) {
     Bytes out(env0.begin(), env0.end());
     wr32(out, 0x10, (rd32(env0, 0x10) & ~kReflectionFlags) | (rd32(like, 0x10) & kReflectionFlags));
     for (auto [from, to] : kReflectionRanges) std::copy(like.begin() + from, like.begin() + to, out.begin() + from);
+    // (A course that was never wet can have none of its own, black: GT4 Prologue's.)
+    if (std::all_of(env0.begin() + 0x624, env0.begin() + 0x630, [](u8 b) { return b == 0; }))
+        for (auto [from, to] : kSprayRanges) std::copy(like.begin() + from, like.begin() + to, out.begin() + from);
     return out;
 }
 
