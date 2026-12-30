@@ -1,6 +1,8 @@
 // Courses lit for another time of day (formats/course/night.h, docs/MODDING.md "Night and day"): the list's lines, what
 // each kind of picture becomes, and the New Season mod's three courses against the disc.
 
+#include "formats/course/forecast.h"
+#include "game/data/event_rules.h"
 #include "test_framework.h"
 
 #include "base/file.h"
@@ -198,6 +200,45 @@ TEST(course_night_mounts) {
 }
 
 // A course that turns from day to night ([change]): what the section takes, and the way through it.
+TEST(course_forecast_section) {
+    const auto read = [](const std::string& keys) { return course_forecast(IniDocument::parse("[forecast]\n" + keys)); };
+    CHECK(!course_forecast(IniDocument::parse("[course]\nname = A\n")).any());
+    const CourseForecast f = read("rain = 0.2:0, 0.3:0.8, 0.6:0\nrain2 = dry\nvary = 0.1\nsky = route5\nlightning = on\ndarkness = 0.2\n");
+    CHECK(f.any() && f.rains.size() == 2 && f.rains[0].size() == 3 && f.rains[0][1][0] == 300 && f.rains[0][1][1] == 800 && f.rains[1].empty());
+    CHECK(f.vary == 100 && f.sky == "route5" && f.lightning);
+    for (const char* bad : {"vary = 0.1\n", "rain = 0.2\n", "rain = 0.4:0, 0.3:1\n", "rain = 0.2:2\n", "rain = wet\n", "rain = 0.2:1\nvary = 1\n", "rain = dry\nlightning = maybe\n", "rain = dry\nsnow = 1\n"}) {
+        bool threw = false;
+        try {
+            read(bad);
+        } catch (const FormatError&) {
+            threw = true;
+        }
+        CHECK(threw);
+    }
+    // Every race draws one, the same again for its seed; its points still go up, and it goes through a race's record.
+    int dry = 0;
+    for (u32 seed = 0; seed < 400; ++seed) {
+        const auto r = draw_rain(f, seed);
+        CHECK(r == draw_rain(f, seed));
+        dry += r.empty();
+        for (size_t i = 1; i < r.size(); ++i) CHECK(r[i][0] > r[i - 1][0]);
+        if (r.empty()) continue;
+        CHECK(r[0][0] >= 100 && r[0][0] <= 300);
+        std::vector<std::array<int, 2>> back;
+        CHECK(rules::Rainfall::read(rules::Rainfall::write(r), back) && back == r);
+    }
+    CHECK(dry > 120 && dry < 280);
+    // The water: none before the rain, up in it, slowly down after it; wet tires are the better ones in the middle.
+    rules::Rainfall w;
+    w.points = f.rains[0], w.build();
+    CHECK(w.wet[100] == 0 && w.wet[512] > 500 && w.wet[640] > w.wet[800] && w.wet[800] > w.wet[1024] && w.wet[1024] < 100);
+    using rules::Tires;
+    CHECK(rules::wet_grip(Tires::Any, 0) == 1000 && rules::wet_grip(Tires::Any, 1000) == 800);
+    CHECK(rules::wet_grip(Tires::Dry, 0) > rules::wet_grip(Tires::Wet, 0) && rules::wet_grip(Tires::Dry, 600) < rules::wet_grip(Tires::Wet, 600));
+    for (int i = 1; i <= 1000; ++i)
+        for (const Tires t : {Tires::Any, Tires::Dry, Tires::Wet}) CHECK(rules::wet_grip(t, i) <= rules::wet_grip(t, i - 1) && rules::wet_grip(t, i) >= 600);
+}
+
 TEST(course_change_section) {
     const auto change = [](const std::string& keys) { return course_change(IniDocument::parse("[change]\n" + keys)); };
     CHECK(!course_change(IniDocument::parse("[course]\nname = A\n")).any());

@@ -24,8 +24,8 @@ float RaceScreen::dusk_target() const {
 }
 
 void RaceScreen::turn_course() {
-    if (!turning() || !course_scene_) return;
-    const float to = dusk_target();
+    if (!light_moves() || !course_scene_) return;
+    const float to = turning() ? dusk_target() : 0.0f;
     // On with it as the race goes on, never by a jump that would show; a run's start or a replay put elsewhere at once.
     const bool all = dusk_t_ < 0 || std::fabs(to - dusk_t_) > 0.05f;
     if (all) dusk_t_ = to;
@@ -33,7 +33,9 @@ void RaceScreen::turn_course() {
         const float most = 0.03f * float(std::clamp(frame_dt_, 0.0, 0.1));
         dusk_t_ += std::clamp(to - dusk_t_, -most, most);
     }
-    const course::DuskMix m = course::dusk_mix(dusk_t_);
+    course::DuskMix m = course::dusk_mix(dusk_t_);
+    // (Clouds: the sun behind them, and no red evening.)
+    m.sun *= 1 - 0.92f * cloud_now_, m.glow *= 1 - cloud_now_;
     if (all || !(m == dusk_)) {
         dusk_ = m;
         const SunParams now = change_day_.turned(change_night_, m);
@@ -42,8 +44,7 @@ void RaceScreen::turn_course() {
         render::ItemLights own;
         now.course_lights(own);
         course_scene_->set_lights(own);
-        point_lights_.set_level(m.night);
-        lamps_.set_night_level(m.night);
+        if (turning()) point_lights_.set_level(m.night), lamps_.set_night_level(m.night);
         world_lamps_ready_ = false;
         std::array<float, 3> smoke{};
         for (size_t i = 0; i < 3; ++i) smoke[i] = std::min(1.0f, m.day[i] + 0.34f * m.night);

@@ -170,7 +170,7 @@ float RaceScreen::own_car_fade(bool blocks) {
 // Car shadow parameters from the course (Env0): colour, alpha, the light shadow's direction.
 CarShadowParams RaceScreen::shadow_params() const {
     CarShadowParams p;
-    const SunParams& e = turning() ? change_day_ : sun_.params(); // (the cars' shadows are made once: car_look dims them)
+    const SunParams& e = light_moves() ? change_day_ : sun_.params(); // (the cars' shadows are made once: car_look dims them)
     if (!e.has_env || !e.has_shadow) return p;
     p.enabled = true;
     for (int i = 0; i < 3; ++i) p.rgb[i] = e.shadow_rgb[size_t(i)];
@@ -266,7 +266,7 @@ CarLook RaceScreen::car_look(const sim::VehicleState& s, bool player, size_t slo
     const SunParams& e = sun_.params();
     const track::Track* rt = track_ ? track_->runtime() : nullptr;
     if (track_ && night_headlamps_ > 0) look.road = &track_->query();
-    if (rt && e.has_env && turning()) {
+    if (rt && e.has_env && light_moves()) {
         // The sun as it goes down, in the road's shade as by day, and the lamps near the car as they come on.
         float a = 0, b = 0;
         int n = 0;
@@ -1392,7 +1392,7 @@ void RaceScreen::render_drive(App& app, Ui& ui) {
     hidden_opponent_ = -1;
     Uint64 h_c1 = SDL_GetTicksNS();
     hitch::collect_ms = double(h_c1 - h_e1) / 1e6;
-    const size_t wet_items = wet_.active() ? add_wet_road(eye, rect.w / rect.h, o) : 0;
+    const size_t wet_items = wet_.active() && wet_.wet() > 0.02f ? add_wet_road(eye, rect.w / rect.h, o) : 0;
     const Uint64 h_w1 = SDL_GetTicksNS();
     // This view's post-process passes (presentation §G16): the dissolve's frozen picture at
     // trunc(128 x^3) / 128, view mode 1's trail at trunc(128 a) / 128; every picture kept.

@@ -19,6 +19,7 @@
 #include "disc/region.h"
 #include "formats/course/course_weather.h"
 #include "formats/course/dusk.h"
+#include "formats/course/forecast.h"
 #include "formats/course/night.h"
 #include "formats/db/gt_db.h"
 #include "game/data/mod_event_def.h"
@@ -296,6 +297,7 @@ struct ModCourse {
     course::CourseWeather weather; // [weather]: drawn and played over the course (race/weather.h), not in its file
     std::shared_ptr<const course::NightLook> night; // [light]: its scenery lit for the night (formats/course/night.h), null by day
     course::CourseChange change; // [change]: it turns into another of its courses while it is raced (formats/course/dusk.h)
+    course::CourseForecast forecast; // [forecast]: its weather changes while it is raced (formats/course/forecast.h)
     std::string base;    // a recipe's base course by its label, whose pictures stand for those it has none of its own
 };
 
@@ -523,6 +525,8 @@ public:
     std::shared_ptr<const course::NightLook> course_night(const std::string& label) const; // null: as its file is
     // A mod course's [change] (none for the others, and where the course it names is not lit for the night).
     course::CourseChange course_change(const std::string& label) const;
+    // A mod course's [forecast] (none for the others).
+    course::CourseForecast course_forecast(const std::string& label) const;
     // --- mod events (game/data/mod_events.h) ---
     void add_mod_event(ModEvent e);
     const std::vector<ModEvent>& mod_events() const { return mod_events_; }

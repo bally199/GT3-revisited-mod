@@ -43,7 +43,7 @@ ChassisOutputs chassis(Car& c, const ChassisInputs& in) {
     ChassisOutputs out;
     hub_offsets_xy(c);
     speed_ramp(c);
-    out.counts = ground_contact(c, *in.course, *in.bumps, in.mark_flagged);
+    out.counts = ground_contact(c, *in.course, *in.bumps, in.mark_flagged, in.road_flags);
     if (in.course_out) course_out(c, *in.course_out, out.counts);
     terrain_factor(c);
     suspension(c, in.ride);
@@ -120,7 +120,7 @@ void tick_after_collision(std::span<Car> cars, std::span<const CarInputs> in, co
     ch.ride = race.ride.on ? &race.ride : nullptr;
     for (size_t i = 0; i < n; ++i) {
         if (!run(i)) continue;
-        ch.mark_flagged = in[i].mark_flagged, ch.box_heading = in[i].box_heading;
+        ch.mark_flagged = in[i].mark_flagged, ch.road_flags = in[i].road_flags, ch.box_heading = in[i].box_heading;
         ch.x70 = in[i].x70, ch.ghost_switch = in[i].ghost_switch;
         emit(int(i), chassis(cars[i], ch), rng);
     }

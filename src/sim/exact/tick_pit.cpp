@@ -158,12 +158,16 @@ void pit_lane(Car& c, F s, F old, bool hit, bool hit_43c, const PitInputs& in, A
         if (w.x28 != 0) service |= 2;
     }
     if (in.service_always) service |= 4;
+    if (in.wrong_tires && in.wrong_tires(c.index)) service |= 1;
     const bool over = race_over(c, in);
 
     const u8 kind = c.driver_kind;
     if (kind == 3) { // the stop line
         if (c.hold != 0) {
-            if (c.hold == (pal_rate(c) ? 50 : 60)) tyres_start(c, in.wear); // 0x1DD110
+            if (c.hold == (pal_rate(c) ? 50 : 60)) {
+                tyres_start(c, in.wear); // 0x1DD110
+                if (in.fit_tires) in.fit_tires(c.index);
+            }
             return;
         }
         const F box = plan.stop_distance(c.pit_box);

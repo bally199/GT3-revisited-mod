@@ -165,6 +165,8 @@ struct FieldConfig {
     // list shows the draw the race start uses); unset: a fresh draw here on every build.
     bool shuffle_grid = false;
     std::optional<u32> shuffle_seed;
+    // Ours: the draw of the race's rain on a course whose weather changes (formats/course/forecast.h); unset: a fresh one.
+    std::optional<u32> weather_seed;
     // Quick race's custom race: each opponent's skill, an event label whose driver overrides it takes in place of the race's
     // ("" or past the list: the race's), and the race without its event's rubber band.
     std::vector<std::string> opponent_skills;
@@ -270,6 +272,16 @@ public:
 
     // Seconds since the start signal (< 0 during the countdown).
     virtual double race_time() const = 0;
+    // Ours: the weather of a race whose course has a changing one (formats/course/forecast.h), as the race has it now.
+    struct RoadWeather {
+        bool changes = false;    // false: no such course, or this race stays dry
+        float rain = 0, wet = 0; // how much rain falls, and how wet the road is (0..1)
+        float cloud = 0;         // and how much of the sky is closed
+        bool tire_rule = false;  // dry and wet tires, changed in the pits
+        bool wet_tires = false;  // the player is on wet ones
+        bool change = false;     // the pits have better ones for the road
+    };
+    virtual RoadWeather road_weather() const { return {}; }
     // Player's position (1 = leader) in the race order (standings()), as the HUD shows it.
     virtual int player_position() const = 0;
     // Race time of the player's / second player's finish (finishes_at_line), < 0 = still racing.

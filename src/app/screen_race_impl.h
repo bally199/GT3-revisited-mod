@@ -1615,6 +1615,16 @@ private:
     course::DuskMix dusk_;
     float dusk_t_ = -1; // 0 day .. 1 night; below 0: not set yet
     bool turning() const { return change_.any(); }
+    // A course whose weather changes (its [forecast], formats/course/forecast.h): the race's rain, clouds and wet road as they
+    // are drawn, following the race's own (RaceField::road_weather).
+    course::CourseForecast forecast_;
+    float rain_now_ = 0, wet_now_ = 0, cloud_now_ = 0;
+    bool road_weather_set_ = false, cloud_light_ = false; // cloud_light_: the clouds dim the sun (a course by day)
+    bool wet_tires_told_ = false;
+    int weather_told_ = 0;                                // what the player has been told of it (update_road_weather)
+    bool light_moves() const { return turning() || cloud_light_; }
+    void load_road_weather(App& app, ByteSpan course, ByteSpan env, const course::NightLook* relit);
+    void update_road_weather();
     float dusk_target() const;
     void turn_course();
     // The cars' lamps lit: at night, and on a course that turns once it is dusk (a race's cars one after the other).
@@ -1635,6 +1645,7 @@ private:
         billboards_.clut_animations().animate(seconds);
     }
     void upload_course_animations() {
+        update_road_weather();
         turn_course();
 #if GT3R_UWP || GT3R_SWITCH || GT3R_CONSOLE_PATHS // (the last: -DGT3R_CONSOLE_PATHS=1 in CXXFLAGS tries it on a PC)
         if (!photo_ && !export_) { // (a photo's and a video's renders each show their own moment whole)

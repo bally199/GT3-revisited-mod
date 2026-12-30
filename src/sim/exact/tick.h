@@ -556,7 +556,8 @@ struct GroundCounts {
 // triangle flags and road bump; the road segment hint (wheel 0's segment); F +0x535 bit 4 (on the pit-lane surface) when a
 // wheel is on a pit-lane triangle and the conductor allows it (`mark_flagged`: its virtual 39; 1 in single races, 0 in time
 // trials, licences, free runs) [physics §1.3].
-GroundCounts ground_contact(Car& c, const CourseGround& course, const SurfaceBumps& sb, bool mark_flagged);
+// `road_flags` (ours): flags every road triangle under a wheel has besides its own (2: a wet road, by a changing weather).
+GroundCounts ground_contact(Car& c, const CourseGround& course, const SurfaceBumps& sb, bool mark_flagged, u8 road_flags = 0);
 // The base conductor's course-out rule (its virtual 40, called by the ground contact with the counts: time trial, licence,
 // free run and machine test; the other conductors' virtual 40 is empty) [physics §11]: with all four wheels on pit-lane
 // triangles while the lap progress F +0x3E4 is inside the pit stretch, the answer `pit` (virtual 37); with all four on soft
@@ -672,6 +673,7 @@ struct ChassisInputs {
     const CourseGround* course = nullptr;
     const SurfaceBumps* bumps = nullptr;
     bool mark_flagged = false;
+    u8 road_flags = 0;
     F box_heading;
     const SteerFeel* feel = nullptr;
     const EffectTables* effects = nullptr;
@@ -787,6 +789,7 @@ struct CarInputs {
     PadFrame pad;                  // phase 3 on the pad path: the frame the pad read and the conductor's pad hook give
     AiInputs ai;                   // phase 3's AI step
     bool mark_flagged = false;     // phase 12 (ChassisInputs)
+    u8 road_flags = 0;             // ... ours
     F box_heading;                 // phase 12
     u32 x70 = 0, ghost_switch = 0; // phase 12
     PitMode pit;                   // phase 13's wear flags

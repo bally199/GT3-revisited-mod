@@ -364,7 +364,7 @@ scene::Model light_mask(const scene::Model& m) {
 
 // Water reflects little of what is above it seen from over it and nearly all seen along it: the weight by the angle below
 // the level the eye looks down at, on a ball of 1 m round it.
-scene::Model grazing_dome() {
+scene::Model grazing_dome(float share = -1) {
     constexpr struct { float down, weight; } kRings[] = {{-30, 1}, {0, 1}, {2.5f, 0.97f}, {5, 0.87f}, {8, 0.74f}, {12, 0.60f}, {17, 0.50f}, {24, 0.42f}, {35, 0.34f}, {55, 0.26f}, {90, 0.22f}};
     constexpr int kTurn = 24;
     scene::Mesh me;
@@ -374,7 +374,7 @@ scene::Model grazing_dome() {
             const float e = ring.down * 0.0174533f, a = float(k) * 6.2831853f / kTurn;
             scene::Vertex v;
             v.pos[0] = std::cos(e) * std::cos(a), v.pos[1] = -std::sin(e), v.pos[2] = std::cos(e) * std::sin(a);
-            v.color = 0x00FFFFFFu | u32(ring.weight * 255 + 0.5f) << 24;
+            v.color = 0x00FFFFFFu | u32((share < 0 ? ring.weight : share) * 255 + 0.5f) << 24;
             me.vertices.push_back(v);
         }
     for (u32 r = 0; r + 1 < std::size(kRings); ++r)
@@ -421,7 +421,15 @@ scene::Model smear_quads(int width) {
 } // namespace
 
 bool WetRoad::load_made(render::GpuContext& ctx, const Vfs& vfs, ByteSpan course, ByteSpan env, const course::NightLook* night,
-                        const std::vector<course::NightLamp>* lamps) {
+                        const std::vector<course::NightLamp>* lamps, bool dry_road) {
+    if (dry_road) { // (a road that is dry in its file, and will be wet)
+        ctx_ = &ctx;
+        reflection_.reset(), mask_.reset(), streaks_.reset(), grazing_.reset(), smear_.reset(), share_.reset();
+        for (FrameQuads& q : quads_) q = FrameQuads{};
+        for (auto& q : blur_quad_) q.reset();
+        level_ = 1;
+        std::fill(std::begin(sky_), std::end(sky_), 0.0f);
+    }
     const course::CourseFile file = course::CourseFile::parse(course);
     const ByteSpan gtrw = file.section(course, course::kSlotRoad);
     if (gtrw.empty()) return false;
@@ -437,7 +445,7 @@ bool WetRoad::load_made(render::GpuContext& ctx, const Vfs& vfs, ByteSpan course
         for (const course::RoadTriangle& t : seg.triangles) {
             ++all;
             // (Bit 1: the wet kind; the sealed ones: tarmac, curbs and materials 7 and 9, docs/formats/course.md.)
-            if (!(t.flags & 2) || !(t.material == 0 || t.material == 1 || t.material == 7 || t.material == 9)) continue;
+            if (!(dry_road || (t.flags & 2)) || !(t.material == 0 || t.material == 1 || t.material == 7 || t.material == 9)) continue;
             if (t.a >= seg.vertices.size() || t.b >= seg.vertices.size() || t.c >= seg.vertices.size()) continue;
             ++count;
             const Tri tri{seg.vertices[t.a], seg.vertices[t.b], seg.vertices[t.c]};
@@ -574,6 +582,7 @@ bool WetRoad::load_made(render::GpuContext& ctx, const Vfs& vfs, ByteSpan course
     p_.gain *= 0.92f;
     grazing_ = std::make_unique<render::GpuModel>(ctx, grazing_dome());
     smear_ = std::make_unique<render::GpuModel>(ctx, smear_quads(p_.width));
+    share_ = std::make_unique<render::GpuModel>(ctx, grazing_dome(1), true);
     // The sky's mean colour where nothing else stands above the road.
     course::CourseModelOptions so;
     so.scenery = so.backdrop = so.course_line = false;
@@ -601,6 +610,16 @@ bool WetRoad::load_made(render::GpuContext& ctx, const Vfs& vfs, ByteSpan course
              double(sky_[0]), double(sky_[1]), double(sky_[2]), double(SDL_GetTicksNS() - t0) / 1e6);
     finish(ctx, vfs);
     return true;
+}
+
+void WetRoad::set_wet(float share, const float rgb[3]) {
+    share = std::clamp(share, 0.0f, 1.0f);
+    if (rgb)
+        for (int k = 0; k < 3; ++k) sky_[k] = rgb[k];
+    const u32 now = u32(share * 255 + 0.5f), was = u32(level_ * 255 + 0.5f);
+    level_ = share;
+    if (now == was || !share_ || !share_->geometry()) return;
+    share_->update_colors(0, std::vector<u32>(share_->geometry()->vertices.size(), 0x00FFFFFFu | now << 24));
 }
 
 void WetRoad::finish(render::GpuContext& ctx, const Vfs& vfs) {
@@ -849,6 +868,10 @@ void WetRoad::add_frame_items(std::vector<render::DrawItem>& items, const render
             render::DrawItem g{grazing_.get(), at, 0};
             g.in_order = g.frame_alpha = g.scale_frame_alpha = true;
             items.push_back(g);
+            if (share_ && level_ < 0.996f) {
+                g.model = share_.get();
+                items.push_back(g);
+            }
         }
     }
     render::DrawItem comp{q.frame.get(), cam, 0};

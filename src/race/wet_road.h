@@ -57,10 +57,14 @@ public:
     // `night`: a day course lit for the night, with its lamps (formats/course/night.h).
     bool load(render::GpuContext& ctx, const Vfs& vfs, ByteSpan course, ByteSpan env0, const course::NightLook* night = nullptr,
               const std::vector<course::NightLamp>* lamps = nullptr);
+    // Ours, a road that wets and dries (formats/course/forecast.h): how wet it is (0..1; 1: as loaded), and the sky's light
+    // on it (`rgb`: in place of the one it was made with).
+    void set_wet(float share, const float rgb[3] = nullptr);
+    float wet() const { return level_; }
     // Ours: the pass for a course whose road was made wet (a recipe's road = wet) and that has no reflection of its own: made
     // from its scenery and road, with the settings of `env0` (the recipe's `like`) and the visibility lists of the scenery.
     bool load_made(render::GpuContext& ctx, const Vfs& vfs, ByteSpan course, ByteSpan env0, const course::NightLook* night,
-                   const std::vector<course::NightLamp>* lamps);
+                   const std::vector<course::NightLamp>* lamps, bool dry_road = false);
     // The pass from models of their own (a course made from a .glb: course::glb_road_reflection, settings from its
     // settings file's [road_reflection]): `reflection` slot 9's kind, `mask` slot 13's, each drawn whole (no
     // visibility lists). The composite takes `p`'s tint x gain. Inactive when either is empty.
@@ -121,7 +125,8 @@ private:
     ClutAnimations cluts_;
     std::unique_ptr<render::GpuModel> reflection_, mask_;
     // The made reflection's: how much of it shows by the angle it is seen at (a dome round the eye), and its smear.
-    std::unique_ptr<render::GpuModel> grazing_, smear_;
+    std::unique_ptr<render::GpuModel> grazing_, smear_, share_;
+    float level_ = 1;
     course::Visibility reflection_vis_, mask_vis_; // slots 10 and 14
     FrameQuads quads_[2];                       // the frame's alpha clear and composite, per view frustum
     u64 quad_uses_ = 0;

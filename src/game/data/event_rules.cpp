@@ -6,6 +6,44 @@
 
 namespace gt3r::rules {
 
+void Rainfall::build() {
+    rain.assign(kSteps + 1, 0), wet.assign(kSteps + 1, 0);
+    if (points.empty()) return;
+    // (The water in millionths, so that a step's share of it is a whole number of some size.)
+    long long water = 0;
+    for (int i = 0; i <= kSteps; ++i) {
+        const int at = i * 1000; // in thousandths of a step's share: points' shares x kSteps
+        int r = points.front()[1];
+        for (size_t k = 0; k < points.size(); ++k) {
+            const int s = points[k][0] * kSteps;
+            if (at < s) break;
+            r = points[k][1];
+            if (k + 1 < points.size()) {
+                const int e = points[k + 1][0] * kSteps;
+                if (at < e) r += int((long long)(points[k + 1][1] - points[k][1]) * (at - s) / (e - s));
+            }
+        }
+        rain[size_t(i)] = r;
+        const long long to = r > 0 ? 300000 + 700LL * r : 0; // light rain leaves a damp road, never a flooded one
+        if (i == 0) water = to;                              // (a race that starts in it starts on a wet road)
+        else water += (to - water) / (to > water ? 32 : 96);
+        wet[size_t(i)] = int(water / 1000);
+    }
+}
+
+std::string Rainfall::write(const std::vector<std::array<int, 2>>& points) {
+    std::string s;
+    for (const auto& p : points) s += (s.empty() ? "" : " ") + std::to_string(p[0]) + ":" + std::to_string(p[1]);
+    return s;
+}
+
+int wet_grip(Tires tires, int wet) {
+    wet = std::clamp(wet, 0, 1000);
+    if (tires == Tires::Any) return 1000 - wet / 5;
+    if (tires == Tires::Wet) return wet < 300 ? 900 - wet / 15 : 880 - (wet - 300) * 6 / 70;
+    return wet < 300 ? 1000 - wet / 2 : 850 - (wet - 300) * 25 / 70;
+}
+
 void Patch::apply(Driving& d) const {
     if (speed >= 0) d.speed = speed;
     if (braking >= 0) d.braking = braking;
@@ -66,13 +104,29 @@ bool label(const std::string& s) {
 }
 } // namespace
 
+bool Rainfall::read(const std::string& s, std::vector<std::array<int, 2>>& points) {
+    points.clear();
+    size_t at = 0;
+    while (at < s.size()) {
+        const size_t end = std::min(s.find(' ', at), s.size()), colon = s.find(':', at);
+        std::array<int, 2> p{};
+        if (colon >= end || !integer(std::string_view(s).substr(at, colon - at), 0, 1000, p[0]) ||
+            !integer(std::string_view(s).substr(colon + 1, end - colon - 1), 0, 1000, p[1]) ||
+            (!points.empty() && p[0] <= points.back()[0]) || points.size() >= 32)
+            return false;
+        points.push_back(p);
+        at = end + 1;
+    }
+    return !points.empty();
+}
+
 Options read(const IniDocument& ini, const std::string& prefix, std::string& error) {
     error.clear();
     std::shared_ptr<Book> b;
     for (const auto& section : ini.sections()) {
         if (!section.name.starts_with(prefix)) continue;
         const auto name = std::string_view(section.name).substr(prefix.size());
-        if (name != "rules" && !name.starts_with("car") && !name.starts_with("corner")) continue;
+        if (name != "rules" && name != "weather" && !name.starts_with("car") && !name.starts_with("corner")) continue;
         if (!b) b = std::make_shared<Book>();
         auto fail = [&](const std::string& message) -> Options {
             error = "[" + section.name + "] " + message;
@@ -109,6 +163,13 @@ Options read(const IniDocument& ini, const std::string& prefix, std::string& err
                 else error = key + " needs a name of 1 to 64 bytes";
             };
             if (name == "rules" && key == "mandatory_stops") read_number(b->stops, 0, 8);
+            else if (name == "rules" && key == "wet_tires") read_number(b->wet_tires, 0, 1);
+            else if (name == "weather" && key == "rain") { // (what a race has drawn: its record's)
+                ok = Rainfall::read(value, b->weather.points);
+                if (ok) b->weather.build();
+                else error = "rain needs shares and amounts in thousandths, as 220:0 300:800";
+            } else if (name == "weather")
+                return fail("Unknown key " + key);
             else if (name == "rules" && key == "missed_stop_s") read_number(b->missed_stop_s, 1, 3600);
             else if (name == "rules" && key == "off_track_s") read_number(b->off_track_s, 0, 300);
             else if (name == "rules" && key == "contact_s") read_number(b->contact_s, 0, 300);

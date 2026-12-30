@@ -525,6 +525,61 @@ care_pct = 125
     CHECK(resume.steward(1).stops == 1);
 }
 
+// A changing weather (rules::Book::weather): the road takes grip as it wets, the computer's driver comes in for wet tires,
+// and the race is the same again, whole or resumed in the rain.
+TEST(changing_weather_race) {
+    if (!database() || !program()) SKIP("needs GT3R_DISC");
+    std::string error;
+    auto def = data::parse_mod_event(R"(
+[event]
+title = Showers
+[field]
+opponents = r34_gtr_v_99
+[race1]
+course = midfield
+laps = 5
+grid = listed
+)", "showers_test", &error);
+    CHECK(def);
+    if (!def) return;
+    CHECK(data::add_mod_event(*database(), *def, &error));
+    database()->rebuild();
+    auto dry = make_field(data::mod_event_series("", def->id) + "_0001", 1, true);
+    if (!dry.race) return;
+    auto record = race::exact_recording(*dry.field);
+    CHECK(record);
+    if (!record) return;
+    const auto* e = test::test_disc()->volume().find("courses/US/midfield");
+    if (!e) return;
+    const auto course = ex::RaceCourse::load(test::test_disc()->volume().read(*e), *program());
+    for (const bool rule : {false, true}) {
+        ex::RaceRecord r = *record;
+        r.behavior = rules::read(IniDocument::parse(std::string("[rules]\nwet_tires = ") + (rule ? "1" : "0") + "\n[weather]\nrain = 60:0 100:1000 800:1000\n"), "", error);
+        CHECK(r.behavior && r.behavior->weather.any());
+        if (!r.behavior) return;
+        r = ex::RaceRecord::parse(r.serialize()); // (a replay's file has the rain)
+        const auto setup = r.setup(*program(), *database(), course);
+        ex::ExactRace a(setup), b(setup);
+        const float mu = a.cars()[1].p.tire[0].mu[0].host();
+        CHECK(a.tires(1) == (rule ? rules::Tires::Dry : rules::Tires::Any));
+        CHECK(!a.road_weather().rain && a.road_weather().changes);
+        int frame = 0;
+        const int limit = 60 * 400;
+        while (frame < limit && (rule ? a.tires(1) != rules::Tires::Wet : a.road_weather().wet < 0.9f)) a.step({}), ++frame;
+        CHECK(frame < limit);
+        CHECK(a.road_weather().rain > 0.5f && a.cars()[1].p.tire[0].mu[0].host() < mu * 0.9f);
+        CHECK(rule ? a.tires(0) == rules::Tires::Dry && a.tires_to_fit() == rules::Tires::Wet : a.tires(1) == rules::Tires::Any);
+        for (int i = 0; i < frame; ++i) b.step({});
+        CHECK(ex::race_hash(a) == ex::race_hash(b));
+        const auto loaded = ex::parse_exact_snapshot(ex::encode_exact_snapshot(ex::capture_exact_snapshot(a), u32(frame), ex::race_hash(a)));
+        ex::ExactRace c(setup);
+        ex::install_exact_snapshot(c, loaded.state);
+        CHECK(c.tires(1) == a.tires(1));
+        for (int i = 0; i < 600; ++i) a.step({}), c.step({});
+        CHECK(ex::race_hash(a) == ex::race_hash(c));
+    }
+}
+
 // A mod event race's tire_wear_scale: its race runs on the wear curve the player's own Tire wear multiplier of the same
 // factor gives (race::apply_wear_x), recorded for its replay; the same race without one keeps its own rules.
 TEST(mod_event_race_tire_wear_scale) {

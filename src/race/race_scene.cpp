@@ -584,6 +584,26 @@ bool CourseScene::add_env_items(std::vector<render::DrawItem>& items, const rend
     return true;
 }
 
+void CourseScene::load_clouds(render::GpuContext& ctx, ByteSpan file, const std::string& name) {
+    course::CourseModelOptions o;
+    o.scenery = o.course_line = o.backdrop = false;
+    o.sky = true;
+    const scene::Model m = course::build_course_model(file, o, name + "/clouds");
+    if (m.meshes.empty()) return;
+    double sum[3] = {}, n = 0;
+    for (const scene::Texture& t : m.textures)
+        for (size_t i = 0; i < t.rgba.size(); i += 7, ++n)
+            for (int k = 0; k < 3; ++k) sum[k] += double((t.rgba[i] >> (8 * k)) & 0xFF) / 255.0;
+    if (n > 0)
+        for (int k = 0; k < 3; ++k) cloud_rgb_[k] = float(sum[k] / n);
+    cloud_sky_ = std::make_unique<render::GpuModel>(ctx, m, turns());
+    if (turns()) { // (dark with the evening, as the day's own sky)
+        TurningSky& q = turning_skies_.emplace_back();
+        q.model = cloud_sky_.get();
+        for (const scene::Mesh& me : m.meshes) q.day.insert(q.day.end(), me.vertices.begin(), me.vertices.end());
+    }
+}
+
 void CourseScene::add_items(std::vector<render::DrawItem>& items, const render::Vec3& eye,
                             course::SceneryView view, const SceneryFade* fade) const {
     const render::ItemLights* lights = has_lights_ ? &lights_ : nullptr;
@@ -601,6 +621,10 @@ void CourseScene::add_items(std::vector<render::DrawItem>& items, const render::
         }
         if (dusk_glow_ && dusk_.glow > 0) {
             it.model = dusk_glow_.get(), it.alpha = 1;
+            items.push_back(it);
+        }
+        if (cloud_sky_ && clouds_ > 0.004f) {
+            it.model = cloud_sky_.get(), it.alpha = std::min(clouds_, 1.0f);
             items.push_back(it);
         }
     }

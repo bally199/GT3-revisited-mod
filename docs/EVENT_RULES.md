@@ -76,6 +76,7 @@ kerb_pct = 60
 | `rules` | `missed_stop_s` 1–3600 | Seconds per missing stop at the finish. Default 60. |
 | `rules` | `contact_s`, `off_track_s` 0–300 | Seconds per new vehicle contact or excursion. Both default to 0. |
 | `rules` | `refuel_dl_s` 1–255 | GT4 fuel rate in decilitres per second. For example, 40 gives 4 L/s. Omit it for the disc's rate. |
+| `rules` | `wet_tires` 0–1 | GT3, on a course with a [changing weather](MODDING.md#changing-weather): 1 makes dry tires lose far more grip in the rain and lets the pits change to wet ones and back. 0, the default, takes the same fifth of the grip from every tire. |
 | `carK` | `driver`, `class` | Name and category used by broadcast overlays and results export. Each name takes 1–64 bytes. |
 | `carK` | `ballast_kg` 0–200 | Extra kilograms for this start. The game's equipment limits still apply. |
 | `carK` | `penalty_s` 0–3600 | Fixed seconds added to this entry's result. |

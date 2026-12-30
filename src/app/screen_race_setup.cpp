@@ -297,8 +297,10 @@ void RaceScreen::start(App& app, const Replay* replay) {
             pylons_.load(app.gpu(), *course); // pylons / cones (GTRW list + slot 36 types)
             if (sun_.params().has_shadow) pylons_.set_shadow(sun_.params().shadow_rgb, sun_.params().shadow_alpha);
             wet_last_ = nullptr;
+            wet_.set_wet(1);
             if (app.gpu()) wet_.load(*app.gpu(), *app.vfs(), *course, cf.section(*course, 32), relit.get(),
                                       course_scene_ ? &course_scene_->night_lamps() : nullptr); // wet-road reflection
+            load_road_weather(app, *course, cf.section(*course, 32), relit.get());
             if (point_lights_.active()) LOG_INFO("Race: %zu course lamps (point-light mode)", point_lights_.lamps().size());
             // Street / stadium lamps (slot 29, the lists picked by slot 2's visibility lists).
             std::optional<Bytes> flare = app.vfs()->read("race/flare.bin");
@@ -1520,6 +1522,7 @@ void RaceScreen::reset_run_state() {
     smoke_.clear();
     vol_spray_.clear();
     weather_t_ = weather_heard_t_ = 0;
+    road_weather_set_ = false, weather_told_ = 0; // (a changing weather: from its start)
     prev_body_frame_.clear();
     // The heat haze lenses as the original's race set-up leaves them (every run, replay and
     // demonstration; presentation §L6).

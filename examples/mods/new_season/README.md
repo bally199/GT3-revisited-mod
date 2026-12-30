@@ -1,4 +1,4 @@
-# New Season: twenty-six new GT Mode events
+# New Season: twenty-nine new GT Mode events
 
 Copy this folder into the game's `mods` folder and the events appear in GT Mode's own league pages. Everything is in
 the event files (see "Adding events" in [docs/MODDING.md](../../../docs/MODDING.md)) and the pictures are original.
@@ -10,6 +10,8 @@ the event files (see "Adding events" in [docs/MODDING.md](../../../docs/MODDING.
 | Beginner | Midnight Touge | 3 (point to point) | 2 |
 | Beginner | No Offers Refused | 4 (championship, 270 PS limit) | 16 |
 | Beginner | Elbows Out | 3 (210 PS limit; one at night, two wet) | 32 |
+| Beginner | April Showers | 4 (championship, 230 PS limit, changing weather) | 12 |
+| Amateur | Chance of Rain | 5 (championship, 450 PS limit, changing weather) | 13 |
 | Amateur | Thunder Bowl | 1 | 24 |
 | Amateur | Evo v Impreza: Grudge Match | 5 (championship) | 16 |
 | Amateur | Expressway Club | 3 | 16 |
@@ -25,14 +27,15 @@ the event files (see "Adding events" in [docs/MODDING.md](../../../docs/MODDING.
 | Rally | Night Stages | 4 (championship, at night) | 6 |
 | Rally | Race to the Clouds | 2 (point to point) | 2 |
 | Professional | Ford v Chevy: Track | 4 (championship) | 16 |
+| Professional | Slicks or Wets? | 5 (championship, changing weather and wet tires in the pits) | 16 |
 | Professional | Touring Car Masters | 5 (championship) | 16 |
 | Professional | Clash of the Titans | 5 (championship) | 20 |
-| Endurance | 24 Minutes of Midfield | 1 (timed; through the night into the morning) | 32 |
-| Endurance | Into the Night | 1 (15 laps, from day to night) | 16 |
+| Endurance | 24 Minutes of Midfield | 1 (timed; through the night into the morning, with rain about) | 32 |
+| Endurance | Into the Night | 1 (15 laps, from day to night, with rain about) | 16 |
 | Professional | Monaco in the Rain | 1 (wet) | 16 |
 | Professional | The Truly Annoying Race | 1 (200 PS limit) | 32 |
 
-The turning light needs a build that knows `[change]`. The power limits need a build with the `max_power` rule; an older one leaves them out. The last race asks for a build that makes
+The turning light needs a build that knows `[change]`, the changing weather one that knows `[forecast]`. The power limits need a build with the `max_power` rule; an older one leaves them out. The last race asks for a build that makes
 passing lines where a course has none (Complex String): on an older one its cars drive in one long queue.
 
 Every circuit but the test course comes in other weather and at other hours, for Quick Race and time trials too. They are
@@ -45,6 +48,11 @@ road and list of what glows after dark.
 | Special Stage Route 5 | yes | the disc's (at night) | the disc's | the disc's |
 | Special Stage Route 11 | yes | | the disc's | yes |
 | Smokey Mountain North and South, Tahiti Circuit, Tahiti Maze | the disc's | | yes | |
+
+The eleven of the first row also come "changeable": a GT Mode or Quick Race there may start in the dry and be caught by a
+shower, or the other way round, and never the same way twice (docs/MODDING.md "Changing weather"). In the Beginner and
+Amateur events every tire loses a little grip on the wet road. In Slicks or Wets? and the two endurance races dry tires
+lose a lot of it, and the pits have wet ones ready.
 
 Fifteen of them also turn from day to night as you race ("day to night" after the name: the eleven of the first row and the
 four rally tracks), over a race however long, or over twelve minutes in a time trial. "Midfield Raceway (round the clock)"

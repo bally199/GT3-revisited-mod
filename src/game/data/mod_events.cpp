@@ -414,6 +414,7 @@ std::optional<ModEventDef> parse_mod_event(std::string_view text, const std::str
         std::string why;
         r.rules = rules::read(ini, sec + ".", why);
         if (r.rules) {
+            if (r.rules->weather.any()) why = "[" + sec + ".weather] An event has its course's weather: use a course with a [forecast].";
             for (int i = 0; i < rules::Book::kCars; ++i) {
                 const int stops = r.rules->required(i);
                 if (stops == 0) continue;

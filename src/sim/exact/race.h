@@ -308,6 +308,17 @@ public:
     const RaceConfig& rules() const { return cfg_; }
     const gt3r::rules::Book* behavior() const { return behavior_.get(); }
     const gt3r::rules::Steward& steward(size_t i) const { return stewards_.at(i); }
+    // Ours, a changing weather (rules::Book::weather; without one: no rain on a dry road): the share of the race that is run
+    // (the first car's laps, or the clock's), the rain and the water on the road there and the tires car i is on.
+    struct RoadWeather {
+        bool changes = false;
+        float share = 0, rain = 0, wet = 0;
+        float cloud = 0; // the sky closes in before the rain and clears after it
+    };
+    RoadWeather road_weather() const;
+    gt3r::rules::Tires tires(size_t i) const;
+    // The tires a pit stop would give a car now: those that are better over the two laps to come.
+    gt3r::rules::Tires tires_to_fit() const;
     int penalty(size_t i) const { return behavior_ ? steward(i).seconds(*behavior_, int(i)) : 0; }
 
 
@@ -385,6 +396,16 @@ private:
     std::vector<gt3r::rules::Steward> stewards_;
     std::vector<gt3r::rules::Driving> profiles_;
     void prepare_drivers(CoursePlan& plan);
+    // The changing weather: the grip on every road surface of each car's dry road (its parameters' as the race built them),
+    // rewritten in its parameters as the road wets, and the drivers' calls into the pits.
+    std::vector<std::array<std::array<F, 16>, 6>> dry_mu_;
+    bool tire_rule_ = false; // dry and wet tires, and the pits to change them
+    int weather_step_ = -1; // the step of Rainfall's tables the cars are on (-1: to be written)
+    int race_step_of() const; // 0 .. Rainfall::kSteps
+    float laps_of_race() const; // the laps one car drives in the race, more or less
+    void set_tires(size_t i, gt3r::rules::Tires t);
+    void wet_grips();
+    void call_drivers();
     void observe_event();
 
     std::vector<collide::exact::Body> bodies_;

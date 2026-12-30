@@ -255,6 +255,17 @@ ExactRace::ExactRace(const RaceSetup& s) {
     }
     cx::pair_tables(bodies_);
     copy_in();
+    if (behavior_ && behavior_->weather.any()) {
+        dry_mu_.resize(n);
+        const bool rule = behavior_->wet_tires != 0 && pit_in_.pit_lines && has_pits(kind_);
+        for (size_t i = 0; i < n; ++i) {
+            for (size_t k = 0; k < cars_[i].p.tire.size(); ++k) dry_mu_[i][k] = cars_[i].p.tire[k].mu;
+            // (A race that starts in the rain starts on wet tires.)
+            set_tires(i, !rule ? gt3r::rules::Tires::Any : behavior_->weather.wet[0] >= 300 ? gt3r::rules::Tires::Wet : gt3r::rules::Tires::Dry);
+        }
+        tire_rule_ = rule;
+        wet_grips();
+    }
     // 0x17B030 on race info + 0x40: no result yet (-2), no time.
     flow_.result = -2, flow_.result_time = 0x157529FF, flow_.record = 0;
     // RacePS2Base::vf9: the particle system's reset seeds the VU0 random register with 0.1 (0x1A4630).
@@ -580,8 +591,126 @@ void ExactRace::observe_event() {
     }
 }
 
+// The tires a car is on, kept where its parameters go with it (a suspended race's): the grip of a surface there is none of.
+constexpr size_t kTireMark = 15;
+
+void ExactRace::set_tires(size_t i, gt3r::rules::Tires t) { cars_[i].p.tire[0].mu[kTireMark] = F(float(int(t) + 1)); }
+
+gt3r::rules::Tires ExactRace::tires(size_t i) const {
+    if (dry_mu_.empty()) return gt3r::rules::Tires::Any;
+    const float mark = cars_.at(i).p.tire[0].mu[kTireMark].host();
+    return mark == 3.0f ? gt3r::rules::Tires::Wet : mark == 2.0f ? gt3r::rules::Tires::Dry : gt3r::rules::Tires::Any;
+}
+
+int ExactRace::race_step_of() const {
+    const auto shown_laps = [](const Car& c) { return int(c.laps) - int(c.lap_base); };
+    constexpr int kSteps = gt3r::rules::Rainfall::kSteps;
+    if (flow_in_.time_limit) return int(std::min<u64>(u64(flow_.clock) * kSteps / (u64(flow_in_.time_limit) * 60000u * 3u), kSteps));
+    if (flow_in_.laps <= 0) return 0;
+    const double lap = double(pit_in_.lap.host());
+    double most = 0;
+    for (const Car& c : cars_) {
+        if (c.finished) return kSteps;
+        most = std::max(most, double(std::max(0, shown_laps(c) - 1)) * lap + (shown_laps(c) > 0 ? double(c.f3e4.host()) : 0.0));
+    }
+    return int(std::clamp(most / (lap * flow_in_.laps), 0.0, 1.0) * kSteps);
+}
+
+float ExactRace::laps_of_race() const {
+    if (!flow_in_.time_limit) return float(std::max(1, int(flow_in_.laps)));
+    // (A timed race: at 45 m/s.)
+    return std::max(1.0f, float(flow_in_.time_limit) * 60 * 45 / std::max(pit_in_.lap.host(), 1.0f));
+}
+
+ExactRace::RoadWeather ExactRace::road_weather() const {
+    RoadWeather w;
+    if (dry_mu_.empty()) return w;
+    const int at = race_step_of();
+    w.changes = true, w.share = float(at) / gt3r::rules::Rainfall::kSteps;
+    w.rain = float(behavior_->weather.rain[size_t(at)]) / 1000, w.wet = float(behavior_->weather.wet[size_t(at)]) / 1000;
+    constexpr int kBefore = 56, kAfter = 64; // (some twentieth of the race each)
+    for (int k = -kAfter; k <= kBefore; ++k) {
+        const int s = std::clamp(at + k, 0, gt3r::rules::Rainfall::kSteps);
+        if (behavior_->weather.rain[size_t(s)] == 0) continue;
+        const float near = 1 - float(k < 0 ? -k : k) / float(k < 0 ? kAfter : kBefore);
+        w.cloud = std::max(w.cloud, std::min(1.0f, 0.55f + float(behavior_->weather.rain[size_t(s)]) / 1400) * std::min(1.0f, 1.6f * near));
+    }
+    return w;
+}
+
+namespace {
+// The grip (thousandths) of `t` over the steps from .. to of the race, its mean.
+int grip_over(const gt3r::rules::Book& b, gt3r::rules::Tires t, int from, int to) {
+    to = std::clamp(to, from, gt3r::rules::Rainfall::kSteps);
+    long long sum = 0;
+    for (int k = from; k <= to; ++k) sum += gt3r::rules::wet_grip(t, b.weather.wet[size_t(k)]);
+    return int(sum / (to - from + 1));
+}
+} // namespace
+
+gt3r::rules::Tires ExactRace::tires_to_fit() const {
+    using gt3r::rules::Tires;
+    const int at = race_step_of(), ahead = int(2 * gt3r::rules::Rainfall::kSteps / laps_of_race());
+    return grip_over(*behavior_, Tires::Wet, at, at + ahead) > grip_over(*behavior_, Tires::Dry, at, at + ahead) ? Tires::Wet : Tires::Dry;
+}
+
+// Every sealed surface's grip in each car's parameters, where the ticks, the driving aids and the AI's plans read it.
+void ExactRace::wet_grips() {
+    const int at = race_step_of();
+    if (at == weather_step_) return;
+    weather_step_ = at;
+    const int wet = behavior_->weather.wet[size_t(at)];
+    // (The wet road's surfaces 12, 13 and 14 have the dry road's grip here, theirs is in the water.)
+    constexpr std::array<std::array<u8, 2>, 7> kSealed{{{0, 0}, {1, 1}, {7, 7}, {9, 9}, {12, 0}, {13, 1}, {14, 9}}};
+    for (size_t i = 0; i < cars_.size(); ++i) {
+        const F k = F(float(gt3r::rules::wet_grip(tires(i), wet)) / 1000.0f);
+        for (size_t r = 0; r < dry_mu_[i].size(); ++r)
+            for (const auto& [to, from] : kSealed) cars_[i].p.tire[r].mu[to] = dry_mu_[i][r][from] * k;
+    }
+}
+
+// The computer's drivers come in for other tires when those are better now and will be for long enough to pay for the
+// stop; some call it early, others hang on.
+void ExactRace::call_drivers() {
+    using gt3r::rules::Tires;
+    if (!tire_rule_ || info_.start_count > 0 || flow_.clock % 1500 != 0) return; // (twice a second)
+    const int at = race_step_of();
+    const float lap = float(gt3r::rules::Rainfall::kSteps) / laps_of_race();
+    if (float(at) + 1.5f * lap > float(gt3r::rules::Rainfall::kSteps)) return; // (the last lap: no more)
+    const int ahead = int(5 * lap);
+    u32 salt = 0; // (another race's rain finds them in another mood)
+    for (const auto& [share, amount] : behavior_->weather.points) salt = salt * 31 + u32(share) + 7 * u32(amount);
+    for (size_t i = 0; i < cars_.size(); ++i) {
+        Car& c = cars_[i];
+        if ((!c.control && c.driver_kind != 1) || c.finished || c.driver_kind > 1 || c.ghost || (c.x535 & 8)) continue;
+        const Tires on = tires(i), other = on == Tires::Wet ? Tires::Dry : Tires::Wet;
+        // By the driver: how much better they must be (0 .. 25 thousandths of the grip), and how long he looks at it
+        // first (up to a lap and a half).
+        const u32 who = (u32(i) + 1 + salt) * 2654435761u;
+        const int nerve = int((who >> 16) % 26), seen = std::max(0, at - int(lap * 0.5f * float((who >> 24) % 4)));
+        const auto better = [&](int step) {
+            const int wet = behavior_->weather.wet[size_t(step)];
+            return gt3r::rules::wet_grip(other, wet) - gt3r::rules::wet_grip(on, wet) > nerve;
+        };
+        if (!better(at) || !better(seen)) continue;
+        // (Its worth over the laps to come: a lap's fifth of the grip lost is some seconds, a stop some twenty.)
+        const int gain = grip_over(*behavior_, other, at, at + ahead) - grip_over(*behavior_, on, at, at + ahead);
+        const float laps = std::min(5.0f, float(gt3r::rules::Rainfall::kSteps - at) / lap);
+        if (float(gain) * laps < 300.0f + float(nerve)) continue;
+        c.x535 = u8(c.x535 | 8);
+    }
+}
+
 void ExactRace::run(std::span<const PadFrame> pads, int mode) {
     pit_in_.flow = &flow_in_, pit_in_.rules = &cfg_;
+    if (tire_rule_) { // (every step: a copied race's are its own)
+        pit_in_.wrong_tires = [this](int car) { return size_t(car) < cars_.size() && tires(size_t(car)) != tires_to_fit(); };
+        pit_in_.fit_tires = [this](int car) {
+            if (size_t(car) >= cars_.size()) return;
+            set_tires(size_t(car), tires_to_fit());
+            weather_step_ = -1;
+        };
+    }
     // (the later builds' special car 1: its rival from the pass-by states and the gap matrices the last step left)
     race_.later.pass_by = &pass_.state, race_.later.gaps = &gaps_, race_.later.lap_length = pit_in_.lap;
     flow_in_.start_count = info_.start_count, flow_in_.flow = flow_byte_;
@@ -619,6 +748,12 @@ void ExactRace::run(std::span<const PadFrame> pads, int mode) {
         const std::span<Car> run_cars = std::span<Car>(cars_).subspan(first);
         CoursePlan plan(ai(), race_.prep.wear, &flow_.zone, course_->query.get());
         if (behavior_) prepare_drivers(plan);
+        if (!dry_mu_.empty()) {
+            wet_grips();
+            if (!mode) call_drivers();
+        }
+        const u8 road = !dry_mu_.empty() && behavior_->weather.wet[size_t(weather_step_)] >= 250 ? 2 : 0;
+        for (CarInputs& k : in) k.road_flags = road;
         tick_until_collision(run_cars, ins, race_, plan);
         collide(first);
         tick_after_collision(run_cars, ins, race_, mode == 0 ? &prox_ : nullptr, rng_,
@@ -783,7 +918,7 @@ void ExactRace::close_recordings(bool lap) {
 
 size_t ExactRace::heap_bytes() const {
     auto vec = [](const auto& v) { return v.capacity() * sizeof(typename std::decay_t<decltype(v)>::value_type); };
-    size_t n = vec(cars_) + vec(bodies_) + vec(events_) + vec(pit_events_) + vec(hits_) + vec(particles_) + vec(hit_) +
+    size_t n = vec(cars_) + vec(dry_mu_) + vec(bodies_) + vec(events_) + vec(pit_events_) + vec(hits_) + vec(particles_) + vec(hit_) +
                vec(hit_43c_) + vec(posed_) + vec(car_contacts_) + vec(inputs_) + vec(spark_points_);
     for (const std::vector<SparkPoint>& p : spark_points_) n += vec(p);
     if (rec_) n += sizeof(SoloRecorders) + vec(rec_->pool0) + vec(rec_->pool1);

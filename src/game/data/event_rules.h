@@ -27,9 +27,30 @@ struct Sector {
     bool covers(int index, double station) const;
 };
 
+// The rain of a race whose weather changes (a mod course's [forecast], formats/course/course_weather.h), over the share
+// of the race that is run. Whole thousandths, so that every machine that steps the race again has the same road.
+struct Rainfall {
+    static constexpr int kSteps = 1024;
+    // The rain as drawn for this race: (share, amount) in thousandths, by share; straight between them.
+    std::vector<std::array<int, 2>> points;
+    std::vector<int> rain, wet; // by step (kSteps + 1): the rain, and the water it leaves on the road
+    bool any() const { return !points.empty(); }
+    // The points' tables: the road wets in about a thirtieth of the race and dries in about a tenth.
+    void build();
+    static std::string write(const std::vector<std::array<int, 2>>& points); // "220:0 300:800 ..."
+    static bool read(const std::string& s, std::vector<std::array<int, 2>>& points);
+};
+// Grip on a sealed road with `wet` thousandths of water, in thousandths of the dry road's on GT3's dry tires.
+enum class Tires { Any, Dry, Wet };
+int wet_grip(Tires tires, int wet);
+
 struct Book {
     static constexpr int kCars = 32;
     int stops = 0, missed_stop_s = 60, off_track_s = 0, contact_s = 0, refuel_dl_s = 0;
+    // With a changing weather: dry tires lose much of their grip on a wet road and the pits fit wet ones (0: every tire
+    // loses the fifth GT3's wet roads take).
+    int wet_tires = 0;
+    Rainfall weather;
     Patch driving;
     std::array<Competitor, kCars> cars;
     std::vector<Sector> sectors;

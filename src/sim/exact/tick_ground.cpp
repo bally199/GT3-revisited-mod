@@ -20,7 +20,7 @@ F bump_wave(int mode, F x, F z, F freq) {
     return sq;
 }
 
-GroundCounts ground_contact(Car& c, const CourseGround& course, const SurfaceBumps& sb, bool mark_flagged) {
+GroundCounts ground_contact(Car& c, const CourseGround& course, const SurfaceBumps& sb, bool mark_flagged, u8 road_flags) {
     for (size_t i = 0; i < 4; ++i) {
         const Wheel& w = c.w[i];
         Ground& g = c.g[i];
@@ -30,6 +30,9 @@ GroundCounts ground_contact(Car& c, const CourseGround& course, const SurfaceBum
         g.z = -y;
     }
     course.query(c.g, c.behaviour);
+    if (road_flags)
+        for (Ground& g : c.g)
+            if (!g.miss) g.flags = u8(g.flags | road_flags);
     for (size_t i = 0; i < 4; ++i) {
         Wheel& w = c.w[i];
         const Ground& g = c.g[i];

@@ -1492,6 +1492,46 @@ signs come on, and each car puts its headlamps on a moment apart from the others
 course loads, so a race costs next to nothing more, but the course and its cars take more memory (Grand Valley with 16
 cars: about 150 MB). `[change]`, like `[light]`, is not carried in a course sent to the other players of an online room.
 
+#### Changing weather
+
+A race can start in the dry and be caught by a shower, or start in the rain and see the sun come out. The course's INI is
+that of a dry course (its own light, a `[light]` or a `[change]` included) with a `[forecast]`:
+
+```ini
+[course]
+name = Grand Valley Speedway (changeable)
+base = grandvalley
+
+[conditions]
+like = route5          ; whose drops, spray and wet road the rain brings
+
+[forecast]
+rain = 0.16:0, 0.23:0.9, 0.48:0.9, 0.56:0 ; share of the race : how hard it rains (0 to 1), straight between them
+rain2 = 0.46:0, 0.53:0.8, 0.80:1, 1:0.9   ; another race's rain (up to rain9)
+rain3 = dry                               ; or none at all
+vary = 0.06            ; each race it all comes earlier or later by up to this share
+sky = route5           ; the course whose sky the clouds are (none: the sky stays as it is)
+lightning = on         ; in the heavy rain
+darkness = 0.12        ; the share of the light the clouds take
+```
+
+Every race draws one of the rains, so nobody knows what is coming; its replay, and a race put away and taken up again,
+keep theirs. Clouds come in before the first drops. The road wets in about a thirtieth of the race and dries in about a
+tenth, and its shine, its reflections and the cars' spray come and go with the water on it. Races against the computer
+have the weather; time trials, free runs, two-player and online races stay dry.
+
+What the water does to the cars is the event's to say. As it is, every tire loses up to a fifth of its grip, which is what
+GT3's own wet roads take, for you and the computer's drivers alike. With `wet_tires = 1` in the race's rules
+([EVENT_RULES.md](EVENT_RULES.md)) the cars start on dry tires, which lose up to two fifths, and the pits fit wet ones,
+which are slower on a dry road and much faster on a wet one: come in for them, or stay out and hope. The computer's
+drivers face the same choice, and do not all make it on the same lap.
+
+| Water on the road | none | a damp road (0.3) | wet (0.6) | flooded (1.0) |
+| --- | --- | --- | --- | --- |
+| Every tire (no `wet_tires`) | 100% | 94% | 88% | 80% |
+| Dry tires | 100% | 85% | 74% | 60% |
+| Wet tires | 90% | 88% | 85% | 82% |
+
 ### Building a course's layout in Blender
 
 A course `.glb` (`gt3tool course-obj <iso> <course> <outdir> glb`) holds what the race reads of

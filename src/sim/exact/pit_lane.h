@@ -10,6 +10,7 @@
 #include "sim/exact/tick.h"
 
 #include <span>
+#include <functional>
 #include <vector>
 
 namespace gt3r::sim::exact {
@@ -30,6 +31,10 @@ struct PitInputs {
     WearParams wear;                      // the conductor's wear curve (fresh tyres: the service test, the tyre change)
     const RaceConfig* rules = nullptr;    // the race configuration (conductor + 0xE340) and its byte (+0x8000 +0x37AC): the
     u8 config = 0;                        // event's overrides at a human's end of a run (0x1F6380)
+    // Ours, a changing weather (rules::Book::weather): whether car i is on the wrong tires for the road (a stop has them to
+    // change), and its new ones being fitted.
+    std::function<bool(int car)> wrong_tires;
+    std::function<void(int car)> fit_tires;
 };
 
 // The AI driver's line and kind switches [ai §1, §13]; each returns whether it switched (the line request found a line).

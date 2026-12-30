@@ -630,6 +630,7 @@ void install_exact_snapshot(ExactRace& race, const ExactRaceSnapshot& state) {
     race.kind_=state.kind,race.category_=state.category,race.effects_=state.effects;
     race.cars_=state.cars;
     race.stewards_=state.stewards;
+    race.weather_step_ = -1; // (the cars' grips are the state's: written again)
     for (size_t k=0;k<race.cars_.size();++k) {
         race.cars_[k].behaviour=behaviour[k];
         race.cars_[k].pedal={};

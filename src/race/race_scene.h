@@ -52,6 +52,11 @@ public:
     void set_dusk(const course::DuskMix& m, const render::Vec3& sun, bool all);
     bool turns() const { return !turning_.empty(); }
     // The night's street lamps (none by day).
+    // Ours, a changing weather's clouds (formats/course/forecast.h): the sky of another course's file laid over this one's,
+    // `share` of it (0..1).
+    void load_clouds(render::GpuContext& ctx, ByteSpan course, const std::string& name);
+    void set_clouds(float share) { clouds_ = share; }
+    const float* cloud_color() const { return cloud_rgb_; } // their mean
     const std::vector<course::NightLamp>& night_lamps() const { return night_lamps_; }
 
     // Appends draw items for a camera at `eye`: sky, backdrop, scenery and, on courses that
@@ -170,6 +175,8 @@ private:
     std::vector<Turning> turning_;
     std::vector<TurningPicture> turning_pictures_;
     std::vector<TurningSky> turning_skies_;
+    std::unique_ptr<render::GpuModel> cloud_sky_;
+    float clouds_ = 0, cloud_rgb_[3] = {0.4f, 0.42f, 0.45f};
     std::unique_ptr<render::GpuModel> night_sky_, night_sky_low_, night_env_sky_, dusk_glow_;
     course::DuskMix dusk_, dusk_done_; // the light now, and the one every vertex has at least
     size_t dusk_model_ = 0, dusk_vertex_ = 0, dusk_picture_ = 0; // where the round is

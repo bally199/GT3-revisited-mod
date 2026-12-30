@@ -466,6 +466,7 @@ bool CarDatabase::load_mod_course_file(const std::string& file, const Reader& re
     course::CourseConditions conditions;
     course::CourseWeather weather;
     course::CourseChange change;
+    course::CourseForecast forecast;
     std::shared_ptr<const course::NightLook> night;
     try {
         if (const std::string list = course::night_list(*ini); !list.empty()) {
@@ -489,6 +490,7 @@ bool CarDatabase::load_mod_course_file(const std::string& file, const Reader& re
         }
         weather = course::course_weather(*ini);
         change = course::course_change(*ini);
+        forecast = course::course_forecast(*ini);
     } catch (const std::exception& e) {
         return fail(e.what());
     }
@@ -554,7 +556,7 @@ bool CarDatabase::load_mod_course_file(const std::string& file, const Reader& re
         const std::string p = ini->get("course", field).value_or("");
         return p.empty() || p[0] == '/' || p.find("://") != std::string::npos ? p : root + p;
     };
-    mod_courses_.push_back({id, name, picture("icon"), picture("logo"), picture("map"), picture("picture"), weather, night, change, {}});
+    mod_courses_.push_back({id, name, picture("icon"), picture("logo"), picture("map"), picture("picture"), weather, night, change, forecast, {}});
     if (const std::string b = ini->get("course", "base").value_or(""); !b.empty() && !course::recipe_value_is_file(b)) mod_courses_.back().base = b;
     return true;
 }
@@ -575,6 +577,12 @@ course::CourseChange CarDatabase::course_change(const std::string& label) const 
             const auto night = course_night(c.change.into);
             if (night && !night->day()) return c.change;
         }
+    return {};
+}
+
+course::CourseForecast CarDatabase::course_forecast(const std::string& label) const {
+    for (const ModCourse& c : mod_courses_)
+        if (c.label == label) return c.forecast;
     return {};
 }
 

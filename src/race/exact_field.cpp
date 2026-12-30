@@ -341,6 +341,16 @@ public:
                     rs.behavior = race->rules;
                     if (wear_x <= 0) wear_x = race->tire_wear_scale;
                 }
+            // A course whose weather changes: this race's rain, drawn here, goes with the race's rules (its record's too).
+            if (const course::CourseForecast forecast = db.course_forecast(opts_.course); forecast.any())
+                if (const auto rain = course::draw_rain(forecast, cfg_.weather_seed ? *cfg_.weather_seed : shuffle_grid_seed()); !rain.empty()) {
+                    IniDocument doc = rs.behavior ? rs.behavior->source : IniDocument{};
+                    doc.set("weather", "rain", rules::Rainfall::write(rain));
+                    std::string why;
+                    rs.behavior = rules::read(doc, "", why);
+                    if (rs.behavior) LOG_INFO("Race (exact): the rain %s, %s", rules::Rainfall::write(rain).c_str(), rs.behavior->wet_tires ? "dry and wet tires" : "on every tire");
+                    else LOG_WARN("Race (exact): the rain: %s", why.c_str());
+                }
         }
         rs.data = data_.get();
         rs.db = &db;
@@ -925,6 +935,14 @@ public:
         if (!stepped_) return -start_s_;
         if (race_->start_count() > 0) return -double(race_->start_count()) / tick_hz(); // (frames of the race step)
         return double(race_->flow().clock) / 3000.0;
+    }
+    RoadWeather road_weather() const override {
+        const ex::ExactRace::RoadWeather w = race_->road_weather();
+        RoadWeather r;
+        r.changes = w.changes, r.rain = w.rain, r.wet = w.wet, r.cloud = w.cloud;
+        if (const rules::Tires t = race_->tires(0); t != rules::Tires::Any)
+            r.tire_rule = true, r.wet_tires = t == rules::Tires::Wet, r.change = t != race_->tires_to_fit();
+        return r;
     }
     int player_position() const override {
         if (!online() && !race_->behavior()) return int(race_->cars()[0].rank);
