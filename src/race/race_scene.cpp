@@ -306,6 +306,17 @@ CourseScene::CourseScene(render::GpuContext& ctx, ByteSpan data, const std::stri
     std::vector<gtm1::AnimatedNodes> scenery_nodes, backdrop_nodes;
     scene::Model scenery = course::build_course_model(data, o, name, &scenery_cluts, &scenery_nodes);
     log_bounds("scenery", scenery);
+    // A mod's floodlights stand with no node of the scenery's: a model of their own, drawn whole.
+    const auto fitting = std::stable_partition(scenery.meshes.begin(), scenery.meshes.end(), [](const scene::Mesh& m) { return m.name != course::kNightMasts; });
+    if (fitting != scenery.meshes.end()) {
+        scene::Model fittings;
+        fittings.name = name + "/fittings";
+        fittings.meshes.assign(std::make_move_iterator(fitting), std::make_move_iterator(scenery.meshes.end()));
+        scenery.meshes.erase(fitting, scenery.meshes.end());
+        if (turns) start_by_day(fittings, {}, turning_.emplace_back(), turning_pictures_); // (it has no pictures)
+        fittings_ = std::make_unique<render::GpuModel>(ctx, fittings, true);
+        if (turns) add_turning(fittings_.get());
+    }
     by_day(scenery);
     for (const scene::Mesh& m : scenery.meshes)
         for (const scene::Primitive& p : m.primitives) stats_.triangles += p.index_count / 3;
@@ -619,6 +630,13 @@ void CourseScene::add_items(std::vector<render::DrawItem>& items, const render::
         it.frame_alpha = frame_alpha_;
         it.lights = lights;
         it.sphere_map = true; // chunk kind 2: the packet's own texture as a sphere map
+        it.guard_band = true;
+        items.push_back(it);
+    }
+    if (fittings_) {
+        render::DrawItem it{fittings_.get(), {}, 0};
+        it.in_order = it.in_order_join = true; // its opaque passes before the scenery's blended ones
+        it.frame_alpha = frame_alpha_;
         it.guard_band = true;
         items.push_back(it);
     }

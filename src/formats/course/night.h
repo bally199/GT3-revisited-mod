@@ -49,6 +49,10 @@ struct NightLook {
         float w = 1, h = 1;       // metres
         int cell = 0;
         int node = -1;            // the scenery node it stands with (drawn when that is)
+        // What holds it, in metres (0: not that; none of them: it hangs in its place alone):
+        float side = 0;           // arms to a wall beside it (to its right seen from its front, or -: its left)
+        float back = 0;           // struts to a wall along the way it faces (-: behind it)
+        float foot = 0;           // poles, from its middle down to the ground
     };
     struct Cell {
         float x = 0, y = 0, w = 0, h = 0; // texels
@@ -60,6 +64,9 @@ struct NightLook {
         float rgb[3] = {1, 1, 1};
         float reach = 30;
         float mast = 0; // metres down to its foot
+        float yaw = 0;  // the way it looks (degrees, as a sign's); under a roof: the way it lies
+        float arm = 0.55f; // metres back to its mast or its wall; under a roof: up to that
+        enum Style { Bank, Street, Wall } style = Bank; // two rows of lamps on a mast, a street lamp, two lamps on a wall
     };
     std::vector<Flood> floods;
     std::vector<Sign> signs;
@@ -77,7 +84,8 @@ u64 picture_key(const scene::Texture& t);
 // [light] of a course INI and its list (`list`: the text of the file its `pictures` names; a line per picture:
 // "<key in hex> glow [brightness]", "... interior [brightness]", "... windows <threshold>", "... glass [share]",
 // "... panes", "... day", "... haze", "... lamp <u> <v>"; "cell <x> <y> <w> <h> <r> <g> <b>" a part of the signs' picture,
-// "sign <x> <y> <z> <yaw> <w> <h> <cell> <node>"; "light <x> <y> <z> <r> <g> <b> <reach> <mast>"; ';' starts a comment). Throws FormatError.
+// "sign <x> <y> <z> <yaw> <w> <h> <cell> <node> [side back foot]"; "light <x> <y> <z> <r> <g> <b> <reach> <mast> [yaw arm style]";
+// ';' starts a comment). Throws FormatError.
 NightLook night_look(const IniDocument& ini, std::string_view list);
 // The list's file ("" when the course has no [light]), and the signs' picture ("": none).
 std::string night_list(const IniDocument& ini);
@@ -98,6 +106,8 @@ std::vector<NightLamp> night_lamps(const scene::Model& m, const NightLook& look,
 struct NightPicture {
     int night = 0, day = 0;
 };
+// The name of the meshes with the floodlights: they have no node, so they are to be drawn apart from the scenery's lists.
+inline constexpr const char* kNightMasts = "night_masts";
 // Lights `m` (and the nodes left out of it) for the night. Its textures keep their places; others are added after them.
 // `signs`: puts up the signs and the floodlights' masts too. `pictures`: receives the pictures it made, and every mesh keeps
 // the colours it had by day (scene::Mesh::by_day), for a course that turns.

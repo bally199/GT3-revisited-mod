@@ -1459,8 +1459,8 @@ and its texels, `course::picture_key`; the same on every release of the disc) an
 | `<key> day` | a night course's tower block: pale walls, its lit windows dark glass |
 | `<key> haze` | a night skyline, by day |
 | `cell <x> <y> <w> <h> <r> <g> <b>` | a part of the signs' picture (texels), and the light it gives |
-| `sign <x> <y> <z> <yaw> <w> <h> <cell> <node>` | a sign standing there (metres, degrees; cell: counted from 0), drawn with that node of the scenery |
-| `light <x> <y> <z> <r> <g> <b> <reach> <mast>` | a floodlight there, its light and how far it goes (metres, to 40), on a mast that tall (0: none, as under a tunnel's roof) |
+| `sign <x> <y> <z> <yaw> <w> <h> <cell> <node> [<side> <back> <foot>]` | a sign standing there (metres, degrees; cell: counted from 0), drawn with that node of the scenery. What holds it: arms to a wall `side` metres to its right (-: left), struts to one `back` metres in front of it (-: behind), or poles `foot` metres down from its middle; 0 for the others |
+| `light <x> <y> <z> <r> <g> <b> <reach> <mast> [<yaw> <arm> <style>]` | a floodlight there, its light and how far it goes (metres, to 75), on a mast that tall (0: none, as under a tunnel's roof). `yaw`: the way it looks (degrees, 0 along +z, 90 along +x); `arm`: metres back to its mast or wall, or up to the roof; `style`: 0 two rows of lamps on a mast, 1 a street lamp, 2 two lamps on a wall. Keep the masts off the road, the run-off and the pit lane: cars drive through them |
 
 Pictures the list does not name are plain surfaces. At night the cars are lit by the lamps and signs near them, as on
 the disc's night courses. With an `ambient` above 1 the course is a day's: its own street lamps no longer light the cars. On a wet road everything that shines is in the road's reflection. A key or a line it

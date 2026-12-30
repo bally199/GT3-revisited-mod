@@ -1,6 +1,7 @@
 #include "formats/course/night.h"
 
 #include "base/bytes.h"
+#include "formats/course/night_mounts.h"
 #include "formats/model/gtm1.h"
 
 #include <algorithm>
@@ -76,7 +77,7 @@ public:
     }
 
 private:
-    static constexpr float kCell = 40;
+    static constexpr float kCell = 75; // (a lamp's farthest reach)
     static s64 key(int x, int z) { return s64(x) << 32 | u32(z); }
     static s64 cell(float x, float z) { return key(int(std::floor(x / kCell)), int(std::floor(z / kCell))); }
     const NightLook& look_;
@@ -298,16 +299,22 @@ NightLook night_look(const IniDocument& ini, std::string_view list) {
         std::string hex, kind, a, b;
         if (!(words >> hex)) continue;
         if (hex == "sign" || hex == "cell" || hex == "light") {
-            float v[8];
-            const int want = hex == "cell" ? 7 : 8;
+            float v[11] = {};
+            const int want = hex == "cell" ? 7 : 8, most = hex == "cell" ? 7 : 11; // (a sign's or a light's mount: all of it or none)
             int n_read = 0;
-            while (n_read < want && words >> v[n_read]) ++n_read;
-            bool good = n_read == want;
+            while (n_read < most && words >> v[n_read]) ++n_read;
+            bool good = n_read == want || n_read == most;
             for (int k = 0; k < n_read; ++k) good = good && std::isfinite(v[k]) && std::fabs(v[k]) < 1e5f;
             if (!good) throw FormatError("[light] pictures: line " + std::to_string(at) + ": '" + line + "'");
-            if (hex == "sign") n.signs.push_back({{v[0], v[1], v[2]}, v[3], v[4], v[5], int(v[6]), int(v[7])});
-            else if (hex == "light") n.floods.push_back({{v[0], v[1], v[2]}, {v[3], v[4], v[5]}, std::clamp(v[6], 4.0f, 40.0f), v[7]});
-            else n.cells.push_back({v[0], v[1], v[2], v[3], {v[4], v[5], v[6]}});
+            if (hex == "sign") n.signs.push_back({{v[0], v[1], v[2]}, v[3], v[4], v[5], int(v[6]), int(v[7]), v[8], v[9], v[10]});
+            else if (hex == "light") {
+                NightLook::Flood f{{v[0], v[1], v[2]}, {v[3], v[4], v[5]}, std::clamp(v[6], 4.0f, 75.0f), v[7]};
+                if (n_read == most) {
+                    f.yaw = v[8], f.arm = std::clamp(v[9], 0.0f, 12.0f);
+                    f.style = v[10] == 1 ? NightLook::Flood::Street : v[10] == 2 ? NightLook::Flood::Wall : NightLook::Flood::Bank;
+                }
+                n.floods.push_back(f);
+            } else n.cells.push_back({v[0], v[1], v[2], v[3], {v[4], v[5], v[6]}});
             continue;
         }
         words >> kind >> a >> b;
@@ -494,34 +501,22 @@ void apply_night(scene::Model& m, const NightLook& look, const std::vector<Night
     if (animated)
         for (gtm1::AnimatedNodes& a : *animated)
             a.relight([&](scene::Mesh& part, bool morphs, std::vector<u32>& from) { relight(part, morphs, &from, 9.0f); });
-    if (signs && !look.floods.empty()) { // the masts, and the lamps on them: two crossed boards each
-        scene::Mesh me;
-        me.name = "night_masts";
-        for (const NightLook::Flood& q : look.floods) {
-            auto board = [&](float dx, float dz, float up0, float up1, float half, u32 color) {
-                const u32 base = u32(me.vertices.size());
-                for (int i = 0; i < 4; ++i) {
-                    scene::Vertex v;
-                    const float a = i == 0 || i == 3 ? -half : half;
-                    v.pos[0] = q.pos[0] + dx * a, v.pos[1] = q.pos[1] + (i < 2 ? up1 : up0), v.pos[2] = q.pos[2] + dz * a;
-                    v.normal[0] = dz, v.normal[2] = -dx, v.color = color;
-                    me.vertices.push_back(v);
-                    if (pictures) me.by_day.push_back(color == 0xFF2A2420u ? 0xFF4A4844u : 0xFF6A6864u); // (off)
-                }
-                me.indices.insert(me.indices.end(), {base, base + 1, base + 2, base, base + 2, base + 3});
-            };
-            u32 lit = 0xFF000000u;
-            for (int k = 0; k < 3; ++k) lit |= u32(std::clamp(q.rgb[k], 0.0f, 1.0f) * 255) << (8 * k);
-            for (const auto& [dx, dz] : {std::pair{1.0f, 0.0f}, std::pair{0.0f, 1.0f}}) {
-                if (q.mast > 0) board(dx, dz, -q.mast, 0.25f, 0.09f, 0xFF2A2420u);
-                board(dx, dz, -0.16f, 0.16f, q.mast > 0 ? 0.70f : 0.45f, lit);
-            }
-        }
+    MountLight mounts;
+    mounts.ambient = look.ambient, mounts.by_day = pictures != nullptr;
+    mounts.lamps = [&light](const float p[3]) { return light.lamps(p); };
+    const auto steel = [](scene::Mesh& me, u32 first) {
         scene::Primitive p;
-        p.index_count = u32(me.indices.size()), p.texture = -1, p.flags = scene::kUnlit | scene::kDoubleSided;
-        me.primitives.push_back(p);
-        m.meshes.push_back(std::move(me));
-    }
+        p.first_index = first, p.index_count = u32(me.indices.size()) - first, p.texture = -1, p.flags = scene::kUnlit | scene::kDoubleSided;
+        if (p.index_count) me.primitives.push_back(p);
+    };
+    if (signs) // the floodlights, a few to a mesh (those out of sight are not drawn)
+        for (size_t at = 0; at < look.floods.size();) {
+            scene::Mesh me;
+            me.name = kNightMasts;
+            for (const size_t end = std::min(at + 6, look.floods.size()); at < end; ++at) mount_flood(me, look.floods[at], mounts);
+            steel(me, 0);
+            m.meshes.push_back(std::move(me));
+        }
     if (!look.signs.empty() && look.sign_picture.width && signs) {
         const int picture = int(m.textures.size()), halo = picture + 1;
         m.textures.push_back(look.sign_picture);
@@ -564,8 +559,14 @@ void apply_night(scene::Model& m, const NightLook& look, const std::vector<Night
             };
             const float tw = float(look.sign_picture.width), th = float(look.sign_picture.height), in = 0.75f;
             for (float side : {1.0f, -1.0f})
-                quad(side, q.w, q.h, 0.09f, (cell.x + in) / tw, (cell.y + in) / th, (cell.x + cell.w - in) / tw, (cell.y + cell.h - in) / th,
+                quad(side, q.w, q.h, kSignDepth, (cell.x + in) / tw, (cell.y + in) / th, (cell.x + cell.w - in) / tw, (cell.y + cell.h - in) / th,
                      0xFFFFFFFFu, picture, scene::kUnlit | scene::kDoubleSided);
+        }
+        for (auto& [node, me] : made) { // their cases and what holds them
+            const u32 first = u32(me.indices.size());
+            for (const NightLook::Sign& q : look.signs)
+                if (q.node == node) mount_sign(me, q, look.cells[size_t(q.cell)].rgb, mounts);
+            steel(me, first);
         }
         for (const NightLook::Sign& q : look.signs) { // (the lights around them, over all the boards)
             const NightLook::Cell& cell = look.cells[size_t(q.cell)];

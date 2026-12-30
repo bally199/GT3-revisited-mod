@@ -144,6 +144,7 @@ private:
     bool frame_alpha_ = false; // the scenery draws with the PS2's frame alpha (sheen masks)
     Occluder occluder_;
     std::vector<course::NightLamp> night_lamps_;
+    std::unique_ptr<render::GpuModel> fittings_; // the floodlights a mod put up (course/night.h), on their masts
     std::unique_ptr<render::GpuModel> scenery_, line_, backdrop_, sky_, sky_low_;
     CourseStats stats_;
     float horizon_[3] = {0.62f, 0.70f, 0.80f};

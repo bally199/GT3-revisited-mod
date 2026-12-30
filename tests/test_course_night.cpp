@@ -6,6 +6,8 @@
 #include "base/file.h"
 #include "formats/course/course_model.h"
 #include "formats/course/dusk.h"
+#include "formats/course/night_mounts.h"
+#include "track/track.h"
 #include "formats/course/night.h"
 #include "formats/model/gtm1.h"
 #include "game/data/car_database.h"
@@ -147,6 +149,54 @@ TEST(course_night_model) {
     CHECK(std::fabs(red(bright.meshes[0], bright.meshes[0].primitives[1]) - 1.8f) < 0.02f);
 }
 
+// What holds the lights: every kind of it, whole, near its light and down to the ground.
+TEST(course_night_mounts) {
+    const NightLook look = night_look(IniDocument::parse("[light]\npictures = a\n"),
+                                      "0123456789abcdef glow 1\ncell 0 0 8 8 1 0.5 0.5\n"
+                                      "light 0 12 0 1 1 1 39 12\n"                 // a mast, as the older lists have it
+                                      "light 100 12 0 3 3 2 60 14 90 0.55 0\n"     // one looking along +x
+                                      "light 200 9 0 1 0.8 0.5 30 9 0 1.5 1\n"     // a street lamp
+                                      "light 300 9 0 1 0.8 0.5 30 9 0 0.4 2\n"     // on a wall
+                                      "light 400 6 0 1 0.8 0.5 24 0 0 0.35 0\n"    // under a roof
+                                      "sign 0 9 50 0 2 5 0 3\nsign 100 9 50 0 2 5 0 3 -1.5 0 0\nsign 200 9 50 0 6 3 0 3 0 -0.2 0\nsign 300 9 50 0 6 3 0 3 0 0 9\n");
+    CHECK(look.floods.size() == 5 && look.signs.size() == 4 && look.floods[1].style == NightLook::Flood::Bank && look.floods[2].style == NightLook::Flood::Street);
+    CHECK(look.signs[1].side == -1.5f && look.signs[2].back == -0.2f && look.signs[3].foot == 9);
+    MountLight light;
+    light.ambient = {0.2f, 0.2f, 0.3f}, light.by_day = true;
+    light.lamps = [](const float*) { return std::array<float, 3>{1, 1, 1}; };
+    const auto whole = [](const scene::Mesh& me, const float at[3], float down, float out) {
+        CHECK(!me.vertices.empty() && me.by_day.size() == me.vertices.size() && me.indices.size() % 3 == 0);
+        for (u32 i : me.indices) CHECK(i < me.vertices.size());
+        float low = 1e9f;
+        for (const scene::Vertex& v : me.vertices) {
+            low = std::min(low, v.pos[1]);
+            CHECK(std::fabs(v.pos[0] - at[0]) < out && std::fabs(v.pos[2] - at[2]) < out && v.pos[1] < at[1] + 4); // (false for a NaN)
+        }
+        CHECK(std::fabs(low - (at[1] - down)) < 1.0f);
+    };
+    for (const NightLook::Flood& q : look.floods) {
+        scene::Mesh me;
+        mount_flood(me, q, light);
+        whole(me, q.pos, q.style == NightLook::Flood::Wall ? 0.4f : q.mast, 3);
+    }
+    const float rgb[3] = {1, 0.5f, 0.5f};
+    for (const NightLook::Sign& q : look.signs) {
+        scene::Mesh me;
+        mount_sign(me, q, rgb, light);
+        whole(me, q.pos, q.foot > 0 ? q.foot : q.h / 2, 4);
+    }
+    // A mount is given whole or not at all.
+    for (const char* bad : {"0123456789abcdef glow 1\nlight 0 12 0 1 1 1 39 12 90\n", "0123456789abcdef glow 1\nlight 0 12 0 1 1 1 39 12 90 1\n"}) {
+        bool threw = false;
+        try {
+            night_look(IniDocument::parse("[light]\npictures = a\n"), bad);
+        } catch (const FormatError&) {
+            threw = true;
+        }
+        CHECK(threw);
+    }
+}
+
 // A course that turns from day to night ([change]): what the section takes, and the way through it.
 TEST(course_change_section) {
     const auto change = [](const std::string& keys) { return course_change(IniDocument::parse("[change]\n" + keys)); };
@@ -231,6 +281,25 @@ TEST(course_night_new_season) {
             CHECK(!db.course_night("c_" + std::string(label + 2)));
         }
         CHECK((std::string_view(label).ends_with("akasaka") || label[0] == 'd') == look->floods.empty());
+        // No mast and no sign's pole stands where a car can drive: the road, its run-off, the pit lane (nor under a gantry there).
+        {
+            const auto track = track::Track::from_course_file(*file, label);
+            size_t feet = 0;
+            const auto stands = [&](float x, float y, float z) {
+                const sim::SurfaceHit h = track->probe(x, z, y);
+                CHECK(!h.hit || y - h.height > 40);
+                ++feet;
+            };
+            for (const NightLook::Flood& q : look->floods) {
+                const float a = q.yaw / 57.29578f;
+                if (q.mast > 0 && q.style != NightLook::Flood::Wall) stands(q.pos[0] - std::sin(a) * q.arm, q.pos[1], q.pos[2] - std::cos(a) * q.arm);
+            }
+            for (const NightLook::Sign& q : look->signs) {
+                CHECK(q.side != 0 || q.back != 0 || q.foot > q.h / 2); // each one is held by something
+                if (q.foot > 0) stands(q.pos[0], q.pos[1], q.pos[2]);
+            }
+            std::printf("  %s: %zu feet\n", label, feet);
+        }
         if (std::string_view(label) != "n_akasaka") continue;
         // Some of its street lamps stand in the nodes whose flags and crowds move: those are lit like the others.
         CHECK(night_lamps(m, *look).size() > 200);

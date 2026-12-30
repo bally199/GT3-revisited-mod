@@ -312,7 +312,10 @@ void RaceScreen::start(App& app, const Replay* replay) {
                     for (const course::NightLamp& l : course_scene_->night_lamps())
                         if (l.post && l.flood == floods) {
                             at.push_back({l.pos[0], l.pos[1], l.pos[2]});
-                            if (floods) rgb = {l.rgb[0], l.rgb[1], l.rgb[2]};
+                            if (floods) {
+                                const float top = std::max({l.rgb[0], l.rgb[1], l.rgb[2], 1.15f}) / 1.15f; // (a strong one: its light, not its glow)
+                                rgb = {l.rgb[0] / top, l.rgb[1] / top, l.rgb[2] / top};
+                            }
                         }
                     if (!at.empty()) lamps_.add_night(app.renderer(), app.gpu(), flare ? ByteSpan(*flare) : ByteSpan{}, at, rgb, floods);
                     lit += at.size();

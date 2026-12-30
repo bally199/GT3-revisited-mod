@@ -27,8 +27,8 @@ the event files (see "Adding events" in [docs/MODDING.md](../../../docs/MODDING.
 | Professional | Ford v Chevy: Track | 4 (championship) | 16 |
 | Professional | Touring Car Masters | 5 (championship) | 16 |
 | Professional | Clash of the Titans | 5 (championship) | 20 |
-| Professional | 24 Minutes of Midfield | 1 (timed; through the night into the morning) | 32 |
-| Professional | Into the Night | 1 (15 laps, from day to night) | 16 |
+| Endurance | 24 Minutes of Midfield | 1 (timed; through the night into the morning) | 32 |
+| Endurance | Into the Night | 1 (15 laps, from day to night) | 16 |
 | Professional | Monaco in the Rain | 1 (wet) | 16 |
 | Professional | The Truly Annoying Race | 1 (200 PS limit) | 32 |
 
