@@ -73,6 +73,58 @@ void SunParams::course_lights(render::ItemLights& out) const {
     }
 }
 
+SunParams SunParams::turned(const SunParams& night, const course::DuskMix& m) const {
+    SunParams p = *this;
+    const float n = m.night;
+    const auto to = [&](float a, float b) { return a + (b - a) * n; };
+    const auto colour = [&](std::array<float, 3>& c, const std::array<float, 3>& by_night) {
+        for (size_t i = 0; i < 3; ++i) c[i] = c[i] * m.day[i] + by_night[i] * n;
+    };
+    // A light from the sun's side sinks with it, and goes out as it does.
+    const float height = std::max(m.sun_height, 0.10f);
+    const auto lower = [&](std::array<float, 3>& d) {
+        if (d[1] > 0) d[1] *= height;
+        const float l = std::sqrt(d[0] * d[0] + d[1] * d[1] + d[2] * d[2]);
+        if (l > 1e-6f)
+            for (float& x : d) x /= l;
+    };
+    p.enabled = enabled && m.sun > 0;
+    p.weight = weight * m.sun, p.elevation = elevation * m.sun_height;
+    const float most = std::max({m.day[0], m.day[1], m.day[2], 1e-3f});
+    for (size_t i = 0; i < 3; ++i) p.rgb[i] = rgb[i] * m.day[i] / most;
+    // (Haze takes the evening's red.)
+    colour(p.fog_rgb, night.fog_rgb), colour(p.mirror_fog_rgb, night.mirror_fog_rgb);
+    for (std::array<float, 3>* c : {&p.fog_rgb, &p.mirror_fog_rgb}) (*c)[0] += 0.10f * m.glow, (*c)[1] += 0.03f * m.glow;
+    p.fog_a = to(fog_a, night.fog_a), p.fog_b = to(fog_b, night.fog_b);
+    p.mirror_fog_a = to(mirror_fog_a, night.mirror_fog_a), p.mirror_fog_b = to(mirror_fog_b, night.mirror_fog_b);
+    if (grade || night.grade) {
+        const auto of = [](const SunParams& q) { return q.grade ? q : SunParams{}; };
+        const SunParams a = of(*this), b = of(night);
+        p.grade = true;
+        for (size_t i = 0; i < 3; ++i) p.grade_g[i] = to(a.grade_g[i], b.grade_g[i]);
+        p.grade_black = to(a.grade_black, b.grade_black), p.grade_white = to(a.grade_white, b.grade_white), p.saturation = to(a.saturation, b.saturation);
+    }
+    lower(p.light_dir), lower(p.scene_light0_dir);
+    colour(p.light_ambient, night.light_ambient), colour(p.light_diffuse, {}), colour(p.global_ambient, night.global_ambient);
+    const float direct = 0.2f + 0.8f * m.sun; // (after sunset the sky's light alone)
+    for (float& c : p.light_diffuse) c *= direct;
+    for (size_t k = 0; k < p.lamps.size(); ++k) {
+        LampType& l = p.lamps[k];
+        colour(l.ambient, {}), colour(l.diffuse, {}), colour(l.specular, {});
+        for (size_t i = 0; i < 3; ++i) l.diffuse[i] *= direct, l.specular[i] *= direct;
+        lower(p.car_light_dir[k]);
+    }
+    for (size_t k = 0; k < p.scene_lights.size(); ++k) {
+        colour(p.scene_lights[k].ambient, night.scene_lights[k].ambient);
+        colour(p.scene_lights[k].diffuse, night.scene_lights[k].diffuse), colour(p.scene_lights[k].specular, night.scene_lights[k].specular);
+        lower(p.scene_lights[k].dir);
+    }
+    p.shadow_alpha = shadow_alpha * m.sun;
+    p.shadow_elev = shadow_elev * height, p.shadow_len = shadow_len * std::min(1 / height, 2.6f);
+    p.headlamp_pool = 0;
+    return p;
+}
+
 render::Vec3 SunParams::direction() const {
     float e = -elevation * 3.14159265f / 180.0f, a = -azimuth * 3.14159265f / 180.0f;
     return {std::sin(a) * std::cos(e), -std::sin(e), std::cos(a) * std::cos(e)};

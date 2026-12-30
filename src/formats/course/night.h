@@ -94,9 +94,14 @@ struct NightLamp {
 
 // The lamps `m`'s pictures show (and those of the nodes left out of it), and the signs.
 std::vector<NightLamp> night_lamps(const scene::Model& m, const NightLook& look, const std::vector<gtm1::AnimatedNodes>* animated = nullptr);
+// A picture made for the night, and the one it was made from: both of one size.
+struct NightPicture {
+    int night = 0, day = 0;
+};
 // Lights `m` (and the nodes left out of it) for the night. Its textures keep their places; others are added after them.
-// `signs`: puts up the signs and the floodlights' masts too.
+// `signs`: puts up the signs and the floodlights' masts too. `pictures`: receives the pictures it made, and every mesh keeps
+// the colours it had by day (scene::Mesh::by_day), for a course that turns.
 void apply_night(scene::Model& m, const NightLook& look, const std::vector<NightLamp>& lamps,
-                 std::vector<gtm1::AnimatedNodes>* animated = nullptr, bool signs = false);
+                 std::vector<gtm1::AnimatedNodes>* animated = nullptr, bool signs = false, std::vector<NightPicture>* pictures = nullptr);
 
 } // namespace gt3r::course

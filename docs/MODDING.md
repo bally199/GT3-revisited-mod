@@ -1467,6 +1467,31 @@ the disc's night courses. With an `ambient` above 1 the course is a day's: its o
 does not know leaves the course out, with the error in the mod's errors. `[light]` is not carried in a course sent to
 the other players of an online room: they need the mod.
 
+#### Day into night
+
+A course can turn from day to night while it is raced, and back again. Its INI is that of the course by day, with the
+course it turns into: the same place with a `[light]` of its own. New Season's `c_grandvalley`:
+
+```ini
+[course]
+name = Grand Valley Speedway (day to night)
+base = grandvalley
+
+[change]
+into = n_grandvalley   ; the course by night (the disc's course under a mod's [light])
+from = 0.12            ; the share of the race at which the evening starts
+to = 0.72              ; and at which it is night
+; dawn_from = 0.75     ; if the day comes back: the share at which the dawn starts (not before `to`)
+; dawn_to = 0.95       ; and at which it is day again
+minutes = 12           ; how long the whole takes where no race ends it (free runs, time trials)
+```
+
+The share is of the distance in a race of laps, and of the clock in a timed one (`a_midfield` takes a 24 minute race
+through the night into the morning). The sun goes down, the light turns gold, then red, then blue; the lamps, windows and
+signs come on, and each car puts its headlamps on a moment apart from the others. Both lights are worked out as the
+course loads, so a race costs next to nothing more, but the course and its cars take more memory (Grand Valley with 16
+cars: about 150 MB). `[change]`, like `[light]`, is not carried in a course sent to the other players of an online room.
+
 ### Building a course's layout in Blender
 
 A course `.glb` (`gt3tool course-obj <iso> <course> <outdir> glb`) holds what the race reads of

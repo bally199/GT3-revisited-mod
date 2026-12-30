@@ -26,13 +26,15 @@ struct CourseAhead {
     std::shared_ptr<const Bytes> file;          // null: it could not be read
     std::unique_ptr<CourseScene> scene;         // null: not built (the file alone)
     render::DeferredUploads uploads;            // the scene's, for the GPU's thread
+    bool relit = false;                         // the scene has the light of the `night` it was started with
+    std::shared_ptr<const Bytes> into;          // the file at `into` (the course it turns into: formats/course/dusk.h)
 };
 
-// Starts `label`'s course (`path` on `vfs`, a CourseScene with `sheen`) on a thread, unless one is under way or made.
+// Starts `label`'s course (`path` on `vfs`, a CourseScene with `sheen`, lit for `night`, turning into the one at `into`) on a thread, unless one is under way or made.
 // The thread keeps `vfs` (and so its disc) open while it reads. No thread is made (the race's load builds as before) when
 // `vfs` is null, `path` is empty or the system has no thread to give.
 void build_course_ahead(std::shared_ptr<Vfs> vfs, render::GpuContext& gpu, const std::string& path, const std::string& label,
-                        bool sheen, std::shared_ptr<const course::NightLook> night = nullptr);
+                        bool sheen, std::shared_ptr<const course::NightLook> night = nullptr, const std::string& into = {});
 // The one started for exactly these, once made (waiting for it); null when none was. One started for something else is
 // let go here.
 std::unique_ptr<CourseAhead> take_course_ahead(const Vfs* vfs, const std::string& path, const std::string& label, bool sheen);

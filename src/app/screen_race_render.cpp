@@ -52,7 +52,7 @@ bool RaceScreen::update_env_cube(bool p2) {
     // towards the viewer, tilted 15 degrees up).
     if (gt3_scene && point_lights_.active() && e.has_env && app_ && app_->gpu()) {
         std::vector<ReflectionDisc> discs =
-            point_lights_.reflection_discs(e, {p.x, p.y, p.z}, car_lamp_index(car.state, car.slot));
+            point_lights_.reflection_discs(lamp_env(), {p.x, p.y, p.z}, car_lamp_index(car.state, car.slot));
         render::Mat4 v = (p2 ? camera2_ : camera_).view();
         render::Vec3 x{v.at(0, 0), v.at(0, 1), v.at(0, 2)}, y{v.at(1, 0), v.at(1, 1), v.at(1, 2)};
         render::Vec3 z = render::cross(x, y);
@@ -170,12 +170,12 @@ float RaceScreen::own_car_fade(bool blocks) {
 // Car shadow parameters from the course (Env0): colour, alpha, the light shadow's direction.
 CarShadowParams RaceScreen::shadow_params() const {
     CarShadowParams p;
-    const SunParams& e = sun_.params();
+    const SunParams& e = turning() ? change_day_ : sun_.params(); // (the cars' shadows are made once: car_look dims them)
     if (!e.has_env || !e.has_shadow) return p;
     p.enabled = true;
     for (int i = 0; i < 3; ++i) p.rgb[i] = e.shadow_rgb[size_t(i)];
     p.alpha_scale = e.shadow_alpha;
-    if (point_lights_.active()) { // per-lamp shadows: colour of lamp type 0, alpha set per lamp
+    if (point_lights_.active() && !turning()) { // per-lamp shadows: colour of lamp type 0, alpha set per lamp
         for (int i = 0; i < 3; ++i) p.rgb[i] = e.lamps[0].shadow_rgb[size_t(i)];
         p.alpha_scale = 1;
     }
@@ -266,7 +266,45 @@ CarLook RaceScreen::car_look(const sim::VehicleState& s, bool player, size_t slo
     const SunParams& e = sun_.params();
     const track::Track* rt = track_ ? track_->runtime() : nullptr;
     if (track_ && night_headlamps_ > 0) look.road = &track_->query();
-    if (rt && e.has_env && point_lights_.active()) {
+    if (rt && e.has_env && turning()) {
+        // The sun as it goes down, in the road's shade as by day, and the lamps near the car as they come on.
+        float a = 0, b = 0;
+        int n = 0;
+        for (const sim::WheelState& w : s.wheels) {
+            RoadShade rs = road_shade(rt->road(), w.contact.x, w.contact.z, w.contact.y + 1.0f);
+            if (rs.hit) a += rs.a, b += rs.b, ++n;
+        }
+        if (n > 0) a /= float(n), b /= float(n);
+        const std::array<float, 3> ls = n > 0 ? e.light_scale(a, b) : std::array<float, 3>{1, 1, 1};
+        render::DrawOptions day;
+        e.day_car_lights(day);
+        render::ItemLights& il = item_lights_.emplace_back();
+        for (size_t i = 0; i < 3; ++i) il.ambient[i] = day.light_ambient[i] * ls[0] + dusk_.night * point_lights_.night_ambient()[i];
+        const auto add = [&](const float* dir, const float* diffuse, const float* specular, float d, float q) {
+            const int k = il.count++;
+            for (int i = 0; i < 3; ++i) il.dir[k][i] = dir[i], il.diffuse[k][i] = diffuse[i] * d, il.specular[k][i] = specular[i] * q;
+            return k;
+        };
+        add(&day.light_dir.x, day.light_diffuse, day.light_specular, ls[1], ls[2]);
+        const float dark = std::max(change_day_.shadow_alpha, 0.05f); // (what the shadows were made with)
+        look.lamp_shear[0] = shadow_params().shear * (std::min(1 / std::max(dusk_.sun_height, 0.10f), 2.6f));
+        look.lamp_alpha[0] = (n > 0 ? e.shadow_factor(a, b) : e.shadow_f_lit) * dusk_.sun;
+        look.lamp_shadows = 1;
+        if (dusk_.night > 0) {
+            for (const SelectedLamp& l : point_lights_.select(lamp_env(), {s.position.x, s.position.y, s.position.z}, 0)) {
+                if (il.count >= 4 || l.w <= 0) break;
+                const SunParams::LampType& t = lamp_env().lamps[size_t(l.type)];
+                float d[3], q[3];
+                for (size_t i = 0; i < 3; ++i) il.ambient[i] += t.ambient[i] * l.w * l.rgb[i], d[i] = t.diffuse[i] * l.rgb[i], q[i] = t.specular[i] * l.rgb[i];
+                const int k = add(&l.dir.x, d, q, l.w, l.w);
+                look.lamp_shear[k] = render::Vec3{-l.dir.x, 0, -l.dir.z} * lamp_env().shadow_len;
+                look.lamp_alpha[k] = t.shadow_alpha * l.w / dark;
+                look.lamp_shadows = k + 1;
+            }
+        } else
+            for (int k = 0; k < day.fill_count && il.count < 4; ++k) add(day.fill_dir[k], day.fill_diffuse[k], day.fill_specular[k], ls[1], ls[2]);
+        look.lights = &il;
+    } else if (rt && e.has_env && point_lights_.active()) {
         render::Vec3 p{s.position.x, s.position.y, s.position.z};
         std::vector<SelectedLamp> sel = point_lights_.select(e, p, car_lamp_index(s, slot));
         render::ItemLights& il = item_lights_.emplace_back();
@@ -481,8 +519,9 @@ void RaceScreen::collect_items(const render::Vec3& eye, const sim::Vec3& right, 
     // headlamp pools left to the shadow maps and lights.
     const bool passes = view == ItemsView::Main && passes_frame_.cars;
     const auto pass_look = [&](CarLook& look) {
+        look.lit = turning() && headlamps_on(size_t(std::max(look.slot, 0)));
         look.cast_shadow = !(passes && passes_frame_.shadow_maps);
-        look.headlamp_pool = !(passes && passes_frame_.full);
+        look.headlamp_pool = !(passes && passes_frame_.full) && headlamps_on(size_t(std::max(look.slot, 0)));
     };
     if (player) {
         CarLook look = car_look(render_state_, true, 0);
@@ -884,6 +923,8 @@ render::DrawOptions RaceScreen::draw_options() const {
     // paint's material; see scene::Material).
     o.gt3_lighting = true;
     if (env.has_env && env.car_light_mask) env.day_car_lights(o); // Env0 car lights 0..3
+    if (turning())
+        for (size_t i = 0; i < 3; ++i) o.light_ambient[i] += dusk_.night * point_lights_.night_ambient()[i];
     if (const float k = weather_.car_light; k != 1) {
         // (ours: a course's [weather] car_light. A wet day's light comes from all round; the night lamps' ambient, which this
         // environment holds, is below nothing until the lamps near a car add theirs, and a day course has no such lamps.)
@@ -923,7 +964,7 @@ void RaceScreen::add_screen_passes(render::DrawOptions& o, const SDL_FRect& rect
         // lamps keep their halos without their stars.
         const bool lit = !second && !split && passes_frame_.full;
         lamps_.add(ob, rect, cam.view(), eye, cam.frustum(rect.w / rect.h), occl, &proj, &hist, lit);
-        if (car_lamps_.active() && !lit)
+        if (car_lamps_on() && !lit)
             car_lamps_.add(ob, rect, cam.view(), eye, cam.frustum(rect.w / rect.h), glow->lamps, occl, &proj, &hist);
     }
     o.overlay = &ob;
@@ -1694,7 +1735,7 @@ void RaceScreen::decide_passes(App& app, bool flat_view) {
     p.cars = p.full || p.spray;
     // GT3's courses at night: the cars' lamps lit (Env0), or the course's point lights.
     const SunParams& e = sun_.params();
-    p.night = race::night_course(lamps_.count(), car_lamps_.active() || point_lights_.active(), e.enabled,
+    p.night = race::night_course(lamps_.count(), turning() ? dusk_.night > 0.5f : car_lamps_.active() || point_lights_.active(), e.enabled,
                                  e.light_diffuse.data(), e.light_ambient.data());
     p.shadow_maps = p.full && !p.night && shadows_on_ && shadow_params().enabled;
 }
@@ -1736,7 +1777,7 @@ void RaceScreen::apply_passes(render::DrawOptions& o, const render::Vec3& focus,
             for (const sim::VehicleSetup::Wheel& w : su.wheels) half_w = std::max(half_w, std::fabs(w.rest_center.x) + 0.5f * w.width);
             l.bounds_min = {-half_w, 0.0f, su.cog_offset.z - su.cog_front_extent};
             l.bounds_max = {half_w, 1.3f, su.cog_offset.z + su.cog_rear_extent};
-            l.lamps_on = car_lamps_.active();
+            l.lamps_on = car_lamps_on();
             l.braking = brake_lamps_.now(slot);
             l.body_hidden = hidden;
             l.ray_traced = c.rt_mode > 0;
@@ -1766,7 +1807,7 @@ RaceScreen::GlowCars RaceScreen::glow_cars(bool player, bool second, int hidden_
     auto add = [&](const CarVisual* v, const sim::VehicleState& s, const sim::VehicleSetup& su, size_t idx) {
         if (!v) return;
         const render::Mat4 m = v->body_matrix(s, su);
-        if (!v->lamps().empty())
+        if (!v->lamps().empty() && headlamps_on(idx))
             out.lamps.push_back({&v->lamps(), m, brake_lamps_.factor(idx), brake_lamps_.now(idx), int(idx)});
         if (race::CarOccluder o = v->occluder(s, su); !o.empty()) out.bodies.push_back(o);
     };

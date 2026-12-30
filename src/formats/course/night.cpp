@@ -393,7 +393,7 @@ std::vector<NightLamp> night_lamps(const scene::Model& m, const NightLook& look,
 }
 
 void apply_night(scene::Model& m, const NightLook& look, const std::vector<NightLamp>& lamps,
-                 std::vector<gtm1::AnimatedNodes>* animated, bool signs) {
+                 std::vector<gtm1::AnimatedNodes>* animated, bool signs, std::vector<NightPicture>* pictures) {
     using Rule = NightLook::Rule;
     const Light light(look, lamps);
     const size_t old = m.textures.size();
@@ -407,6 +407,7 @@ void apply_night(scene::Model& m, const NightLook& look, const std::vector<Night
         if (!keep) refine(me, light, cut);
         // Each kind of surface has its own light: the vertices two of them share are made two.
         std::vector<scene::Vertex> vertices;
+        std::vector<u32> by_day;
         std::map<std::pair<u32, int>, u32> made;
         for (scene::Primitive& p : me.primitives) {
             if (p.first_index + size_t(p.index_count) > me.indices.size()) continue;
@@ -416,7 +417,10 @@ void apply_night(scene::Model& m, const NightLook& look, const std::vector<Night
             int kind = !r || r->kind == Rule::Lamp || sheen || mask ? 0 : 1 + int(r->kind);
             if ((kind == 1 + Rule::Day || kind == 1 + Rule::Haze) && p.index_count > 0) {
                 const auto [it, fresh] = fronts.emplace(std::pair{p.texture, 0}, int(m.textures.size()));
-                if (fresh) m.textures.push_back(day_front(m.textures[size_t(p.texture)], kind == 1 + Rule::Haze));
+                if (fresh) {
+                    if (pictures) pictures->push_back({int(m.textures.size()), p.texture});
+                    m.textures.push_back(day_front(m.textures[size_t(p.texture)], kind == 1 + Rule::Haze));
+                }
                 p.texture = it->second;
             }
             const bool panes = kind == 1 + Rule::Panes;
@@ -424,7 +428,10 @@ void apply_night(scene::Model& m, const NightLook& look, const std::vector<Night
                 const float* at = me.vertices[me.indices[p.first_index]].pos;
                 const int which = int(mix(u32(s32(std::floor(at[0] / 9))), mix(u32(s32(std::floor(at[2] / 9))), u32(s32(std::floor(at[1] / 6))))) % kFronts);
                 const auto [it, fresh] = fronts.emplace(std::pair{p.texture, which}, int(m.textures.size()));
-                if (fresh) m.textures.push_back(front(m.textures[size_t(p.texture)], look, r->a, u32(which) + 1 + u32(p.texture) * 8, panes));
+                if (fresh) {
+                    if (pictures) pictures->push_back({int(m.textures.size()), p.texture});
+                    m.textures.push_back(front(m.textures[size_t(p.texture)], look, r->a, u32(which) + 1 + u32(p.texture) * 8, panes));
+                }
                 p.texture = it->second;
                 p.flags |= scene::kVertexColor2x;
                 if (panes) kind = 1 + Rule::Windows; // (lit the same way)
@@ -442,6 +449,7 @@ void apply_night(scene::Model& m, const NightLook& look, const std::vector<Night
                     const float one = twice ? 128.0f : 255.0f;
                     for (int k = 0; k < 4; ++k) c[k] = float((v.color >> (8 * k)) & 0xFF) / one;
                     float to = one;
+                    const std::array<float, 4> was{c[0], c[1], c[2], c[3]};
                     if (mask) {
                     } else if (kind == 0 || kind == 1 + Rule::Glass) {
                         const std::array<float, 3> l = light.lamps(v.pos);
@@ -469,12 +477,17 @@ void apply_night(scene::Model& m, const NightLook& look, const std::vector<Night
                         v.color |= u32(std::clamp(c[k] * scale, 0.0f, 255.0f) + 0.5f) << (8 * k);
                     }
                     vertices.push_back(v);
+                    if (pictures) {
+                        u32 day = 0;
+                        for (int k = 0; k < 4; ++k) day |= u32(std::clamp(was[size_t(k)] * (k == 3 ? one : to), 0.0f, 255.0f) + 0.5f) << (8 * k);
+                        by_day.push_back(day);
+                    }
                     if (from) from->push_back(me.indices[i]);
                 }
                 me.indices[i] = it->second;
             }
         }
-        me.vertices = std::move(vertices);
+        me.vertices = std::move(vertices), me.by_day = std::move(by_day);
     };
     for (scene::Mesh& me : m.meshes) relight(me, false, nullptr, 5.0f);
     // The nodes with something that moves: built again as it does, so cut less.
@@ -493,6 +506,7 @@ void apply_night(scene::Model& m, const NightLook& look, const std::vector<Night
                     v.pos[0] = q.pos[0] + dx * a, v.pos[1] = q.pos[1] + (i < 2 ? up1 : up0), v.pos[2] = q.pos[2] + dz * a;
                     v.normal[0] = dz, v.normal[2] = -dx, v.color = color;
                     me.vertices.push_back(v);
+                    if (pictures) me.by_day.push_back(color == 0xFF2A2420u ? 0xFF4A4844u : 0xFF6A6864u); // (off)
                 }
                 me.indices.insert(me.indices.end(), {base, base + 1, base + 2, base, base + 2, base + 3});
             };
@@ -540,6 +554,7 @@ void apply_night(scene::Model& m, const NightLook& look, const std::vector<Night
                     }
                     v.uv[0] = uv[i][0], v.uv[1] = uv[i][1], v.color = color;
                     me.vertices.push_back(v);
+                    if (pictures) me.by_day.push_back(0xFFA8A8A8u); // (not lit)
                 }
                 me.indices.insert(me.indices.end(), {base, base + 1, base + 2, base, base + 2, base + 3});
                 scene::Primitive p;
@@ -566,6 +581,7 @@ void apply_night(scene::Model& m, const NightLook& look, const std::vector<Night
                 for (int k = 0; k < 3; ++k) v.pos[k] = q.pos[k] + right[k] * c[i][0] * w / 2 + (k == 1 ? c[i][1] * h / 2 : 0), v.normal[k] = n[k];
                 v.uv[0] = uv[i][0], v.uv[1] = uv[i][1], v.color = color;
                 me.vertices.push_back(v);
+                if (pictures) me.by_day.push_back(0xFF000000u);
             }
             me.indices.insert(me.indices.end(), {base, base + 1, base + 2, base, base + 2, base + 3});
             constexpr u32 kHalo = scene::kUnlit | scene::kDoubleSided | scene::kAdditive | scene::kNoDepthWrite | scene::kKeepAlpha;

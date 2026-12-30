@@ -135,8 +135,165 @@ private:
 };
 } // namespace
 
-CourseScene::CourseScene(render::GpuContext& ctx, ByteSpan data, const std::string& name, bool sheen, const course::NightLook* night)
+namespace {
+// The colour between a vertex's two in the light `m`.
+u32 dusk_color(u32 day, u32 night, const course::DuskMix& m) {
+    const float n = m.night;
+    u32 out = 0;
+    for (int k = 0; k < 3; ++k) {
+        const float c = float((day >> (8 * k)) & 0xFF) * m.day[size_t(k)] + float((night >> (8 * k)) & 0xFF) * n;
+        out |= u32(std::min(c + 0.5f, 255.0f)) << (8 * k);
+    }
+    const float a = float(day >> 24) + (float(night >> 24) - float(day >> 24)) * n;
+    return out | u32(a + 0.5f) << 24;
+}
+
+// The evening's red along the horizon: a band of the sky, bright on the sun's side.
+scene::Model glow_band() {
+    constexpr int kTurn = 48, kRows = 7;
+    constexpr float kUp[kRows] = {-0.12f, 0.0f, 0.06f, 0.14f, 0.26f, 0.44f, 0.70f};
+    scene::Mesh me;
+    me.name = "dusk_glow";
+    for (float up : kUp)
+        for (int k = 0; k <= kTurn; ++k) {
+            const float a = float(k) * 6.2831853f / kTurn, flat = std::sqrt(1 - up * up);
+            scene::Vertex v;
+            v.pos[0] = 50 * flat * std::cos(a), v.pos[1] = 50 * up, v.pos[2] = 50 * flat * std::sin(a), v.color = 0;
+            me.vertices.push_back(v);
+        }
+    for (u32 r = 0; r + 1 < u32(kRows); ++r)
+        for (u32 k = 0; k < u32(kTurn); ++k) {
+            const u32 a = r * (kTurn + 1) + k, b = a + kTurn + 1;
+            me.indices.insert(me.indices.end(), {a, a + 1, b, b, a + 1, b + 1});
+        }
+    scene::Primitive p;
+    p.index_count = u32(me.indices.size()), p.texture = -1;
+    p.flags = scene::kAdditive | scene::kUnlit | scene::kNoDepthWrite | scene::kDoubleSided;
+    me.primitives.push_back(p);
+    scene::Model m;
+    m.name = "dusk_glow";
+    m.meshes.push_back(std::move(me));
+    m.compute_bounds();
+    return m;
+}
+} // namespace
+
+void CourseScene::start_by_day(scene::Model& m, const std::vector<course::NightPicture>& pictures, Turning& t, std::vector<TurningPicture>& out) {
+    for (scene::Mesh& me : m.meshes)
+        for (size_t i = 0; i < me.vertices.size(); ++i) {
+            const u32 night = me.vertices[i].color, day = me.by_day.size() == me.vertices.size() ? me.by_day[i] : night;
+            t.day.push_back(day), t.night.push_back(night);
+            me.vertices[i].color = day;
+        }
+    for (const course::NightPicture& p : pictures) {
+        scene::Texture &night = m.textures[size_t(p.night)], &day = m.textures[size_t(p.day)];
+        if (night.width != day.width || night.height != day.height) continue;
+        TurningPicture q;
+        q.index = size_t(p.night), q.day = day.rgba, q.night = night.rgba;
+        night.rgba = day.rgba;
+        out.push_back(std::move(q));
+    }
+}
+
+void CourseScene::add_turning(render::GpuModel* gpu) { // (start_by_day's last)
+    if (!turning_.empty()) turning_.back().model = gpu;
+    for (TurningPicture& p : turning_pictures_)
+        if (!p.model) p.model = gpu;
+}
+
+void CourseScene::set_dusk(const course::DuskMix& m, const render::Vec3& sun, bool all) {
+    if (!turns()) return;
+    if (!all && m == dusk_done_ && m == dusk_) return;
+    dusk_ = m;
+    ++dusk_frame_;
+    // The skies, small: whole, in turn with the rest.
+    if (all || dusk_frame_ % 4 == 0) {
+        std::vector<u32> colors;
+        const float flat = std::sqrt(sun.x * sun.x + sun.z * sun.z), sx = flat > 1e-3f ? sun.x / flat : 1, sz = flat > 1e-3f ? sun.z / flat : 0;
+        for (const TurningSky& q : turning_skies_) {
+            colors.clear();
+            for (const scene::Vertex& v : q.day) colors.push_back(dusk_color(v.color, v.color, {m.day, 0}) | (v.color & 0xFF000000u));
+            q.model->update_colors(0, colors);
+        }
+        if (dusk_glow_ && dusk_glow_->geometry()) {
+            colors.clear();
+            for (const scene::Vertex& v : dusk_glow_->geometry()->vertices) {
+                const float up = v.pos[1] / 50, d = std::sqrt(std::max(1e-6f, v.pos[0] * v.pos[0] + v.pos[2] * v.pos[2]));
+                const float side = 0.5f + 0.5f * (v.pos[0] * sx + v.pos[2] * sz) / d; // 1 on the sun's side
+                const float low = up < 0 ? 1 : std::exp(-up * 5.5f) * std::clamp((0.70f - up) / 0.3f, 0.0f, 1.0f);
+                const float k = m.glow * low * (0.10f + 0.90f * side * side * side);
+                // (Yellow by the sun, red round it, violet away from it.)
+                const float rgb[3] = {0.95f, 0.34f + 0.30f * side * side * std::exp(-std::max(up, 0.0f) * 9), 0.12f + 0.20f * (1 - side)};
+                u32 c = 0xFF000000u;
+                for (int i = 0; i < 3; ++i) c |= u32(std::clamp(k * rgb[i] * 0.85f, 0.0f, 1.0f) * 255 + 0.5f) << (8 * i);
+                colors.push_back(c);
+            }
+            dusk_glow_->update_colors(0, colors);
+        }
+    }
+    // The vertices: a slice a frame.
+    size_t left = all ? ~size_t(0) : 5000;
+    if (all) dusk_model_ = dusk_vertex_ = 0;
+    if (dusk_model_ == 0 && dusk_vertex_ == 0) dusk_round_ = m;
+    std::vector<u32> colors;
+    while (left > 0) {
+        Turning& t = turning_[dusk_model_];
+        const size_t n = std::min(left, t.day.size() - dusk_vertex_);
+        colors.resize(n);
+        for (size_t i = 0; i < n; ++i) colors[i] = dusk_color(t.day[dusk_vertex_ + i], t.night[dusk_vertex_ + i], m);
+        if (t.model) t.model->update_colors(dusk_vertex_, colors);
+        left -= n, dusk_vertex_ += n;
+        if (dusk_vertex_ >= t.day.size()) {
+            dusk_vertex_ = 0, ++dusk_model_;
+            if (dusk_model_ < turning_.size()) continue;
+            // Once round: the moving nodes, which are built again anyway, all at once.
+            dusk_model_ = 0;
+            for (Moving* v : {&scenery_moving_, &backdrop_moving_}) {
+                for (gtm1::AnimatedNodes& a : v->nodes) a.mix_light([&](u32 day, u32 night) { return dusk_color(day, night, m); });
+                for (Moving::Built& b : v->built) b.made = false;
+            }
+            moving_changed_ = true;
+            const bool pictures_done = std::all_of(turning_pictures_.begin(), turning_pictures_.end(), [&](const TurningPicture& p) { return p.at == m.night; });
+            if (dusk_round_ == m && (pictures_done || all)) dusk_done_ = m;
+            break;
+        }
+    }
+    // The pictures that change (the lit windows): the next one that is behind, every few frames.
+    for (size_t k = 0; k < turning_pictures_.size() && (all || dusk_frame_ % 3 == 0); ++k) {
+        TurningPicture& p = turning_pictures_[dusk_picture_];
+        dusk_picture_ = (dusk_picture_ + 1) % turning_pictures_.size();
+        if (!p.model || p.at == m.night || (!all && std::fabs(p.at - m.night) < 0.02f && m.night > 0 && m.night < 1)) continue;
+        const std::vector<u32>&day = p.day.vec(), &night = p.night.vec();
+        std::vector<u32> px(day.size());
+        const u32 w = u32(m.night * 256 + 0.5f);
+        for (size_t i = 0; i < px.size(); ++i) {
+            const u32 a = day[i], b = night[i];
+            const u32 rb = (((a & 0x00FF00FFu) * (256 - w) + (b & 0x00FF00FFu) * w) >> 8) & 0x00FF00FFu;
+            const u32 ga = (((a >> 8) & 0x00FF00FFu) * (256 - w) + ((b >> 8) & 0x00FF00FFu) * w) & 0xFF00FF00u;
+            px[i] = rb | ga;
+        }
+        p.at = m.night;
+        p.model->update_textures({{p.index, &px}});
+        if (!all) break;
+    }
+    if (all) dusk_done_ = m;
+}
+
+CourseScene::CourseScene(render::GpuContext& ctx, ByteSpan data, const std::string& name, bool sheen, const course::NightLook* night,
+                         ByteSpan by_night)
     : frame_alpha_(sheen) {
+    const bool turns = night && !by_night.empty();
+    std::vector<course::NightPicture> pictures;
+    const auto by_day = [&](scene::Model& m) { // (a model's own light is the night's: it starts by day)
+        if (!turns) return;
+        start_by_day(m, pictures, turning_.emplace_back(), turning_pictures_);
+    };
+    const auto turning_sky = [&](render::GpuModel* gpu, const scene::Model& m) {
+        if (!turns) return;
+        TurningSky& q = turning_skies_.emplace_back();
+        q.model = gpu;
+        for (const scene::Mesh& me : m.meshes) q.day.insert(q.day.end(), me.vertices.begin(), me.vertices.end());
+    };
     course::CourseModelOptions o;
     o.reflections = sheen; // road sheen (masked second pass)
     o.frame_alpha = frame_alpha_; // its mask: the frame alpha the passes leave (shadow masks included)
@@ -144,15 +301,18 @@ CourseScene::CourseScene(render::GpuContext& ctx, ByteSpan data, const std::stri
     o.sky = false;
     o.course_line = false; // its own model, below
     o.night = night, o.night_lamps = &night_lamps_;
+    if (turns) o.night_pictures = &pictures;
     std::vector<gtm1::ClutSet> scenery_cluts, backdrop_cluts, env_cluts;
     std::vector<gtm1::AnimatedNodes> scenery_nodes, backdrop_nodes;
     scene::Model scenery = course::build_course_model(data, o, name, &scenery_cluts, &scenery_nodes);
     log_bounds("scenery", scenery);
+    by_day(scenery);
     for (const scene::Mesh& m : scenery.meshes)
         for (const scene::Primitive& p : m.primitives) stats_.triangles += p.index_count / 3;
     stats_.meshes = scenery.meshes.size();
     // (The course models keep their geometry: GT3 clips at the guard band, DrawItem::guard_band.)
     scenery_ = std::make_unique<render::GpuModel>(ctx, scenery, true);
+    if (turns) add_turning(scenery_.get());
     cluts_.add(scenery_.get(), std::move(scenery_cluts));
     set_moving(scenery_moving_, ctx, scenery_.get(), std::move(scenery_nodes));
     {
@@ -190,11 +350,15 @@ CourseScene::CourseScene(render::GpuContext& ctx, ByteSpan data, const std::stri
     bo.scenery = bo.course_line = bo.sky = false;
     bo.backdrop = true;
     bo.night = night, bo.lamps_known = &night_lamps_;
+    pictures.clear();
+    if (turns) bo.night_pictures = &pictures;
     scene::Model backdrop = course::build_course_model(data, bo, name + "/backdrop", &backdrop_cluts, &backdrop_nodes);
     occluder_.add(backdrop);
     if (!backdrop.meshes.empty()) {
         log_bounds("backdrop", backdrop);
+        by_day(backdrop);
         backdrop_ = std::make_unique<render::GpuModel>(ctx, backdrop, true);
+        if (turns) add_turning(backdrop_.get());
         cluts_.add(backdrop_.get(), std::move(backdrop_cluts));
         set_moving(backdrop_moving_, ctx, backdrop_.get(), std::move(backdrop_nodes));
     }
@@ -220,14 +384,27 @@ CourseScene::CourseScene(render::GpuContext& ctx, ByteSpan data, const std::stri
         };
         mean_rows(horizon_, true);
         mean_rows(sky_rgb_, false);
-        sky_ = std::make_unique<render::GpuModel>(ctx, sky);
+        sky_ = std::make_unique<render::GpuModel>(ctx, sky, turns);
+        turning_sky(sky_.get(), sky);
     }
     // The rear-view mirror's sky: the low-resolution dome (slot 24).
     course::CourseModelOptions mo;
     mo.scenery = mo.course_line = mo.backdrop = mo.sky = false;
     mo.sky_low = true;
     scene::Model sky_low = course::build_course_model(data, mo, name + "/sky2");
-    if (!sky_low.meshes.empty()) sky_low_ = std::make_unique<render::GpuModel>(ctx, sky_low);
+    if (!sky_low.meshes.empty()) sky_low_ = std::make_unique<render::GpuModel>(ctx, sky_low, turns), turning_sky(sky_low_.get(), sky_low);
+    if (turns) {
+        const auto dome = [&](const course::CourseModelOptions& of, const char* what) -> std::unique_ptr<render::GpuModel> {
+            const scene::Model m = course::build_course_model(by_night, of, name + what);
+            return m.meshes.empty() ? nullptr : std::make_unique<render::GpuModel>(ctx, m);
+        };
+        night_sky_ = dome(so, "/night_sky"), night_sky_low_ = dome(mo, "/night_sky2");
+        course::CourseModelOptions no;
+        no.scenery = no.course_line = no.backdrop = no.sky = false;
+        no.sky_object = true;
+        night_env_sky_ = dome(no, "/night_env_sky");
+        dusk_glow_ = std::make_unique<render::GpuModel>(ctx, glow_band(), true);
+    }
     // The moving nodes cover the sun and the lamps too (GT3 depth-tests the finished frame), and
     // some carry whole buildings with their flags: Smokey Mountain's hotel. They go in as they
     // stand at the start; rebuilding the tree as they move would cost more than posing them.
@@ -240,15 +417,19 @@ CourseScene::CourseScene(render::GpuContext& ctx, ByteSpan data, const std::stri
     eo.scenery = eo.course_line = eo.backdrop = eo.sky = false;
     eo.scenery2 = true;
     eo.night = night, eo.lamps_known = &night_lamps_;
+    pictures.clear();
+    if (turns) eo.night_pictures = &pictures;
     scene::Model env_scenery = course::build_course_model(data, eo, name + "/env", &env_cluts);
     if (!env_scenery.meshes.empty()) {
-        env_scenery_ = std::make_unique<render::GpuModel>(ctx, env_scenery);
+        by_day(env_scenery);
+        env_scenery_ = std::make_unique<render::GpuModel>(ctx, env_scenery, turns);
+        if (turns) add_turning(env_scenery_.get());
         cluts_.add(env_scenery_.get(), std::move(env_cluts));
     }
     eo.scenery2 = false;
     eo.sky_object = true;
     scene::Model env_sky = course::build_course_model(data, eo, name + "/env_sky");
-    if (!env_sky.meshes.empty()) env_sky_ = std::make_unique<render::GpuModel>(ctx, env_sky);
+    if (!env_sky.meshes.empty()) env_sky_ = std::make_unique<render::GpuModel>(ctx, env_sky, turns), turning_sky(env_sky_.get(), env_sky);
 
     // The visibility lists: GT3 draws only the nodes listed for the view point nearest the camera,
     // so parts of the scenery a hill hides are not drawn over the backdrop.
@@ -377,6 +558,10 @@ bool CourseScene::add_env_items(std::vector<render::DrawItem>& items, const rend
         it.background = true;
         it.lights = lights;
         items.push_back(it);
+        if (night_env_sky_ && dusk_.night > 0) {
+            it.model = night_env_sky_.get(), it.alpha = std::min(dusk_.night, 1.0f);
+            items.push_back(it);
+        }
     }
     if (env_scenery_) {
         render::DrawItem it{env_scenery_.get(), {}, 0};
@@ -399,6 +584,14 @@ void CourseScene::add_items(std::vector<render::DrawItem>& items, const render::
         it.background = true;
         it.lights = lights;
         items.push_back(it);
+        if (const render::GpuModel* night = mirror && night_sky_low_ ? night_sky_low_.get() : night_sky_.get(); night && dusk_.night > 0) {
+            it.model = night, it.alpha = std::min(dusk_.night, 1.0f);
+            items.push_back(it);
+        }
+        if (dusk_glow_ && dusk_.glow > 0) {
+            it.model = dusk_glow_.get(), it.alpha = 1;
+            items.push_back(it);
+        }
     }
     for (const render::GpuModel* m : {backdrop_.get(), backdrop_moving_.gpu.get()}) {
         if (!m || mirror) continue;
@@ -701,6 +894,7 @@ CarVisual::CarVisual(render::GpuContext& ctx, ByteSpan car_file, const std::stri
 }
 
 void CarVisual::set_brake_parts(const BrakeParts& bin) {
+    if (lit_) lit_->set_brake_parts(bin);
     PartModels shared(*ctx_);
     for (int i = 0; i < 4; ++i) {
         const BrakeRecord& rec = brake_records_[size_t(i >> 1)];
@@ -748,6 +942,7 @@ CarVisual::Morph& CarVisual::morph_of(int slot, int instance) const {
 }
 
 void CarVisual::step_look(int slot, const sim::VehicleState& s, float seconds) const {
+    if (lit_) lit_->step_look(slot, s, seconds);
     if (morph_cluts_.empty()) return;
     Morph& mo = morph_of(slot, 0);
     const int group = car_callback_values(s, sim::VehicleSetup{}).branch[10];
@@ -806,6 +1001,7 @@ scene::Model headlamp_beam(size_t stretch, float strength) {
 } // namespace
 
 void CarVisual::set_shadow(const CarShadowParams& p) {
+    if (lit_) lit_->set_shadow(p);
     shadow_params_ = p;
     shadow_set_ = true;
     for (int k = 0; k < 3; ++k) {
@@ -868,6 +1064,7 @@ size_t CarVisual::triangles(int lod, int copies) const {
 
 size_t CarVisual::add_items(std::vector<render::DrawItem>& items, const sim::VehicleState& s,
                             const sim::VehicleSetup& setup, const render::Vec3& eye, const CarLook& look) const {
+    if (look.lit && lit_) return lit_->add_items(items, s, setup, eye, look);
     const int lod = look.nearest ? 0 : level(s, eye, look);
     if (shadow_params_.enabled && (shadow_[0] || shadow_[1])) {
         // Ground frame: the plane through the four wheel contacts, the car's heading.
@@ -971,6 +1168,7 @@ bool CarVisual::road_mirror(const sim::VehicleState& s, render::Mat4& out) {
 bool CarVisual::add_mirror_items(std::vector<render::DrawItem>& items, const sim::VehicleState& s,
                                  const sim::VehicleSetup& setup, const render::Vec3& eye,
                                  const CarLook& look) const {
+    if (look.lit && lit_) return lit_->add_mirror_items(items, s, setup, eye, look);
     render::Mat4 m;
     if (!road_mirror(s, m)) return false;
     add_body_items(items, s, setup, look, m, look.nearest ? 0 : level(s, eye, look), false);

@@ -5,10 +5,10 @@
 
 #include "base/file.h"
 #include "formats/course/course_model.h"
+#include "formats/course/dusk.h"
 #include "formats/course/night.h"
 #include "formats/model/gtm1.h"
 #include "game/data/car_database.h"
-#include "vfs/vfs.h"
 #include "vfs/vfs.h"
 
 #include <algorithm>
@@ -147,6 +147,35 @@ TEST(course_night_model) {
     CHECK(std::fabs(red(bright.meshes[0], bright.meshes[0].primitives[1]) - 1.8f) < 0.02f);
 }
 
+// A course that turns from day to night ([change]): what the section takes, and the way through it.
+TEST(course_change_section) {
+    const auto change = [](const std::string& keys) { return course_change(IniDocument::parse("[change]\n" + keys)); };
+    CHECK(!course_change(IniDocument::parse("[course]\nname = A\n")).any());
+    const CourseChange c = change("into = n_a\nfrom = 0.2\nto = 0.6\nminutes = 12\n");
+    CHECK(c.any() && c.into == "n_a" && c.minutes == 12);
+    CHECK(change_at(c, 0) == 0 && change_at(c, 0.2) == 0 && std::fabs(change_at(c, 0.4) - 0.5f) < 1e-4f && std::fabs(change_at(c, 0.6) - 1.0f) < 1e-4f && change_at(c, 3) == 1);
+    const CourseChange d = change("into = n_a\nfrom = 0.1\nto = 0.4\ndawn_from = 0.6\ndawn_to = 0.9\n");
+    CHECK(change_at(d, 0.5) == 1 && std::fabs(change_at(d, 0.75) - 0.5f) < 1e-4f && change_at(d, 0.9) < 1e-4f && change_at(d, 1) == 0);
+    for (const char* bad : {"from = 0.2\n", "into = a\nfrom = 0.8\nto = 0.2\n", "into = a\nfrom = x\n", "into = a\nto = 2\n", "into = a\nminutes = 0\n",
+                            "into = a\ndawn_from = 0.9\n", "into = a\nto = 0.5\ndawn_from = 0.4\ndawn_to = 0.9\n", "into = a\nmoon = 1\n"}) {
+        bool threw = false;
+        try {
+            change(bad);
+        } catch (const FormatError&) {
+            threw = true;
+        }
+        CHECK(threw);
+    }
+    // The light: all day, all night, and between them no step that would show.
+    const DuskMix day = dusk_mix(0), night = dusk_mix(1);
+    CHECK(day.day[0] == 1 && day.night == 0 && day.sun == 1 && night.day[2] == 0 && night.night == 1 && night.sun == 0);
+    for (int i = 0; i < 1000; ++i) {
+        const DuskMix a = dusk_mix(float(i) / 1000), b = dusk_mix(float(i + 1) / 1000);
+        CHECK(std::fabs(a.night - b.night) < 0.01f && std::fabs(a.sun - b.sun) < 0.01f && std::fabs(a.glow - b.glow) < 0.01f);
+        for (size_t k = 0; k < 3; ++k) CHECK(std::fabs(a.day[k] - b.day[k]) < 0.01f);
+    }
+}
+
 // New Season's Tokyo by night and Special Stage Routes by day: they load, and their lists know the disc's pictures.
 TEST(course_night_new_season) {
     Disc* disc = test::test_disc();
@@ -194,6 +223,13 @@ TEST(course_night_new_season) {
         }
         std::printf("  %s: %zu of %zu pictures of the list are the disc's, %zu signs\n", label, known, look->rules.size(), look->signs.size());
         CHECK(known * 10 >= look->rules.size() * 9);
+        // A course that turns into it: both lights over the same scenery.
+        CHECK(!db.course_change(label).any());
+        if (label[0] == 'n' && label[1] == '_' && std::string_view(label) != "n_akasaka") {
+            const CourseChange change = db.course_change("c_" + std::string(label + 2));
+            CHECK(change.into == label);
+            CHECK(!db.course_night("c_" + std::string(label + 2)));
+        }
         CHECK((std::string_view(label).ends_with("akasaka") || label[0] == 'd') == look->floods.empty());
         if (std::string_view(label) != "n_akasaka") continue;
         // Some of its street lamps stand in the nodes whose flags and crowds move: those are lit like the others.

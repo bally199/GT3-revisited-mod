@@ -152,14 +152,22 @@ void RaceScreen::start(App& app, const Replay* replay) {
             if (!h.hit || h.normal.y < 0.05f) return std::nullopt;
             return h.height;
         });
-        if (ahead && ahead->scene && db_.course_night(ce.label)) ahead->scene.reset(); // (built by day)
+        // A course that turns into another of its own, by night, has that one's lamps and skies too.
+        change_ = db_.course_change(ce.label), dusk_ = {}, dusk_t_ = -1;
+        std::shared_ptr<const Bytes> by_night;
+        if (change_.any()) by_night = ahead ? ahead->into : nullptr;
+        if (change_.any() && !by_night)
+            if (std::optional<Bytes> read = app.vfs()->read(course_path(*app.vfs(), change_.into))) by_night = std::make_shared<const Bytes>(std::move(*read));
+        if (!by_night) change_ = {};
+        const std::shared_ptr<const course::NightLook> relit = db_.course_night(change_.any() ? change_.into : ce.label);
+        if (ahead && ahead->scene && (relit != nullptr) != ahead->relit) ahead->scene.reset(); // (built in another light)
         if (ahead && ahead->scene) {
             course_scene_ = std::move(ahead->scene);
             ahead->uploads.run();
             LOG_INFO("Race: course %s built ahead by the menus", ce.label.c_str());
         } else {
-            course_scene_ = std::make_unique<CourseScene>(*app.gpu(), *course, ce.label, preset_.sheen,
-                                                          db_.course_night(ce.label).get());
+            course_scene_ = std::make_unique<CourseScene>(*app.gpu(), *course, ce.label, preset_.sheen, relit.get(),
+                                                          by_night ? ByteSpan(*by_night) : ByteSpan{});
         }
         for (race::SceneryFade& f : scenery_fades_) f.reset();
         // The brake parts inside the race cars' wheels (loaded before every race).
@@ -244,7 +252,11 @@ void RaceScreen::start(App& app, const Replay* replay) {
                 course_scene_->set_lights(cl);
             }
             point_lights_.load(cf.section(*course, course::kSlotRoad)); // night lamp list (point-light courses)
-            const std::shared_ptr<const course::NightLook> relit = db_.course_night(ce.label);
+            if (change_.any()) {
+                const ByteSpan env = course::CourseFile::parse(*by_night).section(*by_night, 32);
+                change_day_ = sun_.params(), change_night_ = SunParams::from_env0(env);
+                LOG_INFO("Race: the course turns into %s, from %.0f%% to %.0f%% of the race", change_.into.c_str(), double(change_.from) * 100, double(change_.to) * 100);
+            }
             night_headlamps_ = relit && !relit->day() ? relit->headlamps : 0.0f;
             if (relit && relit->day()) point_lights_ = {}; // (by day its cars are lit by the sun)
             if (relit && !relit->day() && course_scene_ && !course_scene_->night_lamps().empty() && !point_lights_.active()) {
@@ -285,14 +297,14 @@ void RaceScreen::start(App& app, const Replay* replay) {
             pylons_.load(app.gpu(), *course); // pylons / cones (GTRW list + slot 36 types)
             if (sun_.params().has_shadow) pylons_.set_shadow(sun_.params().shadow_rgb, sun_.params().shadow_alpha);
             wet_last_ = nullptr;
-            if (app.gpu()) wet_.load(*app.gpu(), *app.vfs(), *course, cf.section(*course, 32), db_.course_night(ce.label).get(),
+            if (app.gpu()) wet_.load(*app.gpu(), *app.vfs(), *course, cf.section(*course, 32), relit.get(),
                                       course_scene_ ? &course_scene_->night_lamps() : nullptr); // wet-road reflection
             if (point_lights_.active()) LOG_INFO("Race: %zu course lamps (point-light mode)", point_lights_.lamps().size());
             // Street / stadium lamps (slot 29, the lists picked by slot 2's visibility lists).
             std::optional<Bytes> flare = app.vfs()->read("race/flare.bin");
             lamps_.load(app.renderer(), app.gpu(), cf.section(*course, 29), cf.section(*course, 32), cf.section(*course, 2),
                         flare ? ByteSpan(*flare) : ByteSpan{});
-            if (const auto night = db_.course_night(ce.label); night && course_scene_ && !course_scene_->night_lamps().empty()) {
+            if (const auto& night = relit; night && course_scene_ && !course_scene_->night_lamps().empty()) {
                 size_t lit = 0;
                 for (const bool floods : {false, true}) {
                     std::vector<render::Vec3> at;
@@ -307,7 +319,8 @@ void RaceScreen::start(App& app, const Replay* replay) {
                 }
                 LOG_INFO("Race: night: %zu street lamps, %zu signs, %zu pictures known", lit, night->signs.size(), night->rules.size());
             }
-            car_lamps_.load(app.renderer(), app.gpu(), cf.section(*course, 32),
+            car_lamps_.load(app.renderer(), app.gpu(),
+                            change_.any() ? course::CourseFile::parse(*by_night).section(*by_night, 32) : cf.section(*course, 32),
                             flare ? ByteSpan(*flare) : ByteSpan{}); // car lamp glows
             LOG_INFO("Race: car models from %s, car lamp glows %s", car_folder_.c_str(), car_lamps_.active() ? "on" : "off");
             if (sun_.params().enabled)
@@ -1117,6 +1130,12 @@ void RaceScreen::build_player_visual(App& app, const std::string& model, ByteSpa
                                               showroom.car_span(), showroom.wheel_span(), showroom.stand_in, showroom.tyre,
                                               race::CarBuild{&shared_builds_, true,
                                                              app.generate_mod_lods() && car_detail_ != render::CarDetail::Full, per_pixel_reflections_});
+    if (const std::shared_ptr<const Bytes> lit = read_lit_car(app, model))
+        car_visual_->set_lit(std::make_unique<CarVisual>(*app.gpu(), *lit, model, car_.wheels, preset_.paint,
+                                                         wheel_file ? ByteSpan(*wheel_file) : ByteSpan{}, body_mod,
+                                                         showroom.car_span(), showroom.wheel_span(), showroom.stand_in, showroom.tyre,
+                                                         race::CarBuild{&shared_builds_, true,
+                                                                        app.generate_mod_lods() && car_detail_ != render::CarDetail::Full, per_pixel_reflections_}));
     if (brake_parts_) car_visual_->set_brake_parts(*brake_parts_);
     camera_car_.reset();
     camera2_car_.reset();
@@ -1345,10 +1364,10 @@ void RaceScreen::load_opponent_cars(App& app, const RaceField& f) {
     auto build = [&](size_t k) {
         const Opponent& o = *todo[k];
         render::DeferredUploads::Scope scope(uploads[k]);
-        std::shared_ptr<const Bytes> f, wf;
+        std::shared_ptr<const Bytes> f, wf, lit;
         try {
             std::lock_guard lock(disc);
-            f = read_car(app, o.model);
+            f = read_car(app, o.model), lit = read_lit_car(app, o.model);
             if (!o.bm.wheel.empty()) wf = read_once(app, "wheel/" + o.bm.wheel);
         } catch (...) {
             std::lock_guard lock(disc);
@@ -1370,6 +1389,12 @@ void RaceScreen::load_opponent_cars(App& app, const RaceField& f) {
                                                    race::CarBuild{&shared_builds_, false,
                                                                   app.generate_mod_lods() &&
                                                                       car_detail_ != render::CarDetail::Full, per_pixel_reflections_});
+            if (lit)
+                built[k]->set_lit(std::make_unique<CarVisual>(*app.gpu(), *lit, o.model, ws, o.paint, wf ? ByteSpan(*wf) : ByteSpan{},
+                                                              o.bm, sh.car_span(), sh.wheel_span(), in_turn(sh.stand_in), in_turn(sh.tyre),
+                                                              race::CarBuild{&shared_builds_, false,
+                                                                             app.generate_mod_lods() &&
+                                                                                 car_detail_ != render::CarDetail::Full, per_pixel_reflections_}));
         } catch (const std::exception& e) {
             LOG_WARN("Race: opponent model %s: %s", o.model.c_str(), e.what());
         } catch (...) { // (parallel_for's work must not throw)
@@ -1533,6 +1558,12 @@ std::shared_ptr<const Bytes> RaceScreen::read_car(App& app, const std::string& m
     if (car_folder_ != "cars/day/")
         if (std::shared_ptr<const Bytes> f = read_once(app, car_folder_ + model); f && !f->empty()) return f;
     return read_once(app, "cars/day/" + model);
+}
+
+std::shared_ptr<const Bytes> RaceScreen::read_lit_car(App& app, const std::string& model) const {
+    if (!turning() || car_folder_ != "cars/day/") return nullptr;
+    const std::shared_ptr<const Bytes> f = read_once(app, "cars/night/" + model);
+    return f && !f->empty() ? f : nullptr;
 }
 
 RaceScreen::ShowroomFiles RaceScreen::read_showroom(App& app, const std::string& model, const std::string& wheel) const {

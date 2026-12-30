@@ -162,6 +162,9 @@ struct Mesh {
     std::vector<Vertex> vertices;
     std::vector<u32> indices;
     std::vector<Primitive> primitives;
+    // The vertices' other colours, for a course that turns from day to night (formats/course/dusk.h): those by day, while
+    // `vertices` have the night's. Empty: the same.
+    std::vector<u32> by_day;
 };
 
 struct Texture {

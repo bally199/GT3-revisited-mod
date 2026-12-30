@@ -516,6 +516,8 @@ public:
     // Has `f` light each part again (course::apply_night), given as a mesh placed where its node first draws it. `f`
     // may cut a part finer, but not one that `morphs`, and says in `from` which vertex each of a morphing part's is.
     void relight(const std::function<void(scene::Mesh& part, bool morphs, std::vector<u32>& from)>& f);
+    // Gives the vertices `mix`'s colour of the two that relight's `f` left them (scene::Mesh::by_day and its own).
+    void mix_light(const std::function<u32(u32 by_day, u32 by_night)>& mix);
     // The same nodes as data, at the animators' start values (throws FormatError for a draw two
     // animators move, which no disc model has).
     MovingParts moving_parts() const;
@@ -526,6 +528,7 @@ private:
         std::vector<scene::Vertex> key0, key1;
         std::vector<u32> indices;                // into key0 / key1
         std::vector<scene::Primitive> primitives; // first_index into indices
+        std::vector<u32> by_day, by_night;        // (mix_light: the vertices' colours by each light)
     };
     using Key = std::vector<u32>; // the chunk and the draw state its primitives depend on
     static Key key(const Draw& d);

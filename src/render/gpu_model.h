@@ -11,6 +11,7 @@
 #include "scene/model.h"
 
 #include <memory>
+#include <span>
 #include <vector>
 
 namespace gt3r::render {
@@ -43,6 +44,8 @@ public:
     // Rewrites the vertex buffer (same layout and count as at construction, meshes in
     // order), e.g. camera-facing billboards. Returns false on a size mismatch.
     bool update_vertices(const std::vector<scene::Vertex>& all);
+    // New colours for `colors.size()` vertices from `first` on, the others as they are (a model that keeps its geometry).
+    bool update_colors(size_t first, std::span<const u32> colors);
     // Replaces textures' texels (RGBA8, the size they were uploaded with) and rebuilds their
     // mipmaps, e.g. textures recoloured by CLUT animations; a texture other models share
     // becomes this model's own first. Returns false when one is skipped (unknown index, size

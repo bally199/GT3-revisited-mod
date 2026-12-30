@@ -3,6 +3,7 @@
 // GPU-side scene of a race or a replay: the course (scenery, the licence course line, distant backdrop,
 // camera-centred sky domes) and each car (body LODs plus four separately transformed wheels).
 
+#include "formats/course/dusk.h"
 #include "formats/course/visibility.h"
 #include "formats/model/brake_model.h"
 #include "formats/model/car_model.h"
@@ -41,8 +42,15 @@ public:
     // Builds the models from a decompressed course file.
     // `sheen`: draw the road sheen passes (gtm1::Options::road_sheen).
     // `night`: a day course lit for the night (formats/course/night.h), null: as it is.
+    // `by_night`: with `night`, the file of the course this one turns into (formats/course/dusk.h), whose skies it has too;
+    // it starts by day, and set_dusk turns it.
     CourseScene(render::GpuContext& ctx, ByteSpan course_file, const std::string& name, bool sheen = true,
-                const course::NightLook* night = nullptr);
+                const course::NightLook* night = nullptr, ByteSpan by_night = {});
+    // Turns it to the light `m` (once per drawn frame, before upload_animations). It goes over the vertices a few thousand
+    // at a time and the pictures one by one, round and round, so that no frame pays for more; `all`: everything now (a run's
+    // start, a replay put somewhere else). `sun`: towards the sun, whose side of the sky has the evening's red.
+    void set_dusk(const course::DuskMix& m, const render::Vec3& sun, bool all);
+    bool turns() const { return !turning_.empty(); }
     // The night's street lamps (none by day).
     const std::vector<course::NightLamp>& night_lamps() const { return night_lamps_; }
 
@@ -141,6 +149,31 @@ private:
     float horizon_[3] = {0.62f, 0.70f, 0.80f};
     float sky_rgb_[3] = {0.35f, 0.55f, 0.85f};
     std::unique_ptr<render::GpuModel> env_scenery_, env_sky_; // slots 5 and 23
+    // A course that turns from day to night (set_dusk).
+    struct Turning { // a model whose vertices have two colours
+        render::GpuModel* model = nullptr;
+        std::vector<u32> day, night;
+    };
+    struct TurningPicture {
+        render::GpuModel* model = nullptr;
+        size_t index = 0;
+        scene::Texels day, night;
+        float at = 0; // how far it was turned last
+    };
+    struct TurningSky { // a sky dome: its own by day, the night's over it
+        render::GpuModel* model = nullptr;
+        std::vector<scene::Vertex> day;
+    };
+    void add_turning(render::GpuModel* gpu);
+    static void start_by_day(scene::Model& m, const std::vector<course::NightPicture>& pictures, Turning& t, std::vector<TurningPicture>& p);
+    std::vector<Turning> turning_;
+    std::vector<TurningPicture> turning_pictures_;
+    std::vector<TurningSky> turning_skies_;
+    std::unique_ptr<render::GpuModel> night_sky_, night_sky_low_, night_env_sky_, dusk_glow_;
+    course::DuskMix dusk_, dusk_done_; // the light now, and the one every vertex has at least
+    size_t dusk_model_ = 0, dusk_vertex_ = 0, dusk_picture_ = 0; // where the round is
+    course::DuskMix dusk_round_;                                 // the light at its start
+    int dusk_frame_ = 0;
     std::array<course::Visibility, 4> vis_; // slot 1's lists per course::SceneryView
     course::Visibility env_vis_;            // slot 5's (slot 6)
     render::ItemLights lights_;
@@ -208,6 +241,7 @@ struct CarLook {
     // view's own car), or one GT3 sets whatever the size (-1: none).
     float lod_size = 220;
     int lod = -1;
+    bool lit = false;     // ours: as CarVisual::set_lit's car, when it has one
     bool nearest = false; // ours: LOD 0 (the full-detail body, wheels and textures) at any size on screen
     bool focus = false;
     // Showroom rims ([video] showroom_wheels): blurred by turned copies and their filter mask (ours). Off: the modelled rim
@@ -253,7 +287,14 @@ public:
     // Lets go of every drawing's look (its morphs and CLUT animations, by slot): a model kept for a race's next build
     // (race/kept_models.h) starts that build as a new one would, its animations from the start, and holds only the slots
     // the new field draws it on.
-    void reset_looks() { morph_.clear(); }
+    void reset_looks() {
+        morph_.clear();
+        if (lit_) lit_->reset_looks();
+    }
+    // The same car with its lamps lit (cars/night/), drawn in its place while CarLook::lit is set: for a course that turns
+    // from day to night. Give it before set_shadow and set_brake_parts.
+    void set_lit(std::unique_ptr<CarVisual> lit) { lit_ = std::move(lit); }
+    bool has_lit() const { return lit_ != nullptr; }
     // The wet-road reflection's mirrored car (docs/dev/RACE.md "Wet-road reflection"): body and wheels only, reflected about
     // the road plane under the car (the four wheel contacts). At look.lod (GT3's: 2) or, with look.nearest, LOD 0. False when the plane is unusable.
     bool add_mirror_items(std::vector<render::DrawItem>& items, const sim::VehicleState& s,
@@ -286,6 +327,7 @@ public:
     void set_brake_parts(const BrakeParts& bin);
 
 private:
+    std::unique_ptr<CarVisual> lit_;
     // `wheel_fx`: the wheels' brake parts and spin blurs (not for the wet road's mirrored car,
     // whose wheels GT3 draws as its farthest level).
     void add_body_items(std::vector<render::DrawItem>& items, const sim::VehicleState& s, const sim::VehicleSetup& setup,

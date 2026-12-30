@@ -42,18 +42,21 @@ void start_course_ahead(const Vfs* vfs, const std::string& path, const std::stri
 }
 
 void build_course_ahead(std::shared_ptr<Vfs> vfs, render::GpuContext& gpu, const std::string& path, const std::string& label,
-                        bool sheen, std::shared_ptr<const course::NightLook> night) {
+                        bool sheen, std::shared_ptr<const course::NightLook> night, const std::string& into) {
     if (!vfs || path.empty()) return;
     const Vfs* key = vfs.get();
     // (`vfs` is kept by the thread: the disc may be closed meanwhile.)
-    start_course_ahead(key, path, label, sheen, [vfs = std::move(vfs), gpu = &gpu, path, label, sheen, night = std::move(night)] {
+    start_course_ahead(key, path, label, sheen, [vfs = std::move(vfs), gpu = &gpu, path, label, sheen, into, night = std::move(night)] {
         auto made = std::make_unique<CourseAhead>();
         try {
             std::optional<Bytes> f = vfs->read(path);
             if (!f) return made;
             made->file = std::make_shared<const Bytes>(std::move(*f));
+            if (!into.empty())
+                if (std::optional<Bytes> other = vfs->read(into)) made->into = std::make_shared<const Bytes>(std::move(*other));
             render::DeferredUploads::Scope scope(made->uploads);
-            made->scene = std::make_unique<CourseScene>(*gpu, *made->file, label, sheen, night.get());
+            made->scene = std::make_unique<CourseScene>(*gpu, *made->file, label, sheen, night.get(), made->into ? ByteSpan(*made->into) : ByteSpan{});
+            made->relit = night != nullptr;
         } catch (const std::exception& e) {
             made->scene.reset(); // (its models' uploads are skipped)
             made->uploads = {};

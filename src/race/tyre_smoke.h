@@ -50,6 +50,8 @@ public:
     // = wheels 1 / 3.
     void emit(const render::Vec3& contact, int surface_index, float intensity, float sun, bool right_side);
     void update(double dt);
+    // The light on the puffs, of that they were made for (a course that turns from day to night).
+    void set_light(const std::array<float, 3>& light) { light_ = light; }
     using View = SmokeView;
     // GT3 drops a puff when its centre depth d is not inside (near, far) or when it would be
     // more than two screen widths across (proj_x * size / d >= 2): the camera never sees a
@@ -80,6 +82,7 @@ public:
     float farthest(const render::Vec3& eye) const;
 
 private:
+    std::array<float, 3> light_{1, 1, 1};
     struct Class {
         float rgb[3] = {1, 1, 1};
         float opacity = 0, size = 0.3f, growth = 2.4f, vy = 0.9f, spin = 114, fade = 0.6f, gravity = 0, alphamix = 1;

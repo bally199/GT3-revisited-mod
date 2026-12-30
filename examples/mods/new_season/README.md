@@ -1,4 +1,4 @@
-# New Season: twenty-five new GT Mode events
+# New Season: twenty-six new GT Mode events
 
 Copy this folder into the game's `mods` folder and the events appear in GT Mode's own league pages. Everything is in
 the event files (see "Adding events" in [docs/MODDING.md](../../../docs/MODDING.md)) and the pictures are original.
@@ -27,11 +27,12 @@ the event files (see "Adding events" in [docs/MODDING.md](../../../docs/MODDING.
 | Professional | Ford v Chevy: Track | 4 (championship) | 16 |
 | Professional | Touring Car Masters | 5 (championship) | 16 |
 | Professional | Clash of the Titans | 5 (championship) | 20 |
-| Professional | 24 Minutes of Midfield | 1 (timed) | 32 |
+| Professional | 24 Minutes of Midfield | 1 (timed; through the night into the morning) | 32 |
+| Professional | Into the Night | 1 (15 laps, from day to night) | 16 |
 | Professional | Monaco in the Rain | 1 (wet) | 16 |
 | Professional | The Truly Annoying Race | 1 (200 PS limit) | 32 |
 
-The power limits need a build with the `max_power` rule; an older one leaves them out. The last race asks for a build that makes
+The turning light needs a build that knows `[change]`. The power limits need a build with the `max_power` rule; an older one leaves them out. The last race asks for a build that makes
 passing lines where a course has none (Complex String): on an older one its cars drive in one long queue.
 
 Every circuit but the test course comes in other weather and at other hours, for Quick Race and time trials too. They are
@@ -44,6 +45,10 @@ road and list of what glows after dark.
 | Special Stage Route 5 | yes | the disc's (at night) | the disc's | the disc's |
 | Special Stage Route 11 | yes | | the disc's | yes |
 | Smokey Mountain North and South, Tahiti Circuit, Tahiti Maze | the disc's | | yes | |
+
+Fifteen of them also turn from day to night as you race ("day to night" after the name: the eleven of the first row and the
+four rally tracks), over a race however long, or over twelve minutes in a time trial. "Midfield Raceway (round the clock)"
+goes on into the morning.
 
 The race tracks are lit by floodlights, the streets by their own lamps, windows and shops. The neon signs of Tokyo are drawn
 for this mod with free typefaces (Dela Gothic One, Reggae One and Potta One, SIL Open Font License); the shops on them are

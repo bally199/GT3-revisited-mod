@@ -638,10 +638,21 @@ private:
         } else if (!course_ahead_ && r->kind == GameRequest::Kind::StartRace && r->mode != "online_battle" &&
                    !r->course.empty()) {
             course_ahead_ = true;
+            // (A mod's course lit for the night, or turning into one that is.)
+            std::shared_ptr<const course::NightLook> night;
+            std::string into;
+            if (game::GtModeSession* s = game::gt_mode_session()) {
+                const data::CarDatabase& db = s->gt().db();
+                if (const course::CourseChange change = db.course_change(r->course); change.any()) {
+                    night = db.course_night(change.into);
+                    if (app.vfs()) into = course_file_path(*app.vfs(), change.into);
+                } else
+                    night = db.course_night(r->course);
+            }
             if (app.vfs() && app.gpu())
                 race::build_course_ahead(app.vfs()->weak_from_this().lock(), *app.gpu(),
                                          course_file_path(*app.vfs(), r->course), r->course,
-                                         true /* RaceScreen's preset_.sheen default */);
+                                         true /* RaceScreen's preset_.sheen default */, std::move(night), into);
         }
         for (const std::string& s : flow_->take_sounds()) sounds_.play(app.audio().voices(), s);
         for (std::string& m : flow_->take_log()) messages_.push_back({std::move(m), 240});

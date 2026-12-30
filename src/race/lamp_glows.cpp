@@ -240,7 +240,7 @@ const Flare::Mesh& Flare::disc_mesh() {
 
 void LampGlows::load(SDL_Renderer* r, render::GpuContext* gpu, ByteSpan g, ByteSpan env, ByteSpan vls0, ByteSpan flare) {
     lists_.clear();
-    night_.clear();
+    night_.clear(), night_level_ = 1;
     count_ = 0;
     if (env.size() < 0xE60 || std::memcmp(env.data(), "Env0", 4) != 0 || !(rd32(env, 0x10) & 0x200000)) return;
     for (int i = 0; i < 8; ++i) {
@@ -311,7 +311,7 @@ void LampGlows::add_night(SDL_Renderer* r, render::GpuContext* gpu, ByteSpan fla
 void LampGlows::collect_world_lamps(std::vector<WorldLamp>& out) const {
     out.clear();
     out.reserve(count_);
-    for (const Lamp& l : night_) out.push_back({l.pos, types_[size_t(l.type)].rgb, types_[size_t(l.type)].intensity, types_[size_t(l.type)].max_dist});
+    for (const Lamp& l : night_) out.push_back({l.pos, types_[size_t(l.type)].rgb, types_[size_t(l.type)].intensity * night_level_, types_[size_t(l.type)].max_dist});
     for (const std::vector<Lamp>& list : lists_) {
         for (const Lamp& l : list) {
             const LampType& ty = types_[size_t(l.type) & 7u];
@@ -378,7 +378,7 @@ void LampGlows::add(render::ScreenBatch& b, const SDL_FRect& rect, const render:
     } else {
         for (const std::vector<Lamp>& list : lists_) visit(list);
     }
-    visit(night_);
+    if (night_level_ > 0) visit(night_);
 
     // The rays to them all first, on every core that helps (a night course has a hundred lamps in view:
     // on one core of a console this was most of the frame).
@@ -401,6 +401,7 @@ void LampGlows::add(render::ScreenBatch& b, const SDL_FRect& rect, const render:
         const float z = -k.v.z;
         const float D = k.D;
         float att = 1.0f / (ty.att_q * z * z + ty.att_l * z + ty.att_c);
+        if (l.type >= 8) att *= night_level_;
         if (ty.blink > 0) att *= 0.5f + 0.5f * float(std::sin(2 * 3.14159265 * (time_ / ty.blink + l.phase)));
         const float zp = z - 0.5f; // pulled 0.5 m towards the camera along the view ray
         if (k.star) {

@@ -360,6 +360,8 @@ private:
     void seed_vehicle_condition(const sim::EngineCondition& c, bool live);
     sim::EngineCondition live_condition() const;
     std::shared_ptr<const Bytes> read_car(App& app, const std::string& model) const;
+    // On a course that turns from day to night: the car's own file with its lamps lit (null: none, or no such course).
+    std::shared_ptr<const Bytes> read_lit_car(App& app, const std::string& model) const;
     // [video] showroom_wheels: the model's menu/cars file and a fitted wheel's
     // menu/wheel/<label> (CarVisual's showroom_car, showroom_wheel); none when off. `stand_in`: the
     // menus' rim, read only for a race rim with nothing to draw, whatever the setting
@@ -528,7 +530,7 @@ private:
         std::vector<race::CarOccluder> bodies;
     };
     GlowCars glow_cars(bool player, bool second, int hidden_opponent) const;
-    bool has_glows() const { return lamps_.count() > 0 || car_lamps_.active(); }
+    bool has_glows() const { return lamps_.count() > 0 || car_lamps_on(); }
     // Whether a view needs its cars for the ray tests: the glows', the sun's.
     bool needs_glow_cars() const { return has_glows() || sun_.params().enabled; }
     // The ray tests' histories (OcclusionHistory): the flat views' (player 1, player 2) and the VR eyes'.
@@ -1606,6 +1608,19 @@ private:
     bool end_recorded_ = false; // the run's end is a recent event (base/flight_recorder.h) once
     int finish_position_ = 0;
     std::unique_ptr<CourseScene> course_scene_;
+    // A course that turns from day to night while it is raced (a mod course's [change], formats/course/dusk.h): the light of
+    // both ends, how far it is, and what of the night is on.
+    course::CourseChange change_;
+    SunParams change_day_, change_night_;
+    course::DuskMix dusk_;
+    float dusk_t_ = -1; // 0 day .. 1 night; below 0: not set yet
+    bool turning() const { return change_.any(); }
+    float dusk_target() const;
+    void turn_course();
+    // The cars' lamps lit: at night, and on a course that turns once it is dusk (a race's cars one after the other).
+    bool car_lamps_on() const { return car_lamps_.active() && (!turning() || dusk_.night > 0.12f); }
+    bool headlamps_on(size_t slot) const { return !turning() || dusk_.night > 0.10f + 0.045f * float((slot * 7) % 11); }
+    const SunParams& lamp_env() const { return turning() ? change_night_ : sun_.params(); }
     // The course's animations (CourseScene: CLUT animations and moving nodes; the wet road's and
     // the billboards' CLUT animations): restarted with every run, advanced by the race steps,
     // uploaded once per drawn frame.
@@ -1620,6 +1635,7 @@ private:
         billboards_.clut_animations().animate(seconds);
     }
     void upload_course_animations() {
+        turn_course();
 #if GT3R_UWP || GT3R_SWITCH || GT3R_CONSOLE_PATHS // (the last: -DGT3R_CONSOLE_PATHS=1 in CXXFLAGS tries it on a PC)
         if (!photo_ && !export_) { // (a photo's and a video's renders each show their own moment whole)
             perf_parts_.signs += course_scene_ ? course_scene_->upload_animations(1.5) : 0;

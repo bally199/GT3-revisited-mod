@@ -42,7 +42,7 @@ scene::Model SunDisc::build(const SunParams& p) {
 }
 
 void SunDisc::load(render::GpuContext& ctx, const SunParams& p) {
-    gpu_.reset();
+    gpu_.reset(), gain_ = 1;
     scene::Model m = build(p);
     if (m.meshes.empty()) return;
     dir_ = p.direction();
@@ -69,8 +69,9 @@ render::Mat4 SunDisc::transform(const render::Vec3& eye, const render::Vec3& sun
 
 void SunDisc::add_items(std::vector<render::DrawItem>& items, const render::Vec3& eye, const render::Vec3& right,
                         const render::Vec3& up) const {
-    if (!gpu_) return;
+    if (!active()) return;
     render::DrawItem it{gpu_.get(), transform(eye, dir_, size_, right, up), 0};
+    it.tint = gain_;
     it.background = true; // after the sky dome (the item before it), before everything else
     items.push_back(it);
     items.push_back(it); // the second half of As / 128

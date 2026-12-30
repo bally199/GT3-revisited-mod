@@ -105,6 +105,8 @@ public:
     void add_night(SDL_Renderer* r, render::GpuContext* gpu, ByteSpan flare, const std::vector<render::Vec3>& at,
                    const std::array<float, 3>& rgb, bool floods = false);
     size_t count() const { return count_; }
+    // How bright add_night's are, 0 (off) .. 1 (a course that turns from day to night).
+    void set_night_level(float level) { night_level_ = level; }
     void tick(double seconds) { time_ += seconds; }
     // Every course lamp whose type has a positive intensity: its position, color, intensity and range (the
     // lights of CinemaOptions' tier3).
@@ -137,6 +139,7 @@ public:
 private:
     std::vector<std::vector<Lamp>> lists_; // GTFX lists, one per slot 1 node
     size_t count_ = 0;
+    float night_level_ = 1;
     std::vector<Lamp> night_;                // add_night's
     std::array<LampType, 10> types_{};     // the course's eight, the night lamps' and floodlights'
     course::Visibility vis_;

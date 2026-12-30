@@ -157,7 +157,7 @@ scene::Model build_course_model(ByteSpan data, const CourseModelOptions& opt, co
         std::vector<NightLamp> lamps;
         if (opt.lamps_known) lamps = *opt.lamps_known;
         else if (opt.scenery) lamps = night_lamps(model, *opt.night, animated);
-        apply_night(model, *opt.night, lamps, animated, opt.scenery);
+        apply_night(model, *opt.night, lamps, animated, opt.scenery, opt.night_pictures);
         if (opt.night_lamps) *opt.night_lamps = std::move(lamps);
     }
     if (opt.sky_object) add(kSlotSkyObject, "sky_object");

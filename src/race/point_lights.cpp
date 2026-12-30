@@ -19,7 +19,7 @@ float rdf(ByteSpan d, size_t o) {
 
 void CoursePointLights::load(ByteSpan g) {
     active_ = near_ = false;
-    night_ambient_ = {};
+    night_ambient_ = {}, level_ = 1;
     lamps_.clear();
     if (g.size() < 0x60 || std::memcmp(g.data(), "GTRW", 4) != 0) return;
     active_ = g[0x21] == 1;
@@ -80,6 +80,7 @@ std::vector<SelectedLamp> CoursePointLights::candidates(const SunParams& env, co
                 else s.w = 0;
             }
         }
+        s.w *= level_;
         out.push_back(s);
     }
     std::stable_sort(out.begin(), out.end(), [](const SelectedLamp& a, const SelectedLamp& b) { return a.w > b.w; });

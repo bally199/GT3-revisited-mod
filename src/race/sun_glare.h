@@ -11,6 +11,7 @@
 // falloff towards the screen centre.
 
 #include "base/bytes.h"
+#include "formats/course/dusk.h"
 #include "race/occlusion_history.h"
 #include "render/math3d.h"
 #include "render/screen_batch.h"
@@ -135,6 +136,9 @@ struct SunParams {
                      const std::function<bool(const render::Vec3&, const render::Vec3&)>& blocked,
                      OcclusionHistory* hist = nullptr) const;
     static SunParams from_env0(ByteSpan env0);
+    // The light of a course on its way from this one's into `night`'s (formats/course/dusk.h); the lamps on the road are
+    // not in it.
+    SunParams turned(const SunParams& night, const course::DuskMix& m) const;
 };
 
 class SunGlare {
@@ -143,6 +147,7 @@ public:
     // course's slot 32.
     void load(const Vfs& vfs, SDL_Renderer* r, render::GpuContext* gpu, ByteSpan env0);
     const SunParams& params() const { return p_; }
+    void set_params(const SunParams& p) { p_ = p; } // (a course that turns from day to night)
     // Adds the glare over `rect` (the view's rectangle) for a camera (view, frustum) to `b`, which
     // the view draws before its grade (presentation §L6); `visibility` 0..1.
     void add(render::ScreenBatch& b, const SDL_FRect& rect, const render::Mat4& view, const render::Frustum& fr,

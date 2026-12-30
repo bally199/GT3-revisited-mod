@@ -42,6 +42,7 @@ struct CourseModelOptions {
     // Ours: the scenery, the backdrop and the reflections' scenery lit for the night (formats/course/night.h).
     const NightLook* night = nullptr;
     std::vector<NightLamp>* night_lamps = nullptr; // receives its street lamps (with `scenery`)
+    std::vector<struct NightPicture>* night_pictures = nullptr; // (a course that turns: apply_night's `pictures`)
     const std::vector<NightLamp>* lamps_known = nullptr; // those found before, for the models that have none themselves
 };
 

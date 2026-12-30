@@ -29,7 +29,9 @@ public:
     // passes (Cs As + Cd, As up to 1): SunDisc::add_items adds the item twice.
     static scene::Model build(const SunParams& p);
     void load(render::GpuContext& ctx, const SunParams& p);
-    bool active() const { return gpu_ != nullptr; }
+    bool active() const { return gpu_ != nullptr && gain_ > 0; }
+    // Moves it and dims it (a course that turns from day to night).
+    void set_sun(const render::Vec3& dir, float gain) { dir_ = dir, gain_ = gain; }
     // Background items for a camera at `eye` with these right / up axes (world): the disc at
     // eye + 10 x the sun direction, in the camera's screen plane.
     void add_items(std::vector<render::DrawItem>& items, const render::Vec3& eye, const render::Vec3& right,
@@ -41,7 +43,7 @@ public:
 private:
     std::unique_ptr<render::GpuModel> gpu_;
     render::Vec3 dir_{0, 1, 0};
-    float size_ = 0;
+    float size_ = 0, gain_ = 1;
 };
 
 } // namespace gt3r::race

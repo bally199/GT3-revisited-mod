@@ -464,6 +464,15 @@ bool GpuModel::update_vertices(const std::vector<scene::Vertex>& all) {
     return stage(&u, 1);
 }
 
+bool GpuModel::update_colors(size_t first, std::span<const u32> colors) {
+    if (!vertices_ || !keep_ || geometry_.vertices.size() != vertex_count_ || first + colors.size() > vertex_count_) return false;
+    if (colors.empty()) return true;
+    for (size_t i = 0; i < colors.size(); ++i) geometry_.vertices[first + i].color = colors[i];
+    Upload u{vertices_, geometry_.vertices.data() + first, u32(colors.size() * sizeof(scene::Vertex))};
+    u.offset = u32(first * sizeof(scene::Vertex)), u.part = true;
+    return stage(&u, 1);
+}
+
 bool GpuModel::texture_drawn(size_t index, u32 frames) const {
     if (index >= textures().size()) return false;
     const u64 at = textures()[index].drawn;

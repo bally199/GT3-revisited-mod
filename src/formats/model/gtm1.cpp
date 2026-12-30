@@ -2424,8 +2424,22 @@ void AnimatedNodes::relight(const std::function<void(scene::Mesh&, bool, std::ve
             p.key0 = std::move(key0), p.key1 = std::move(key1);
         } else
             p.key0 = p.key1 = std::move(mesh.vertices);
+        p.by_night.clear(), p.by_day.clear();
+        if (mesh.by_day.size() == p.key0.size()) {
+            p.by_day = std::move(mesh.by_day);
+            for (const scene::Vertex& v : p.key0) p.by_night.push_back(v.color);
+        }
         p.indices = std::move(mesh.indices), p.primitives = std::move(mesh.primitives);
     }
+}
+
+void AnimatedNodes::mix_light(const std::function<u32(u32 by_day, u32 by_night)>& mix) {
+    for (auto& [k, p] : parts_)
+        for (size_t i = 0; i < p.by_day.size(); ++i) {
+            const u32 c = mix(p.by_day[i], p.by_night[i]);
+            p.key0[i].color = c;
+            if (i < p.key1.size()) p.key1[i].color = c;
+        }
 }
 
 void AnimatedNodes::rebase_textures(int base) {
