@@ -209,15 +209,9 @@ void ResultsOverlay::draw(SDL_Renderer* r, text::GameFonts& fonts, const std::ve
     const menu::Element* seiko = find(page, "z9_seiko");
     if (!title || !bar) return;
     Frame f{dst};
-    // The rows shown (GT3's races have 6 cars, room for kShownRows): a bigger field's first kShownRows - 1 and the player's
-    // row, each with its own place.
-    std::vector<size_t> shown;
-    for (size_t i = 0; i < rows.size() && shown.size() < kShownRows; ++i) shown.push_back(i);
-    if (rows.size() > kShownRows) {
-        const auto mine = std::find_if(rows.begin(), rows.end(), [](const ResultRow& w) { return w.player; });
-        if (mine != rows.end() && size_t(mine - rows.begin()) >= kShownRows) shown.back() = size_t(mine - rows.begin());
-    }
-    size_t n = shown.size();
+    // The rows shown (GT3's races have 6 cars, room for kShownRows). A bigger field rolls over the bars in two columns.
+    const size_t n = std::min(rows.size(), kShownRows);
+    const bool columns = rows.size() > kShownRows;
     // Bars: title (52 high) at y 44, then the rows and the term bar unroll downwards: each
     // bar's centre approaches (hPrev + hOwn) / 2 below the previous one by 0.19 per frame.
     // Without per-frame state we evaluate the closed form of that approach.
@@ -266,9 +260,46 @@ void ResultsOverlay::draw(SDL_Renderer* r, text::GameFonts& fonts, const std::ve
     renderer_->draw_elements(list, menu::RenderOptions{false, false, true, true}, dst);
     // Row texts (game fonts): rank, car name (t_car_name x 132 + the 12-unit text inset),
     // time (t_time right edge 612 - 12; the reference capture).
+    if (columns) {
+        // Rolling once the bars are all there: up to the last place in the panel's time, however big the field.
+        BoardScroll roll;
+        roll.hold = 2.0;
+        const int most = 2 * int(kShownRows), turns = std::max(1, int(rows.size()) - most);
+        const double since = t - 1.0 - 0.12 * double(n), pace = std::min(0.7, 6.5 / turns);
+        if (since > roll.hold) roll.at = std::clamp((since - roll.hold) / pace, 0.0, double(std::max(0, int(rows.size()) - most)));
+        const float pitch = n > 1 && row_alpha[1] > 0 ? row_top[1] - row_top[0] : bar->h;
+        const SDL_Rect clip{int(dst.x), int(std::floor(f.y(row_top[0] + 1))), int(std::ceil(dst.w)), int(std::ceil(pitch * float(n) * f.sy()))};
+        SDL_Rect before{};
+        const bool clipped = SDL_RenderClipEnabled(r);
+        if (clipped) SDL_GetRenderClipRect(r, &before);
+        SDL_SetRenderClipRect(r, &clip);
+        const auto fitted = [&](const std::string& what, float room, float full, float least) {
+            text::TextStyle st;
+            text::GameFont* g = fonts.resolve("sw_16#1", st);
+            const float w = g ? g->measure_game(what, st).x : 0;
+            return w > 0 ? std::clamp(room / w, least, full) : full;
+        };
+        for (size_t k = 0; k < rows.size(); ++k)
+            for (int column = 0; column < 2; ++column) {
+                const float at = float(double(k) - roll.at) - float(column) * float(n);
+                if (at <= -1 || at >= float(n)) continue;
+                const float alpha = row_alpha[size_t(std::clamp(int(std::lround(at)), 0, int(n) - 1))] * view.alpha;
+                if (alpha <= 0) continue;
+                const u8 a = u8(255 * alpha);
+                const SDL_Color others{0xCC, 0xCC, 0xCC, a}, mine{0xFF, 0xC8, 0x00, a}, c = rows[k].player ? mine : others;
+                const float x = column ? 322.0f : 22.0f, y = row_top[0] + 18 + at * pitch;
+                text(r, fonts, f, x + 16, y, std::to_string(k + 1), "rank#1", 0.42f, 0.44f, rows[k].player ? mine : others, text::HAlign::Center,
+                     text::VAlign::Middle);
+                const float time_k = fitted(rows[k].time, 84, 0.66f, 0.4f), name_k = fitted(rows[k].name, 164, 0.72f, 0.4f);
+                text(r, fonts, f, x + 36, y, rows[k].name, "sw_16#1", name_k, 0.86f, c, text::HAlign::Left, text::VAlign::Middle, kGameText);
+                text(r, fonts, f, x + 288, y, rows[k].time, "sw_16#1", time_k, 0.86f, c, text::HAlign::Right, text::VAlign::Middle);
+            }
+        SDL_SetRenderClipRect(r, clipped ? &before : nullptr);
+        return;
+    }
     for (size_t i = 0; i < n; ++i) {
         if (row_alpha[i] * view.alpha <= 0) continue;
-        const size_t k = shown[i];
+        const size_t k = i;
         u8 a = u8(255 * row_alpha[i] * view.alpha);
         SDL_Color others{0xCC, 0xCC, 0xCC, a}, mine{0xFF, 0xC8, 0x00, a};
         SDL_Color c = rows[k].player ? mine : others;
@@ -607,10 +638,42 @@ QuickMenu::Choice QuickMenu::exit_choice(const std::string& page_name) const {
     return {"exit", page_name, "qm_exit"};
 }
 
+void BoardScroll::step(double dt, int places, int shown, int hand, double pace) {
+    const double last = std::max(0, places - shown);
+    if (last <= 0) {
+        at = 0;
+        return;
+    }
+    if (hand) {
+        at = std::clamp(at + hand * dt * 9.0, 0.0, last);
+        hold = 4, back = false;
+        return;
+    }
+    // Let go of between two places: on to the nearest.
+    const double whole = std::round(at);
+    if (hold > 0) {
+        at += (whole - at) * std::min(1.0, dt * 12);
+        hold -= dt;
+        return;
+    }
+    if (back) {
+        at = std::max(0.0, at - dt * std::max(6.0, last * 1.6));
+        if (at <= 0) back = false, hold = 2.5;
+    } else {
+        at = std::min(last, at + dt / pace);
+        if (at >= last) back = true, hold = 3.5;
+    }
+}
+
 QuickMenu::Choice QuickMenu::tick(u16 held) {
     Choice out;
     if (!ctl_) return out;
     ignore_ &= held; // a key held from before the menu opened counts once released
+    {
+        const u16 keys = held & ~ignore_;
+        const int hand = !on_root() ? 0 : (keys & menu::flow::key_bit(menu::flow::MenuKey::Down) ? 1 : 0) - (keys & menu::flow::key_bit(menu::flow::MenuKey::Up) ? 1 : 0);
+        board_.step(1 / 60.0, int(rows_.size()), 2 * kQuickMenuRows, hand);
+    }
     ctl_->tick(menu::flow::MenuKeys(held & ~ignore_));
     for (std::string& s : ctl_->take_sounds()) sounds_.push_back(std::move(s));
     for (const menu::flow::MenuEvent& e : ctl_->take_events()) {
@@ -769,14 +832,100 @@ void practice_list_times(std::vector<ResultRow>& rows, std::span<const u32> best
     }
 }
 
+bool QuickMenu::full_board(std::vector<menu::ElementDraw>& list) {
+    if (rows_.size() <= size_t(kQuickMenuRows) || !fonts_) return false;
+    const auto numbered = [](const std::string& n, const char* prefix) {
+        const size_t len = std::strlen(prefix);
+        return n.size() > len && n.compare(0, len, prefix) == 0 && std::isdigit(static_cast<unsigned char>(n[len]));
+    };
+    // The layout's rows: the places' tiles ("no1" .. "no6"), the bars behind the names and times, and their texts.
+    const menu::ElementDraw *tile = nullptr, *under = nullptr, *name = nullptr;
+    size_t first = list.size();
+    float left = 1e9f, right = -1e9f, top = -1e9f, bottom = 1e9f, second = 0;
+    std::vector<bool> row(list.size(), false);
+    for (size_t i = 0; i < list.size(); ++i) {
+        const menu::ElementDraw& d = list[i];
+        if (!d.element || d.kind != menu::ElementDraw::Kind::Element) continue;
+        const menu::Element& e = *d.element;
+        int at = -1;
+        const bool is_tile = numbered(e.name, "no") && (e.type & menu::Element::kText) && !(e.type & menu::Element::kImage);
+        const bool is_text = quick_menu_column(e, at) != QmColumn::None;
+        const bool is_bar = !is_text && (numbered(e.name, "rank") || numbered(e.name, "qm_pt") || numbered(e.name, "qm_grid")) && !(e.type & menu::Element::kText);
+        if (!is_tile && !is_text && !is_bar) continue;
+        row[i] = true, first = std::min(first, i);
+        left = std::min(left, e.x), right = std::max(right, e.x + e.w), top = std::max(top, e.y + e.h), bottom = std::min(bottom, e.y);
+        if (is_tile && e.name == "no1") tile = &d;
+        if (is_tile && e.name == "no2") second = e.y;
+        if (is_bar && !under) under = &d;
+        if (is_text && !name) name = &d;
+    }
+    if (!tile || !under || !name || !name->element->text || second <= 0) return false;
+    const menu::ElementDraw tile_d = *tile, under_d = *under, name_d = *name;
+    const float pitch = tile_d.element->y - second, high = tile_d.element->h, gap = 10, wide = (right - left - gap) / 2;
+    const bool points = std::any_of(rows_.begin(), rows_.end(), [](const ResultRow& r) { return !r.points.empty(); });
+    // (No times yet: the names have their room.)
+    const bool times = !points && std::any_of(rows_.begin(), rows_.end(), [](const ResultRow& r) { return !r.time.empty() && r.time != kNoTimeText; });
+    const float figures = points ? 46.0f : times ? 78.0f : 0.0f;
+    std::vector<menu::ElementDraw> board;
+    board_cells_.clear();
+    const auto cell = [&](const menu::ElementDraw& like, float x, float y, float w, std::optional<std::string> text, const char* font, int align, bool mine) {
+        menu::Element e = *like.element;
+        e.widget_class.reset();
+        e.name = "board", e.x = x, e.y = y, e.w = w, e.h = high;
+        if (e.text && font) e.text->font = font;
+        if (e.text && align >= 0) e.text->align = u16(align);
+        board_cells_.push_back(std::move(e));
+        menu::ElementDraw d = like;
+        d.element = &board_cells_.back();
+        d.widget = false, d.overlay = false;
+        d.has_clip = true, d.clip = {left - 2, bottom - 1, right - left + 4, top - bottom + 2};
+        if (text) d.text = std::make_shared<const std::string>(std::move(*text));
+        if (mine) d.has_text_color = true, d.text_color = {1.0f, 116.0f / 255.0f, 0.0f, 1.0f};
+        board.push_back(d);
+    };
+    // A font size that fits the text in `room`.
+    const auto fitted = [&](const std::string& text, float room, float most) {
+        text::TextStyle st;
+        text::GameFont* g = fonts_->resolve("sw_16#1", st);
+        const float w = g ? g->measure_game(text, st).x : 0;
+        const float k = w > 0 ? std::min(most, room / w) : most;
+        return "sw_16#1*" + std::to_string(int(100 * k)) + ",86";
+    };
+    for (size_t i = 0; i < rows_.size(); ++i) {
+        const ResultRow& r = rows_[i];
+        for (int column = 0; column < 2; ++column) {
+            const float at = float(double(i) - board_.at) - float(column * kQuickMenuRows);
+            if (at <= -1 || at >= kQuickMenuRows) continue;
+            const float x = left + float(column) * (wide + gap), y = tile_d.element->y - at * pitch;
+            const float name_x = x + 27, name_w = wide - 27 - figures;
+            cell(under_d, name_x, y, wide - 27, std::nullopt, nullptr, -1, false);
+            cell(tile_d, x, y, 24, std::to_string(i + 1), "sw_16#1*86,92", -1, false);
+            cell(name_d, name_x, y, name_w, r.name, fitted(r.name, name_w - 20, 0.78f).c_str(), 3, r.player);
+            if (figures > 0) {
+                const std::string& t = points ? r.points : r.time;
+                cell(name_d, name_x + name_w, y, figures, t, fitted(t, figures - 12, 0.7f).c_str(), 5, r.player);
+            }
+        }
+    }
+    std::vector<menu::ElementDraw> out;
+    out.reserve(list.size() + board.size());
+    for (size_t i = 0; i < list.size(); ++i) {
+        if (i == first) out.insert(out.end(), board.begin(), board.end());
+        if (!row[i]) out.push_back(list[i]);
+    }
+    list = std::move(out);
+    return true;
+}
+
 void QuickMenu::draw(SDL_Renderer*, const SDL_FRect& dst) {
     if (!ctl_ || !renderer_) return;
     std::vector<menu::ElementDraw> list = ctl_->draw_list();
+    const bool board = full_board(list);
     // Code-filled widgets: named texts, class texts, then the list (quick_menu_column).
     // The layouts list six rows with their places ("no1" .. "no6"), GT3's whole field. In a bigger one the sixth is the player's
-    // when they are further down, with their place.
+    // when they are further down, with their place (a layout full_board does not know).
     size_t last = size_t(kQuickMenuRows) - 1;
-    if (rows_.size() > size_t(kQuickMenuRows)) {
+    if (!board && rows_.size() > size_t(kQuickMenuRows)) {
         const auto mine = std::find_if(rows_.begin(), rows_.end(), [](const ResultRow& w) { return w.player; });
         const bool placed = std::any_of(list.begin(), list.end(), [](const menu::ElementDraw& d) {
             return d.element && d.element->name == "no6" && (d.element->type & menu::Element::kText);

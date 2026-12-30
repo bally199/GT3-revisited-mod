@@ -34,6 +34,7 @@
 #include <SDL3/SDL_render.h>
 
 #include <algorithm>
+#include <deque>
 #include <map>
 #include <memory>
 #include <optional>
@@ -140,7 +141,7 @@ public:
               std::vector<SDL_FRect>* icons = nullptr) {
         draw(r, fonts, rows, ResultPanelView{ResultPage::Results, t}, dst, icons);
     }
-    // The most rows the panel shows (a bigger field than GT3's: the first 7 and the player's, draw()).
+    // The most rows the panel has. A bigger field than that is shown in two columns of them that roll (BoardScroll).
     static constexpr size_t kShownRows = 8;
     // The window is fully shown (its last bar's fade done; fn_001B1DF0's ready time) at this clock.
     static double fully_shown_time(size_t rows, double delay = ResultPanelFlow::kResultsDelay) {
@@ -357,6 +358,17 @@ std::vector<int> practice_grid(std::span<const u32> best);
 // entries keep no time.
 void practice_list_times(std::vector<ResultRow>& rows, std::span<const u32> best);
 
+// Ours: the lists of a field bigger than the layouts' six places. They show every car in two columns, the second going on
+// where the first ends, and roll through the field by themselves: a while at the top, a place at a time to the last car, a
+// while there and back up. Up and down on the pad roll it by hand, and it waits a little before it goes on alone.
+struct BoardScroll {
+    double at = 0;     // the first place shown (0-based), in between while it rolls
+    double hold = 2.5; // seconds until it goes on by itself
+    bool back = false; // on its way up
+    // `places`: cars in all, `shown`: places the two columns have, `hand`: -1 up, 1 down, 0 none, `pace`: seconds a place.
+    void step(double dt, int places, int shown, int hand, double pace = 0.9);
+};
+
 // The race quick menus run on the same page manager as every other menu
 // (menu::flow::MenuController over menu/<set>.mbl + menu/<LANG>/<set>1.pmb):
 // the icons in a horizontal row in the "menu" window (4 px apart, centred when
@@ -376,7 +388,7 @@ public:
               const std::string& lang = "US");
     bool loaded() const { return ctl_ != nullptr; }
     // The list (quick_menu_column): row i = list entry i, the player's row in orange.
-    void set_rows(std::vector<ResultRow> rows) { rows_ = std::move(rows); }
+    void set_rows(std::vector<ResultRow> rows) { rows_ = std::move(rows), board_ = {}; }
     // Code-filled text widgets by name (e.g. qm_license_name, qm_license_time_gold).
     void set_text(const std::string& widget, std::string text) { texts_[widget] = std::move(text); }
     // Code-filled text widgets by their game-code class (e.g. qm_rank_name1, qm_rank_time1:
@@ -428,6 +440,10 @@ public:
 
 private:
     void reopen_root(const std::string& focus_item);
+    // The list of a field bigger than the layout's places, in the draw list in the layout's rows' place (BoardScroll).
+    bool full_board(std::vector<menu::ElementDraw>& list);
+    BoardScroll board_;
+    std::deque<menu::Element> board_cells_; // its elements, made for each frame
     Choice exit_choice(const std::string& page_name) const;
 
     std::unique_ptr<menu::flow::MenuSet> set_;

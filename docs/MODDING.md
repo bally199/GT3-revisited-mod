@@ -1712,7 +1712,8 @@ opponents = r34_gtr_v_99   ; a lineup of its own (single races only)
 - Up to 10 races, `[race1]` to `[race10]`, and up to 31 opponents per race (32
   cars with yours; a pool holds up to 32 cars). The original's races have 6 cars;
   a bigger field lines up behind the course's own grid, two by two along its
-  racing line. Places past 6th win no prize money, and no championship points
+  racing line. The grid and result boards show the whole field in two columns that roll
+  through it (up and down on the pad move them by hand). Places past 6th win no prize money, and no championship points
   unless the event's `points` give them some.
 - A pool entry is a car label (`gt3tool car`, or the creator's car page; mod
   cars work too), a car variant of the disc (an opponent as its races field it,

@@ -86,6 +86,36 @@ PauseMenu::Result press(PauseMenu& m, menu::flow::MenuKey k) {
 
 } // namespace
 
+// A big field's list: it rolls to its last place by itself, waits, and comes back; a field that fits stands still.
+TEST(race_board_scroll) {
+    BoardScroll b;
+    for (int i = 0; i < 600; ++i) b.step(1 / 60.0, 12, 12, 0);
+    CHECK(b.at == 0);
+    b = {};
+    for (int i = 0; i < 140; ++i) b.step(1 / 60.0, 32, 12, 0);
+    CHECK(b.at == 0);
+    double most = 0, before = 0;
+    bool smooth = true;
+    int top_again = 0;
+    for (int i = 0; i < 60 * 40; ++i) {
+        b.step(1 / 60.0, 32, 12, 0);
+        smooth = smooth && std::fabs(b.at - before) < 0.8;
+        before = b.at, most = std::max(most, b.at);
+        if (most == 20 && b.at == 0) ++top_again;
+    }
+    CHECK(most == 20 && smooth && top_again > 0);
+    // By hand: down at once, never past the end, and left alone it settles on a place and waits.
+    b = {};
+    for (int i = 0; i < 20; ++i) b.step(1 / 60.0, 32, 12, 1);
+    CHECK(b.at > 2.5 && b.at < 3.5);
+    for (int i = 0; i < 120; ++i) b.step(1 / 60.0, 32, 12, 0);
+    CHECK(std::fabs(b.at - 3) < 0.01);
+    for (int i = 0; i < 600; ++i) b.step(1 / 60.0, 32, 12, 1);
+    CHECK(b.at == 20);
+    for (int i = 0; i < 600; ++i) b.step(1 / 60.0, 32, 12, -1);
+    CHECK(b.at == 0);
+}
+
 TEST(race_record_rank) {
     // Empty or short tables: the first empty place.
     CHECK(record_rank({}, 61.0) == 0);
