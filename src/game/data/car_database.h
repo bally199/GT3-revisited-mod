@@ -537,6 +537,7 @@ private:
     Language language_ = Language::US;
     std::map<u16, std::string> maker_countries_;
     void decode();
+    std::map<std::string, u64> course_files_; // while a load runs: the course files there are, with their sizes (Vfs::kCourseFilesList)
     void us_medal_times(const Reader& read); // a PAL disc: the US database's medal times
     PartInfo part_info(ByteSpan r, bool tire = false, size_t price_at = 0) const;
     std::string pu(ByteSpan r, size_t off) const { return unistr_.at(rd16(r, off)); }

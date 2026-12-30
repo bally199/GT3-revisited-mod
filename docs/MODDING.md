@@ -1346,6 +1346,8 @@ reflection mirrors that course's scenery.
   triangle the road materials that have a wet kind (tarmac, curbs, materials 7 and 9) take its
   grip (the tires' wet surfaces), and the tire smoke and sounds are the wet ones; and the race fits every car with wet tires (the course's category,
   as the wet Route 5's). `surface = dirt` with `road = wet` is refused.
+  A course without a mirrored scenery of its own gets one made as it loads, drawn as rough wet
+  tarmac shows it: drawn out up and down, strongest seen along the road and where water stands.
 - `like = <course>` takes that course's road reflection settings (its environment's reflection
   pass: blend, blur, fog, mirrored cars and lamp streaks). The reflection itself needs its
   models: a base that has them (the Route 5 and Route 11 families), or the `road_reflection` part.
@@ -1423,7 +1425,8 @@ A course's INI file can light a day course for the night, or a night course for 
 course file stays as it is: the game lights its models again as it loads them, so a frame costs
 what the course's own does. New Season's `n_akasaka` (Tokyo R246 on a wet night), `d_route5`
 and `d_route11` (Special Stage Routes 5 and 11 by day) are made this way, and so are Trial Mountain,
-Grand Valley, Deep Forest, Apricot Hill and the Côte d'Azur under floodlights (`n_trialmt` ...).
+Grand Valley and the other race tracks under floodlights (`n_trialmt` ...), the streets of Rome,
+Seattle and the Côte d'Azur by their lamps, and the rally roads by headlamp.
 
 ```ini
 [parts]

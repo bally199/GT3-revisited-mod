@@ -19,6 +19,7 @@
 #include <cmath>
 #include <filesystem>
 #include <mutex>
+#include <set>
 #include <unordered_set>
 
 namespace gt3r::data {
@@ -245,6 +246,13 @@ bool CarDatabase::load(const Reader& read, std::optional<std::string> suffix_opt
         // Mod cars (game/data/mod_cars.h), listed by the VFS: "<mod id>\t<host path>" lines. Their
         // texts become game text through the disc's JIS table (Japanese in a mod's names).
         if (auto list = read(Vfs::kModCarsList)) {
+            course_files_.clear();
+            if (const std::optional<Bytes> files = read(Vfs::kCourseFilesList)) {
+                const std::string text(files->begin(), files->end());
+                for (std::string_view line : split(text, '\n'))
+                    if (const size_t tab = line.find('\t'); tab != std::string_view::npos)
+                        course_files_[std::string(line.substr(0, tab))] = std::strtoull(std::string(line.substr(tab + 1)).c_str(), nullptr, 10);
+            }
             text::JisTable jis;
             if (auto j = read("font/jis2uni.dat"); j && text::JisTable::is_utbl(*j)) {
                 try {
@@ -281,6 +289,7 @@ bool CarDatabase::load(const Reader& read, std::optional<std::string> suffix_opt
             }
             settle_mod_car_makers(*this); // (a later mod's makers/*.ini may name a car's maker)
             for (const auto& [mod, files] : events) load_mod_event_files(*this, files, mod);
+            course_files_.clear();
         }
     } catch (const std::exception& e) {
         error_ = e.what();
@@ -481,15 +490,27 @@ bool CarDatabase::load_mod_course_file(const std::string& file, const Reader& re
     } catch (const std::exception& e) {
         return fail(e.what());
     }
+    // A recipe made only of courses the game has by their labels is good without making it: a course file is 10 MB and
+    // more to read for each of its parts, and a mod can have dozens of them.
+    const bool made_of_courses = recipe && course::recipe_of_courses(*ini, [&](const std::string& l) { return course_files_.count(l) != 0; });
+    // A mod's own course file is read and checked once: GT Mode loads the database twice, and it is 10 MB and more too.
+    static std::mutex checked_lock;
+    static std::set<std::string> checked;
+    std::string own_file;
+    if (const auto it = course_files_.find(id); !recipe && it != course_files_.end()) own_file = root + " " + id + " " + std::to_string(it->second);
+    const bool known_good = made_of_courses || [&] {
+        std::lock_guard guard(checked_lock);
+        return !own_file.empty() && checked.count(own_file) != 0;
+    }();
     if (recipe) {
         try {
             conditions = course::course_conditions(*ini);
-            data = build_mod_course_recipe(*ini, id, root.empty() ? "." : root.substr(0, root.size() - 1), read);
+            if (!known_good) data = build_mod_course_recipe(*ini, id, root.empty() ? "." : root.substr(0, root.size() - 1), read);
             path = "the recipe";
         } catch (const std::exception& e) {
             return fail(std::string("recipe: ") + e.what());
         }
-    } else {
+    } else if (!known_good) {
         for (const char* dir : {"courses/US/", "courses/", "courses/UK/", "courses/EU/", "courses/JP/"})
             if ((data = read(path = dir + id))) break;
         if (!data) return fail("no course file: put it at files/courses/US/" + id);
@@ -503,12 +524,14 @@ bool CarDatabase::load_mod_course_file(const std::string& file, const Reader& re
         if (category == 2) return fail(own_surface ? "surface = dirt and road = wet: a course is one or the other" : "road = wet on a dirt course: a course is one or the other");
         category = 1;
     } else if (conditions.wet && category == 1) category = 0;
-    try {
+    if (!known_good) try {
         track::Track::from_course_file(*data, id);
         const course::CourseFile cf = course::CourseFile::parse(*data);
         const ByteSpan scenery = cf.section(*data, course::kSlotScenery);
         if (scenery.empty() || !gtm1::Gtm1::is_gtm1(scenery)) throw FormatError("no GTM1 scenery");
         gtm1::Gtm1::parse(scenery);
+        std::lock_guard guard(checked_lock);
+        if (!own_file.empty()) checked.insert(own_file);
     } catch (const std::exception& e) {
         return fail(path + " is not a course file the game can race on (" + e.what() + ")");
     }

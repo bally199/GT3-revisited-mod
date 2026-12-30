@@ -149,6 +149,25 @@ TEST(course_recipe_disc_identical) {
     CHECK(n >= 80);
 }
 
+// A recipe of known courses alone, which a load needn't make.
+TEST(course_recipe_of_courses) {
+    const auto there = [](const std::string& l) { return l == "trialmt" || l == "route5"; };
+    const auto of = [&](const char* t) { return recipe_of_courses(parse_course_ini(t), there); };
+    CHECK(of("[course]\nbase = trialmt\n[parts]\nsky = route5\n[conditions]\nroad = wet\nlike = route5\n"));
+    CHECK(!of("[course]\nbase = trialmy\n") && !of("[parts]\nsky = route5\n"));
+    CHECK(!of("[course]\nbase = trialmt\n[parts]\nsky = parts/sky.glb\n") && !of("[course]\nbase = trialmt\n[parts]\nskye = route5\n"));
+    CHECK(!of("[course]\nbase = trialmt\n[conditions]\nlike = route6\n"));
+}
+
+// The spray: a course that has none of its own (black) takes the wet course's, any other keeps its own.
+TEST(course_recipe_spray) {
+    Bytes dry(0xE80, 0), wet(0xE80, 7);
+    std::memcpy(dry.data(), "Env0", 4), std::memcpy(wet.data(), "Env0", 4);
+    CHECK(env0_with_road_reflection(dry, wet)[0x624] == 7 && env0_with_road_reflection(dry, wet)[0x667] == 7 && env0_with_road_reflection(dry, wet)[0x668] == 0);
+    dry[0x625] = 1;
+    CHECK(env0_with_road_reflection(dry, wet)[0x624] == 0);
+}
+
 // Trial Mountain with the wet Route 5's sky, its road wet and the road reflection settings of Route 5: the sky's slots
 // are Route 5's, the road's triangles' wet flag alone changes, Env0 only in the reflection's bytes, and the course
 // races: its road reads the wet surfaces.

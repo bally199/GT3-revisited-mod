@@ -157,9 +157,24 @@ TEST(course_night_new_season) {
     auto vfs = std::make_shared<Vfs>(&disc->volume());
     vfs->scan_mods(mods.generic_string(), nullptr);
     data::CarDatabase db;
-    CHECK(db.load([vfs](const std::string& p) { return vfs->read(p); }));
+    // (Without the list of the course files there are, every recipe is made and checked.)
+    CHECK(db.load([vfs](const std::string& p) { return p == Vfs::kCourseFilesList ? std::nullopt : vfs->read(p); }));
     CHECK(!db.course_night("s_trialmt") && !db.course_night("akasaka"));
-    for (const char* label : {"n_akasaka", "n_trialmt", "w_trialmt", "n_grandvalley", "n_deepforest", "n_apricot", "n_montecarlo", "d_route5", "d_route11"}) {
+    // Every one is there, and the game's own load, which doesn't make the recipes of known courses, has the same ones.
+    size_t inis = 0;
+    for (const auto& e : std::filesystem::directory_iterator(mods / "new_season/courses")) inis += e.path().extension() == ".ini";
+    CHECK(db.mod_courses().size() == inis);
+    data::CarDatabase quick;
+    CHECK(quick.load(*vfs));
+    CHECK(quick.mod_courses().size() == inis);
+    for (const data::ModCourse& c : db.mod_courses()) {
+        CHECK(quick.mod_course(c.label));
+        for (const data::Course& a : db.courses())
+            for (const data::Course& b : quick.courses())
+                if (a.label == c.label && b.label == c.label) CHECK(a.name == b.name && a.surface == b.surface);
+    }
+    for (const char* label : {"n_akasaka", "n_trialmt", "w_trialmt", "n_grandvalley", "n_deepforest", "n_apricot", "n_montecarlo", "d_route5", "d_route11", "nd_akasaka",
+                              "n_midfield", "n_rome", "n_seattle", "n_laguna", "n_super", "n_smtnorth", "n_smtsouth", "n_tahitidirt", "n_tahitimaze", "w_midfield", "w_rome"}) {
         const auto look = db.course_night(label);
         CHECK(look != nullptr);
         if (!look) continue;
@@ -179,7 +194,7 @@ TEST(course_night_new_season) {
         }
         std::printf("  %s: %zu of %zu pictures of the list are the disc's, %zu signs\n", label, known, look->rules.size(), look->signs.size());
         CHECK(known * 10 >= look->rules.size() * 9);
-        CHECK((std::string_view(label) == "n_akasaka" || label[0] == 'd') == look->floods.empty());
+        CHECK((std::string_view(label).ends_with("akasaka") || label[0] == 'd') == look->floods.empty());
         if (std::string_view(label) != "n_akasaka") continue;
         // Some of its street lamps stand in the nodes whose flags and crowds move: those are lit like the others.
         CHECK(night_lamps(m, *look).size() > 200);

@@ -160,6 +160,9 @@ public:
     // "<mod id>\t<host path>" line each (ascending priority), so loaders that only get a reader
     // (game/data/mod_cars.h, mod_events.h) still see them.
     static constexpr const char* kModCarsList = "mods/.cars";
+    // The course files there are ("<label>\t<size>" lines), the disc's and the mods' own; not the recipes, which are made
+    // when they are read.
+    static constexpr const char* kCourseFilesList = "courses/.files";
     // Virtual file listing the enabled mods' wheels (vfs/mod_wheels.h mod_wheels), one
     // "<mod id>\t<host path>\t<mod folder>\t<error>" line each (ascending priority); the error
     // is the Vfs's (a disc wheel's label, or one a higher priority mod also gives), else empty.

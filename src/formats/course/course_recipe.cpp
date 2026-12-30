@@ -83,6 +83,18 @@ bool is_course_recipe(const IniDocument& ini) {
 
 bool recipe_value_is_file(std::string_view value) { return value.find_first_of("./\\") != std::string_view::npos; }
 
+bool recipe_of_courses(const IniDocument& ini, const std::function<bool(const std::string&)>& there) {
+    const auto known = [&](const std::string& v) { return !v.empty() && !recipe_value_is_file(v) && there(v); };
+    if (!known(ini.get("course", "base").value_or(""))) return false;
+    if (const IniDocument::Section* s = ini.find("parts"))
+        for (const auto& [key, value] : s->entries)
+            if (!course_part_role(key) || !known(value)) return false;
+    if (const IniDocument::Section* s = ini.find("conditions"))
+        for (const auto& [key, value] : s->entries)
+            if (key == "like" && !known(value)) return false;
+    return true;
+}
+
 Bytes gtrw_with_wet_road(ByteSpan gtrw, bool wet) {
     RoadMesh road = gtrw_road_mesh(gtrw);
     for (RoadMesh::Triangle& t : road.triangles) t.flags = wet ? u16(t.flags | kWetFlag) : u16(t.flags & ~kWetFlag);

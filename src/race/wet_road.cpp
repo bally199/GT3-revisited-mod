@@ -223,7 +223,7 @@ struct Chunks {
     }
 };
 
-scene::Model light_mirror(const scene::Model& m, const std::function<bool(float, float)>& near_road,
+scene::Model light_mirror(const scene::Model& m, const std::function<bool(float, float, float)>& near_road,
                           const std::vector<course::NightLamp>* lamps, const std::function<std::optional<float>(float, float)>& road_height,
                           float glow) {
     Bake bake(m);
@@ -257,7 +257,7 @@ scene::Model light_mirror(const scene::Model& m, const std::function<bool(float,
         }
         if (longest < 0.16f) return; // (under 0.4 m: nothing in this picture)
         const float x = (v[0].pos[0] + v[1].pos[0] + v[2].pos[0]) / 3, z = (v[0].pos[2] + v[1].pos[2] + v[2].pos[2]) / 3;
-        if (!near_road(x, z)) return;
+        if (!near_road(x, (v[0].pos[1] + v[1].pos[1] + v[2].pos[1]) / 3, z)) return;
         scene::Vertex w[3] = {v[0], v[1], v[2]};
         float cover = 0;
         const float cu = (v[0].uv[0] + v[1].uv[0] + v[2].uv[0]) / 3, cv = (v[0].uv[1] + v[1].uv[1] + v[2].uv[1]) / 3;
@@ -286,19 +286,22 @@ scene::Model light_mirror(const scene::Model& m, const std::function<bool(float,
         for (const course::NightLamp& l : *lamps) {
             if (!l.post) continue;
             const std::optional<float> h = road_height(l.pos[0], l.pos[2]);
-            if (!h) continue;
-            const float top = 2 * *h - l.pos[1] + 7.5f, low = 2 * *h - l.pos[1] - 9.0f;
-            for (int turn = 0; turn < 2; ++turn) {
-                scene::Vertex v[4];
-                for (int k = 0; k < 4; ++k) {
-                    const float side = k == 1 || k == 2 ? 0.5f : -0.5f, y = k < 2 ? top : low;
-                    v[k].pos[0] = l.pos[0] + (turn ? 0 : side), v[k].pos[1] = y, v[k].pos[2] = l.pos[2] + (turn ? side : 0);
-                    v[k].color = 0xFF000000u;
-                    for (int i = 0; i < 3; ++i) v[k].color |= u32(std::clamp(l.rgb[i] * glow * (k < 2 ? 0.25f : 1.0f), 0.0f, 1.0f) * 255.0f) << (8 * i);
+            if (!h || !near_road(l.pos[0], 2 * *h - l.pos[1], l.pos[2])) continue;
+            // (Brightest at the image, less towards the lamp's foot and dying away towards the viewer.)
+            const float at = 2 * *h - l.pos[1], ys[3] = {at + 7.5f, at, at - 9.0f}, share[3] = {0.25f, 1.0f, 0.12f};
+            for (int turn = 0; turn < 2; ++turn)
+                for (int part = 0; part < 2; ++part) {
+                    scene::Vertex v[4];
+                    for (int k = 0; k < 4; ++k) {
+                        const float side = k == 1 || k == 2 ? 0.5f : -0.5f;
+                        const int end = part + (k < 2 ? 0 : 1);
+                        v[k].pos[0] = l.pos[0] + (turn ? 0 : side), v[k].pos[1] = ys[end], v[k].pos[2] = l.pos[2] + (turn ? side : 0);
+                        v[k].color = 0xFF000000u;
+                        for (int i = 0; i < 3; ++i) v[k].color |= u32(std::clamp(l.rgb[i] * glow * share[end], 0.0f, 1.0f) * 255.0f) << (8 * i);
+                    }
+                    const scene::Vertex a[3] = {v[0], v[1], v[2]}, b[3] = {v[0], v[2], v[3]};
+                    out.add(a), out.add(b);
                 }
-                const scene::Vertex a[3] = {v[0], v[1], v[2]}, b[3] = {v[0], v[2], v[3]};
-                out.add(a), out.add(b);
-            }
         }
     return out.model("road_reflection", scene::kUnlit | scene::kDoubleSided);
 }
@@ -517,7 +520,30 @@ bool WetRoad::load_made(render::GpuContext& ctx, const Vfs& vfs, ByteSpan course
         std::erase_if(m.primitives, [](const scene::Primitive& p) { return p.index_count == 0; });
     }
     std::erase_if(made.mirror.meshes, [](const scene::Mesh& m) { return m.primitives.empty(); });
-    auto near_road = [&](float x, float z) { // (within some 45 m of the wet road)
+    // Where one road passes over another: what the lower one mirrors lies under both, and would show in the upper one, which
+    // has nothing below it to hide it. So by 16 m blocks some 40 m round a bridge, what lies below the lower road is left out.
+    std::unordered_map<u64, float> bridges;
+    for (const auto& [key, tris] : wet) {
+        float low = 1e9f, high = -1e9f;
+        for (const Tri& t : tris) {
+            const float y = (t.a.y + t.b.y + t.c.y) / 3;
+            low = std::min(low, y), high = std::max(high, y);
+        }
+        if (high - low < 4) continue;
+        const int cx = int(std::floor((float(s32(u32(key >> 32))) * 4 + 2) / 16)), cz = int(std::floor((float(s32(u32(key))) * 4 + 2) / 16));
+        for (int dz = -2; dz <= 2; ++dz)
+            for (int dx = -2; dx <= 2; ++dx) {
+                const auto [it, fresh] = bridges.emplace(u64(u32(cx + dx)) << 32 | u32(cz + dz), low);
+                if (!fresh) it->second = std::max(it->second, low);
+            }
+    }
+    auto under_bridge = [&](float x, float y, float z) {
+        if (bridges.empty()) return false;
+        const auto it = bridges.find(u64(u32(s32(std::floor(x / 16)))) << 32 | u32(s32(std::floor(z / 16))));
+        return it != bridges.end() && y < it->second + 0.5f;
+    };
+    auto near_road = [&](float x, float y, float z) { // (within some 45 m of the wet road)
+        if (under_bridge(x, y, z)) return false;
         const int cx = int(std::floor(x / 16)), cz = int(std::floor(z / 16));
         for (int dz = -3; dz <= 3; ++dz)
             for (int dx = -3; dx <= 3; ++dx)

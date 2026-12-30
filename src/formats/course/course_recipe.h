@@ -70,6 +70,9 @@ bool recipe_value_is_file(std::string_view value);
 // course file of its own, ...).
 Bytes build_course_recipe(const IniDocument& ini, const std::string& label, const RecipeSources& sources);
 
+// Whether a recipe names a base and takes everything from courses `there` is by their labels (no file of the mod), its keys
+// and values known ones: build_course_recipe then builds it.
+bool recipe_of_courses(const IniDocument& ini, const std::function<bool(const std::string&)>& there);
 // A GTRW block (slot 28) with every triangle's wet flag (0x02) set (`wet`) or cleared, every other byte as it was.
 Bytes gtrw_with_wet_road(ByteSpan gtrw, bool wet);
 // An Env0 block (slot 32) with the road reflection settings of `like` (another course's Env0), every other byte as it

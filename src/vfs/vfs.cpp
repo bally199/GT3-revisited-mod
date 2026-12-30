@@ -12,6 +12,7 @@
 #include <SDL3/SDL_filesystem.h>
 
 #include <algorithm>
+#include <filesystem>
 #include <cmath>
 #include <cstring>
 #include <memory>
@@ -371,6 +372,25 @@ std::optional<Bytes> Vfs::read(const std::string& path) const {
                 for (const std::string& f : m.courses) text += m.id + "\t" + f + "\n";
                 for (const std::string& f : m.events) text += m.id + "\t" + f + "\n";
             }
+        return Bytes(text.begin(), text.end());
+    }
+    if (p == kCourseFilesList) {
+        std::map<std::string, u64> files;
+        const auto add = [&](const std::string& path, u64 size) {
+            const std::string_view label = std::string_view(path).substr(path.find_last_of('/') + 1);
+            if (std::any_of(std::begin(kCourseDirs), std::end(kCourseDirs), [&](const char* dir) { return path == dir + std::string(label); }) &&
+                !recipes_.count(path))
+                files[std::string(label)] = size;
+        };
+        if (base_)
+            for (const Volume::Entry& e : base_->entries()) add(e.path, e.size);
+        for (auto it = overrides_.lower_bound("courses/"); it != overrides_.end() && it->first.starts_with("courses/"); ++it) {
+            std::error_code ec;
+            const auto size = std::filesystem::file_size(std::filesystem::path(std::u8string(it->second.begin(), it->second.end())), ec);
+            if (!ec) add(it->first, u64(size));
+        }
+        std::string text;
+        for (const auto& [label, size] : files) text += label + "\t" + std::to_string(size) + "\n";
         return Bytes(text.begin(), text.end());
     }
     if (p == kModWheelsList) {
