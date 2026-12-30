@@ -627,6 +627,27 @@ private:
         transition_.stop();
     }
 
+    // The course `r` races on, as RaceScreen::resolve_launch finds it (GT mode's requests name the race alone): read and
+    // built on a thread, in its own light (a mod's course may be lit for the night, or turn into one that is).
+    void build_course_ahead(App& app, const GameRequest& r) {
+        if (!app.vfs() || !app.gpu()) return;
+        std::string course = r.course, into;
+        std::shared_ptr<const course::NightLook> night;
+        if (game::GtModeSession* session = game::gt_mode_session()) {
+            const data::CarDatabase& db = session->gt().db();
+            std::string code = r.event.empty() ? r.race_code : r.event;
+            if (course.size() == 4 && course.starts_with("tt")) code = "AT" + course.substr(2) + "0001";
+            if (course.empty() || course_file_path(*app.vfs(), course).empty())
+                if (const data::Event* ev = db.event(code)) course = ev->course;
+            const course::CourseChange change = db.course_change(course);
+            if (change.any()) into = course_file_path(*app.vfs(), change.into);
+            night = db.course_night(into.empty() ? course : change.into);
+        }
+        if (course.empty()) return;
+        race::build_course_ahead(app.vfs()->weak_from_this().lock(), *app.gpu(), course_file_path(*app.vfs(), course), course,
+                                 true /* RaceScreen's preset_.sheen default */, std::move(night), into);
+    }
+
     // One 60 Hz frame of the menu, including its picture (transitions accumulate on the previous
     // frame, so every frame counts). `draw` false: another tick follows at once, catching up on a
     // slow frame: only the last picture shows, and a page's 3D passes would slow the next frame.
@@ -635,24 +656,9 @@ private:
         // A race chosen: its course is read and built on a thread while the transition runs (race/course_ahead.h).
         if (const std::optional<GameRequest>& r = flow_->pending_request(); !r) {
             course_ahead_ = false;
-        } else if (!course_ahead_ && r->kind == GameRequest::Kind::StartRace && r->mode != "online_battle" &&
-                   !r->course.empty()) {
+        } else if (!course_ahead_ && r->kind == GameRequest::Kind::StartRace && r->mode != "online_battle") {
             course_ahead_ = true;
-            // (A mod's course lit for the night, or turning into one that is.)
-            std::shared_ptr<const course::NightLook> night;
-            std::string into;
-            if (game::GtModeSession* s = game::gt_mode_session()) {
-                const data::CarDatabase& db = s->gt().db();
-                if (const course::CourseChange change = db.course_change(r->course); change.any()) {
-                    night = db.course_night(change.into);
-                    if (app.vfs()) into = course_file_path(*app.vfs(), change.into);
-                } else
-                    night = db.course_night(r->course);
-            }
-            if (app.vfs() && app.gpu())
-                race::build_course_ahead(app.vfs()->weak_from_this().lock(), *app.gpu(),
-                                         course_file_path(*app.vfs(), r->course), r->course,
-                                         true /* RaceScreen's preset_.sheen default */, std::move(night), into);
+            build_course_ahead(app, *r);
         }
         for (const std::string& s : flow_->take_sounds()) sounds_.play(app.audio().voices(), s);
         for (std::string& m : flow_->take_log()) messages_.push_back({std::move(m), 240});
