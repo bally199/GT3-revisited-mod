@@ -1125,6 +1125,7 @@ bool add_mod_car(CarDatabase& db, const ModCarDef& def, std::string* error, cons
     if (!arcade_rec.empty()) db.put_record(TableId::ArcadeCar, std::move(arcade_rec));
 
     ModCar m = mod_car_from_def(def, game);
+    if (!def.sound_bank.empty() && !def.electric) m.sound_dir = mod_path(def.file, def.sound_bank); // (sound_id names its files)
     m.donor = def.donor;
     m.electric = def.electric;
     {

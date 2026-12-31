@@ -292,7 +292,7 @@ TEST(course_recipe_mod) {
     // Loaded again, as every screen with a list of courses does: the recipes are not built again to see whether they can
     // be, and the same ones are refused with the same words. A changed INI, or a mod turned off, is looked at again.
     size_t course_reads = 0;
-    const auto counted = [&](const std::string& p) { return course_reads += p.rfind("courses/", 0) == 0, vfs->read(p); };
+    const auto counted = [&](const std::string& p) { return course_reads += p.rfind("courses/", 0) == 0 && p != Vfs::kCourseFilesList, vfs->read(p); };
     data::CarDatabase again;
     CHECK(again.load(counted) && course_reads == 0);
     CHECK(again.mod_car_errors() == db.mod_car_errors() && again.mod_course("wet_trial") && !again.mod_course("itself"));

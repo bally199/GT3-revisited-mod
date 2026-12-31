@@ -114,7 +114,9 @@ std::string release_asset(RvPlatform platform, CpuArch arch, bool vr) {
 }
 
 std::string this_release_asset() {
-#if GT3R_XR
+#if GT3R_UWP
+    return {}; // no Xbox package: it is sideloaded (docs/dev/XBOX.md)
+#elif GT3R_XR
     return release_asset(this_platform(), this_arch(), true);
 #else
     return release_asset(this_platform(), this_arch());
