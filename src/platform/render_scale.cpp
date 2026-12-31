@@ -32,9 +32,10 @@ float auto_render_scale(int pixel_w, int pixel_h, bool mobile) {
     return 1.5f;
 #endif
 #if GT3R_SWITCH
-    // Switch: the screen's own 720p, to start from (a Tegra X1; docs/dev/SWITCH.md).
-    (void)pixel_w, (void)pixel_h, (void)mobile;
-    return 1.0f;
+    // Switch: the screen's own 720p in the hand; in the dock some 920 lines of the picture's 1080 (a Tegra X1, its GPU
+    // twice as fast there; docs/dev/SWITCH.md).
+    (void)pixel_w, (void)mobile;
+    return pixel_h > 800 ? 0.85f : 1.0f;
 #endif
     if (!mobile || pixel_w <= 0 || pixel_h <= 0) return 1.0f;
     // Height of the letterboxed 16:9 game area.

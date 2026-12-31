@@ -2179,6 +2179,12 @@ SDL_AppResult App::event(const SDL_Event& e) {
     if (e.type == SDL_EVENT_WINDOW_SAFE_AREA_CHANGED || e.type == SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED ||
         e.type == SDL_EVENT_DID_ENTER_FOREGROUND)
         display_insets_.reset(), insets_retry_ = 0; // re-query (rotation, foldables)
+#if GT3R_SWITCH
+    if (e.type == SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED) { // (into or out of the dock)
+        LOG_INFO("Screen: %d x %d", int(e.window.data1), int(e.window.data2));
+        reset_dynamic_scale();
+    }
+#endif
     SDL_Event local = e; // pointer coordinates in UI space
     SDL_ConvertEventToRenderCoordinates(renderer_, &local);
 #if GT3R_XR

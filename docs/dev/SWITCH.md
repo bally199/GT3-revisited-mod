@@ -40,8 +40,9 @@ cmake --build build-switch --target gt3r_nro      # build-switch/gt3r.nro
 
 - **SDL 3** has no backend for the open toolchain (its own Switch port is for licensed
   developers; devkitPro packages SDL 2). `cmake/patches/sdl-switch.patch` adds one to SDL 3.4:
-  video (EGL on the console's default window, 1280 x 720), audio (audout, 48 kHz stereo), one
-  controller (the handheld or player 1 pad), threads and files on libnx's POSIX layer. It
+  video (EGL on the console's default window: 1280 x 720 in the hand, 1920 x 1080 in the dock, made
+  again when the console goes from one to the other), audio (audout, 48 kHz stereo), up to four
+  controllers with rumble (the first the handheld's own or player 1's), threads and files on libnx's POSIX layer. It
   started from neomody77/sdl3-switch (zlib licence); ours asks for an OpenGL ES 3 context and
   lets SDL's threads run on every core.
 - **3D** is the OpenGL ES 3 renderer written for PCs without Vulkan and used on the Xbox
@@ -59,13 +60,13 @@ cmake --build build-switch --target gt3r_nro      # build-switch/gt3r.nro
   the start puts back any that an interrupted save left (`switch_recover`).
 - **Log**: lines from before `gt3r.log` opens are in `gt3r.start.log`. `args.txt` with `--env GT3R_PAD_LOG=1` logs every
   button and motor.
-- **Defaults**: 720p, render scale 100%, no MSAA, reflections at half size, replays at 30 fps,
+- **Defaults**: 720p in the hand, in the dock 1080p with the 3D at 85% (Settings has more), no web access, no MSAA, reflections at half size, replays at 30 fps,
   the program cache on. They are starting points, to be set from measurements on the console.
 
 ## Not there yet
 
-- Docked 1080p (the window is 720p in both modes) and the docked / handheld switch.
-- Rumble, more than one controller, the touch screen, gyro.
+- RetroAchievements, the mod browser and the update check's downloads (no HTTPS client yet).
+- The touch screen, gyro, a single Joy-Con held sideways.
 - The system keyboard (text is typed on the game's own pad keyboard).
 - A file browser for the disc image (it is found in the game's folder or the card's root).
 - The LAN address in the online lobby (libnx has no `getifaddrs`); online play is untested.

@@ -475,7 +475,7 @@ new file mode 100644
 index 0000000..c49f693
 --- /dev/null
 +++ b/src/joystick/switch/SDL_sysjoystick.c
-@@ -0,0 +1,262 @@
+@@ -0,0 +1,325 @@
 +/*
 +  Simple DirectMedia Layer
 +  Copyright (C) 1997-2026 Sam Lantinga <slouken@libsdl.org>
@@ -528,30 +528,86 @@ index 0000000..c49f693
 +};
 +#define NB_BUTTONS ((int)SDL_arraysize(button_map))
 +
-+static PadState g_pad;
++// Up to four players. The first pad is the console's own (handheld) or player 1's and always there; the others come and go.
++#define MAX_PADS 4
++typedef struct
++{
++    PadState state;
++    SDL_JoystickID instance; // 0: not there
++    u64 held;
++    // Rumble: the two motors of each way to hold it (handheld, a Joy-Con pair, a Pro Controller).
++    HidVibrationDeviceHandle vibration[3][2];
++    bool vibration_ready[3];
++} SWITCH_Pad;
++static SWITCH_Pad g_pads[MAX_PADS];
 +
-+// Rumble: the two motors of each way player 1 can hold the pad (handheld, a Joy-Con pair, a Pro Controller).
-+static HidVibrationDeviceHandle g_vibration[3][2];
-+static bool g_vibration_ready[3];
++// The pad behind a device index: the index counts the pads that are there.
++static int pad_at(int device_index)
++{
++    for (int i = 0; i < MAX_PADS; i++) {
++        if (g_pads[i].instance && device_index-- == 0) {
++            return i;
++        }
++    }
++    return 0;
++}
++
++static SWITCH_Pad *pad_of(SDL_Joystick *joystick)
++{
++    for (int i = 0; i < MAX_PADS; i++) {
++        if (g_pads[i].instance && g_pads[i].instance == joystick->instance_id) {
++            return &g_pads[i];
++        }
++    }
++    return NULL;
++}
 +
 +static bool SWITCH_JoystickInit(void)
 +{
-+    padConfigureInput(1, HidNpadStyleSet_NpadStandard);
-+    padInitializeDefault(&g_pad);
-+    g_vibration_ready[0] = R_SUCCEEDED(hidInitializeVibrationDevices(g_vibration[0], 2, HidNpadIdType_Handheld, HidNpadStyleTag_NpadHandheld));
-+    g_vibration_ready[1] = R_SUCCEEDED(hidInitializeVibrationDevices(g_vibration[1], 2, HidNpadIdType_No1, HidNpadStyleTag_NpadJoyDual));
-+    g_vibration_ready[2] = R_SUCCEEDED(hidInitializeVibrationDevices(g_vibration[2], 2, HidNpadIdType_No1, HidNpadStyleTag_NpadFullKey));
-+    SDL_PrivateJoystickAdded(1);
++    SDL_memset(g_pads, 0, sizeof(g_pads));
++    padConfigureInput(MAX_PADS, HidNpadStyleSet_NpadStandard);
++    for (int i = 0; i < MAX_PADS; i++) {
++        SWITCH_Pad *p = &g_pads[i];
++        const HidNpadIdType id = (HidNpadIdType)(HidNpadIdType_No1 + i);
++        if (i == 0) {
++            padInitializeDefault(&p->state);
++            p->vibration_ready[0] = R_SUCCEEDED(hidInitializeVibrationDevices(p->vibration[0], 2, HidNpadIdType_Handheld, HidNpadStyleTag_NpadHandheld));
++        } else {
++            padInitialize(&p->state, id);
++        }
++        p->vibration_ready[1] = R_SUCCEEDED(hidInitializeVibrationDevices(p->vibration[1], 2, id, HidNpadStyleTag_NpadJoyDual));
++        p->vibration_ready[2] = R_SUCCEEDED(hidInitializeVibrationDevices(p->vibration[2], 2, id, HidNpadStyleTag_NpadFullKey));
++    }
++    g_pads[0].instance = SDL_GetNextObjectID();
++    SDL_PrivateJoystickAdded(g_pads[0].instance);
 +    return true;
 +}
 +
 +static int SWITCH_JoystickGetCount(void)
 +{
-+    return 1;
++    int n = 0;
++    for (int i = 0; i < MAX_PADS; i++) {
++        n += g_pads[i].instance ? 1 : 0;
++    }
++    return n;
 +}
 +
 +static void SWITCH_JoystickDetect(void)
 +{
++    for (int i = 1; i < MAX_PADS; i++) {
++        SWITCH_Pad *p = &g_pads[i];
++        padUpdate(&p->state);
++        const bool there = padIsConnected(&p->state);
++        if (there && !p->instance) {
++            p->held = 0;
++            p->instance = SDL_GetNextObjectID();
++            SDL_PrivateJoystickAdded(p->instance);
++        } else if (!there && p->instance) {
++            const SDL_JoystickID gone = p->instance;
++            p->instance = 0;
++            SDL_PrivateJoystickRemoved(gone);
++        }
++    }
 +}
 +
 +static bool SWITCH_JoystickIsDevicePresent(Uint16 vendor_id, Uint16 product_id, Uint16 version, const char *name)
@@ -576,7 +632,7 @@ index 0000000..c49f693
 +
 +static int SWITCH_JoystickGetDevicePlayerIndex(int device_index)
 +{
-+    return -1;
++    return pad_at(device_index);
 +}
 +
 +static void SWITCH_JoystickSetDevicePlayerIndex(int device_index, int player_index)
@@ -590,7 +646,7 @@ index 0000000..c49f693
 +
 +static SDL_JoystickID SWITCH_JoystickGetDeviceInstanceID(int device_index)
 +{
-+    return device_index + 1;
++    return g_pads[pad_at(device_index)].instance;
 +}
 +
 +static bool SWITCH_JoystickOpen(SDL_Joystick *joystick, int device_index)
@@ -606,7 +662,11 @@ index 0000000..c49f693
 +{
 +    // Both motors alike: the low band carries the heavy motor's strength, the high band the light one's.
 +    HidVibrationValue values[2];
-+    const u32 style = padGetStyleSet(&g_pad);
++    SWITCH_Pad *p = pad_of(joystick);
++    if (!p) {
++        return SDL_SetError("The controller is gone");
++    }
++    const u32 style = padGetStyleSet(&p->state);
 +    const int which = (style & HidNpadStyleTag_NpadHandheld) ? 0 : (style & HidNpadStyleTag_NpadFullKey) ? 2 : 1;
 +    bool sent = false;
 +
@@ -615,8 +675,8 @@ index 0000000..c49f693
 +    values[0].amp_high = (float)high_frequency_rumble / 65535.0f;
 +    values[0].freq_high = 320.0f;
 +    values[1] = values[0];
-+    if (g_vibration_ready[which]) {
-+        sent = R_SUCCEEDED(hidSendVibrationValues(g_vibration[which], values, 2));
++    if (p->vibration_ready[which]) {
++        sent = R_SUCCEEDED(hidSendVibrationValues(p->vibration[which], values, 2));
 +    }
 +    return sent ? true : SDL_Unsupported();
 +}
@@ -653,13 +713,16 @@ index 0000000..c49f693
 +
 +static void SWITCH_JoystickUpdate(SDL_Joystick *joystick)
 +{
-+    static u64 previous = 0;
 +    Uint64 timestamp = SDL_GetTicksNS();
++    SWITCH_Pad *p = pad_of(joystick);
++    if (!p) {
++        return;
++    }
 +
-+    padUpdate(&g_pad);
++    padUpdate(&p->state);
 +
-+    u64 held = padGetButtons(&g_pad);
-+    u64 changed = held ^ previous;
++    u64 held = padGetButtons(&p->state);
++    u64 changed = held ^ p->held;
 +    if (changed) {
 +        for (int i = 0; i < NB_BUTTONS; i++) {
 +            if (changed & button_map[i]) {
@@ -668,12 +731,12 @@ index 0000000..c49f693
 +            }
 +        }
 +    }
-+    previous = held;
++    p->held = held;
 +
 +    // Sticks: libnx reports roughly +/-32767, Y up-positive. SDL wants Y
 +    // down-positive, so negate.
-+    HidAnalogStickState l = padGetStickPos(&g_pad, 0);
-+    HidAnalogStickState r = padGetStickPos(&g_pad, 1);
++    HidAnalogStickState l = padGetStickPos(&p->state, 0);
++    HidAnalogStickState r = padGetStickPos(&p->state, 1);
 +    SDL_SendJoystickAxis(timestamp, joystick, 0, clamp_axis(l.x));
 +    SDL_SendJoystickAxis(timestamp, joystick, 1, clamp_axis(-l.y));
 +    SDL_SendJoystickAxis(timestamp, joystick, 2, clamp_axis(r.x));
@@ -853,7 +916,7 @@ new file mode 100644
 index 0000000..8f2c7cd
 --- /dev/null
 +++ b/src/video/switch/SDL_switchvideo.c
-@@ -0,0 +1,338 @@
+@@ -0,0 +1,392 @@
 +/*
 +  Simple DirectMedia Layer
 +  Copyright (C) 1997-2026 Sam Lantinga <slouken@libsdl.org>
@@ -886,11 +949,27 @@ index 0000000..8f2c7cd
 +
 +#define SWITCHVID_DRIVER_NAME "switch"
 +
-+// The Nintendo Switch composes a single fullscreen surface. Handheld is
-+// 1280x720; docked can present at up to 1920x1080. We advertise 1280x720 as
-+// the desktop mode and let the SDL renderer scale logical content to it.
-+#define SWITCH_SCREEN_W 1280
-+#define SWITCH_SCREEN_H 720
++// The Nintendo Switch composes a single fullscreen surface: 1280x720 in the
++// hand, up to 1920x1080 in the dock. The window follows the console from one
++// to the other (SWITCH_FollowScreen).
++static int g_screen_w = 1280;
++static int g_screen_h = 720;
++
++static void SWITCH_AskScreen(int *w, int *h)
++{
++    const bool docked = appletGetOperationMode() == AppletOperationMode_Console;
++    *w = docked ? 1920 : 1280;
++    *h = docked ? 1080 : 720;
++}
++
++static void SWITCH_ScreenMode(SDL_DisplayMode *mode)
++{
++    SDL_zerop(mode);
++    mode->w = g_screen_w;
++    mode->h = g_screen_h;
++    mode->refresh_rate = 60.0f;
++    mode->format = SDL_PIXELFORMAT_RGBA8888;
++}
 +
 +// ---------------------------------------------------------------------------
 +// EGL / OpenGL ES backed by libnx's default NWindow and switch-mesa.
@@ -970,6 +1049,7 @@ index 0000000..8f2c7cd
 +        }
 +    }
 +
++    nwindowSetDimensions(nwindowGetDefault(), (u32)g_screen_w, (u32)g_screen_h);
 +    v->surface = eglCreateWindowSurface(v->display, v->config,
 +                                        (EGLNativeWindowType)nwindowGetDefault(), NULL);
 +    if (v->surface == EGL_NO_SURFACE) {
@@ -1079,12 +1159,8 @@ index 0000000..8f2c7cd
 +{
 +    SDL_DisplayMode mode;
 +
-+    SDL_zero(mode);
-+    mode.w = SWITCH_SCREEN_W;
-+    mode.h = SWITCH_SCREEN_H;
-+    mode.refresh_rate = 60.0f;
-+    mode.format = SDL_PIXELFORMAT_RGBA8888;
-+
++    SWITCH_AskScreen(&g_screen_w, &g_screen_h);
++    SWITCH_ScreenMode(&mode);
 +    if (SDL_AddBasicVideoDisplay(&mode) == 0) {
 +        return false;
 +    }
@@ -1108,11 +1184,11 @@ index 0000000..8f2c7cd
 +    window->internal = data;
 +
 +    // Single fullscreen surface only.
-+    window->w = SWITCH_SCREEN_W;
-+    window->h = SWITCH_SCREEN_H;
++    window->w = g_screen_w;
++    window->h = g_screen_h;
 +    SDL_SetWindowFocusable(window, true);
 +    SDL_SetKeyboardFocus(window);
-+    SDL_SendWindowEvent(window, SDL_EVENT_WINDOW_RESIZED, SWITCH_SCREEN_W, SWITCH_SCREEN_H);
++    SDL_SendWindowEvent(window, SDL_EVENT_WINDOW_RESIZED, g_screen_w, g_screen_h);
 +    return true;
 +}
 +
@@ -1124,13 +1200,54 @@ index 0000000..8f2c7cd
 +    }
 +}
 +
++// Into or out of the dock: the window's buffers are made again at the new size
++// (they cannot be resized), on the thread that draws, between two frames.
++static void SWITCH_FollowScreen(SDL_VideoDevice *_this)
++{
++    SDL_VideoData *v = _this->internal;
++    SDL_Window *window = _this->windows;
++    SDL_DisplayMode mode;
++    const int old_w = g_screen_w, old_h = g_screen_h;
++    int w, h;
++
++    SWITCH_AskScreen(&w, &h);
++    if (w == g_screen_w && h == g_screen_h) {
++        return;
++    }
++    g_screen_w = w;
++    g_screen_h = h;
++    if (v->egl_initialized) {
++        eglMakeCurrent(v->display, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
++        eglDestroySurface(v->display, v->surface);
++        nwindowReleaseBuffers(nwindowGetDefault());
++        if (R_FAILED(nwindowSetDimensions(nwindowGetDefault(), (u32)w, (u32)h))) {
++            g_screen_w = old_w; // (the system scales the old size to the new screen)
++            g_screen_h = old_h;
++        }
++        v->surface = eglCreateWindowSurface(v->display, v->config, (EGLNativeWindowType)nwindowGetDefault(), NULL);
++        eglMakeCurrent(v->display, v->surface, v->surface, v->context);
++        eglSwapInterval(v->display, v->swap_interval);
++        if (g_screen_w == old_w) {
++            return;
++        }
++    }
++    SWITCH_ScreenMode(&mode);
++    if (_this->num_displays > 0) {
++        SDL_SetDesktopDisplayMode(_this->displays[0], &mode);
++    }
++    if (window) {
++        SDL_SendWindowEvent(window, SDL_EVENT_WINDOW_RESIZED, g_screen_w, g_screen_h);
++    }
++}
++
 +static void SWITCH_PumpEvents(SDL_VideoDevice *_this)
 +{
-+    (void)_this;
 +    // Allow the system to request exit (HOME menu / applet messages).
 +    if (!appletMainLoop()) {
 +        SDL_SendQuit();
++        return;
 +    }
++    SWITCH_FollowScreen(_this);
 +}
 +
 +// ---------------------------------------------------------------------------
