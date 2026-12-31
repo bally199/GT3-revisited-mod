@@ -450,7 +450,7 @@ void RaceScreen::plan_detail(const render::Vec3& eye, bool player, bool second, 
     if (player) add(0, car_visual_.get(), render_state_);
     if (second && field_ && field_->has_second()) add(1, car2_visual_ ? car2_visual_.get() : car_visual_.get(), render_state2_);
     for (int i = 0; f && i < f->opponents() && size_t(i) < opp_visuals_.size(); ++i)
-        if (i != hidden_opponent_) add(2 + size_t(i), opp_visuals_[size_t(i)].get(), opponent_view_state(i));
+        if (i != hidden_opponent_ && !pit_hidden_[size_t(i)]) add(2 + size_t(i), opp_visuals_[size_t(i)].get(), opponent_view_state(i));
     detail_plan_.share_models();
 }
 
@@ -458,6 +458,10 @@ void RaceScreen::plan_detail(const render::Vec3& eye, bool player, bool second, 
 void RaceScreen::collect_items(const render::Vec3& eye, const sim::Vec3& right, bool player,
                                bool second, const TyreSmoke::View& smoke_v, ItemsView view, int seat) {
     const bool mirror = view == ItemsView::Mirror || view == ItemsView::SplitMirror;
+    const int focus = camera_.replay_on_partner() && onboard_partner_ >= 0 ? onboard_partner_ - 1 : replay_focus_;
+    if (const RaceField* field = exact_field(); field && field->opponents() > 5)
+        pit_hidden_ = exact_hidden_pit_opponents(*field, focus);
+    else pit_hidden_.reset();
     using course::SceneryView;
     const SceneryView scenery = view == ItemsView::Split         ? SceneryView::Split
                                 : view == ItemsView::Mirror      ? SceneryView::Mirror
@@ -543,7 +547,7 @@ void RaceScreen::collect_items(const render::Vec3& eye, const sim::Vec3& right, 
     }
     if (const RaceField* f = exact_field()) // (the opponents on the course: a race's, a free practice's)
         for (int i = 0; i < f->opponents() && size_t(i) < opp_visuals_.size(); ++i)
-            if (opp_visuals_[size_t(i)] && i != hidden_opponent_)
+            if (opp_visuals_[size_t(i)] && i != hidden_opponent_ && !pit_hidden_[size_t(i)])
             {
                 sim::VehicleState os = opponent_view_state(i);
                 if (eye_inside(opp_visuals_[size_t(i)].get(), os, f->opponent_setup(i))) continue;
@@ -1671,6 +1675,13 @@ size_t RaceScreen::add_wet_road(const render::Vec3& eye, const render::Mat4& vie
         items_.insert(items_.begin() + std::ptrdiff_t(scenery_items_), damp.begin(), damp.end());
         return damp.size();
     }
+    std::vector<render::DrawItem> frame;
+    if (!wet_.mask_visible(view, proj, eye)) { // no wet road in view: nothing shows of the buffer
+        wet_last_ = nullptr;
+        wet_.add_frame_items(frame, view, fr, nullptr);
+        items_.insert(items_.begin() + std::ptrdiff_t(scenery_items_), frame.begin(), frame.end());
+        return frame.size();
+    }
     const render::Vec3 fwd{-view.at(2, 0), -view.at(2, 1), -view.at(2, 2)};
 #if GT3R_UWP || GT3R_SWITCH
     // Every other frame, and never twice running, the buffer of the frame before (not in photos and exports, whose
@@ -1680,7 +1691,6 @@ size_t RaceScreen::add_wet_road(const render::Vec3& eye, const render::Mat4& vie
     if (wet_last_ && !wet_.made() && wet_last_view_ == view_.get() && !photo_ && !export_ && !ss_active() && !two_player_ && !paused_ &&
         dot(moved, moved) < 25.0f && dot(fwd, wet_last_fwd_) > 0.99f) {
         SDL_GPUTexture* kept = std::exchange(wet_last_, nullptr);
-        std::vector<render::DrawItem> frame;
         wet_.add_frame_items(frame, view, fr, kept);
         items_.insert(items_.begin() + std::ptrdiff_t(scenery_items_), frame.begin(), frame.end());
         return frame.size();
@@ -1713,14 +1723,13 @@ size_t RaceScreen::add_wet_road(const render::Vec3& eye, const render::Mat4& vie
         add(car2_visual_ ? car2_visual_.get() : car_visual_.get(), render_state2_, field_->second_setup(), 1);
     if (const RaceField* f = exact_field())
         for (int i = 0; i < f->opponents() && size_t(i) < opp_visuals_.size(); ++i)
-            if (opp_visuals_[size_t(i)])
+            if (opp_visuals_[size_t(i)] && !pit_hidden_[size_t(i)])
                 add(opp_visuals_[size_t(i)].get(), opponent_view_state(i),
                     f->opponent_setup(i), 2 + size_t(i));
     wet_.add_buffer_items(wet_items_, view, eye, cars);
     SDL_GPUTexture* t = wet_.render(*view_, view, proj, eye, wet_items_, o);
     wet_last_ = t, wet_last_view_ = view_.get(), wet_last_eye_ = eye, wet_last_fwd_ = fwd;
     // GT3 composites it after the scenery, before the cars and their shadows (presentation §K, §I7).
-    std::vector<render::DrawItem> frame;
     wet_.add_frame_items(frame, view, fr, t);
     items_.insert(items_.begin() + std::ptrdiff_t(scenery_items_), frame.begin(), frame.end());
     return frame.size();
@@ -1791,7 +1800,8 @@ void RaceScreen::apply_passes(render::DrawOptions& o, const render::Vec3& focus,
             car(car2_visual_ ? car2_visual_.get() : car_visual_.get(), render_state2_, field_->second_setup(), 1, false);
         if (const RaceField* f = exact_field())
             for (int i = 0; i < f->opponents() && size_t(i) < opp_visuals_.size(); ++i)
-                car(opp_visuals_[size_t(i)].get(), opponent_view_state(i), f->opponent_setup(i), 2 + size_t(i), i == hidden_opponent);
+                if (!pit_hidden_[size_t(i)])
+                    car(opp_visuals_[size_t(i)].get(), opponent_view_state(i), f->opponent_setup(i), 2 + size_t(i), i == hidden_opponent);
         if (!world_lamps_ready_) lamps_.collect_world_lamps(world_lamps_), world_lamps_ready_ = true;
         race::add_course_lights(cinema_lights_, world_lamps_, focus, near_lamps_);
         c.lights = &cinema_lights_;
@@ -1821,7 +1831,7 @@ RaceScreen::GlowCars RaceScreen::glow_cars(bool player, bool second, int hidden_
         add(car2_visual_ ? car2_visual_.get() : car_visual_.get(), render_state2_, field_->second_setup(), 1);
     if (f)
         for (int i = 0; i < f->opponents() && size_t(i) < opp_visuals_.size(); ++i)
-            if (opp_visuals_[size_t(i)] && i != hidden_opponent)
+            if (opp_visuals_[size_t(i)] && i != hidden_opponent && !pit_hidden_[size_t(i)])
                 add(opp_visuals_[size_t(i)].get(), opponent_view_state(i),
                     f->opponent_setup(i), 2 + size_t(i));
     return out;

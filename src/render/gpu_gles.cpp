@@ -81,6 +81,7 @@ namespace {
     X(PFNGLDEPTHMASKPROC, glDepthMask) \
     X(PFNGLDISABLEPROC, glDisable) \
     X(PFNGLDISABLEVERTEXATTRIBARRAYPROC, glDisableVertexAttribArray) \
+    X(PFNGLDRAWARRAYSPROC, glDrawArrays) \
     X(PFNGLDRAWELEMENTSPROC, glDrawElements) \
     X(PFNGLDRAWELEMENTSINSTANCEDPROC, glDrawElementsInstanced) \
     X(PFNGLENABLEPROC, glEnable) \
@@ -332,6 +333,7 @@ struct SDL_GPUSampler {
 struct SDL_GPUShader {
     GLuint shader = 0;
     Uint64 source_hash = 0; // of its GLSL (the program cache's key)
+    GLuint present_program = 0; // linked with the device's presentation vertex shader
     std::vector<std::string> blocks, samplers; // names in slot order
     Uint32 num_uniform_buffers = 0, num_samplers = 0;
 };
@@ -441,6 +443,8 @@ struct SDL_GPUDevice {
     // other draws' uniforms (wheels with the sky's transform, white fades over whole screens).
     bool ubo_ranges = true;
     GLuint slot_ubo[2][kSlots] = {};
+    GLuint present_vao = 0, present_vb = 0;
+    SDL_GPUShader* present_vs = nullptr;
     GLuint scratch_read = 0, scratch_draw = 0; // frame buffers for resolves and copies
     GLuint pack_tex = 0;                       // gles::update_levels: the picture the levels are packed into,
     std::vector<Uint32> pack_texels;           // and its texels
@@ -1148,6 +1152,7 @@ SDL_WindowFlags gt3r_gl_window_flags() {
 void gt3r_gl_DestroyGPUDevice(SDL_GPUDevice* device) {
     if (!device || device != g_device) return SDL_DestroyGPUDevice(device);
     // The GL objects went with the context (the renderer is destroyed first).
+    delete device->present_vs;
     delete device;
     g_device = nullptr;
 }
@@ -1489,6 +1494,106 @@ GLuint program_for(SDL_GPUDevice* dev, const SDL_GPUShader* vs, const SDL_GPUSha
 }
 
 } // namespace
+
+namespace gt3r::render::gles {
+
+bool prepare_present_shader(SDL_GPUDevice* device, SDL_GPUShader* fs) {
+    if (!device || device != g_device || !fs) return false;
+    begin_gl(device);
+    if (!device->present_vs) {
+        static constexpr const char kPresentQuadVs[] =
+            "#version 300 es\n"
+            "layout(location = 0) in vec4 a_pos_uv;\n"
+            "out vec4 v_color;\n"
+            "out vec2 v_uv;\n"
+            "void main() {\n"
+            "    v_color = vec4(1.0);\n"
+            "    v_uv = a_pos_uv.zw;\n"
+            "    gl_Position = vec4(a_pos_uv.xy, 0.0, 1.0);\n"
+            "}\n";
+        SDL_GPUShaderCreateInfo vi{};
+        vi.code = reinterpret_cast<const Uint8*>(kPresentQuadVs);
+        vi.code_size = sizeof(kPresentQuadVs) - 1;
+        vi.format = SDL_GPU_SHADERFORMAT_PRIVATE;
+        vi.stage = SDL_GPU_SHADERSTAGE_VERTEX;
+        device->present_vs = gt3r_gl_CreateGPUShader(device, &vi);
+        if (!device->present_vs) return false;
+    }
+    const GLuint prog = program_for(device, device->present_vs, fs);
+    if (!prog) return false;
+    if (!device->present_vao) glGenVertexArrays(1, &device->present_vao);
+    if (!device->present_vb) glGenBuffers(1, &device->present_vb);
+    if (!device->present_vao || !device->present_vb) return SDL_SetError("Cannot create presentation buffers");
+    fs->present_program = prog;
+    return true;
+}
+
+bool draw_present_shader(SDL_GPUDevice* device, SDL_Renderer* renderer, SDL_GPUShader* fs,
+                         SDL_GPUTexture* src_tex, SDL_GPUSampler* src_smp,
+                         const void* frag_uniforms, Uint32 frag_uniforms_size) {
+    if (!device || device != g_device || !renderer || !fs || !fs->present_program || !src_tex || !src_tex->tex)
+        return false;
+    begin_gl(device);
+    int out_w = 0, out_h = 0;
+    if (!SDL_GetCurrentRenderOutputSize(renderer, &out_w, &out_h) || out_w <= 0 || out_h <= 0) return false;
+
+    const GLint saved_fb = current_framebuffer();
+    const bool is_window = (saved_fb == 0);
+    // Window default framebuffer (FB 0) has +Y at top; offscreen FBOs store row 0 at -Y.
+    const float ny0 = is_window ? 1.0f : -1.0f;
+    const float ny1 = is_window ? -1.0f : 1.0f;
+    const float verts[16] = {
+        -1.0f, ny0, 0.0f, 0.0f,
+         1.0f, ny0, 1.0f, 0.0f,
+        -1.0f, ny1, 0.0f, 1.0f,
+         1.0f, ny1, 1.0f, 1.0f,
+    };
+
+    glBindVertexArray(device->present_vao);
+    glBindBuffer(GL_ARRAY_BUFFER, device->present_vb);
+    glBufferData(GL_ARRAY_BUFFER, GLsizeiptr(sizeof(verts)), verts, GL_STREAM_DRAW);
+    glVertexAttribPointer(0, 4, GL_FLOAT, GL_FALSE, 4 * sizeof(float), nullptr);
+    glEnableVertexAttribArray(0);
+
+    if (frag_uniforms && frag_uniforms_size > 0 && !fs->blocks.empty()) {
+        const size_t ubo_size = (size_t(frag_uniforms_size) + 15) / 16 * 16;
+        std::vector<Uint8> padded;
+        if (ubo_size != frag_uniforms_size) { // Gamma's vec4 is already aligned.
+            padded.resize(ubo_size);
+            std::memcpy(padded.data(), frag_uniforms, frag_uniforms_size);
+            frag_uniforms = padded.data();
+        }
+        glBindBuffer(GL_UNIFORM_BUFFER, device->ubo);
+        glBufferData(GL_UNIFORM_BUFFER, GLsizeiptr(ubo_size), frag_uniforms, GL_STREAM_DRAW);
+        glBindBufferRange(GL_UNIFORM_BUFFER, kFragmentUboBase, device->ubo, 0, GLsizeiptr(ubo_size));
+    }
+
+    glViewport(0, 0, GLsizei(out_w), GLsizei(out_h));
+    glDisable(GL_SCISSOR_TEST);
+    glDisable(GL_DEPTH_TEST);
+    glDisable(GL_CULL_FACE);
+    glDisable(GL_BLEND);
+    glDepthMask(GL_FALSE);
+    glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+
+    glUseProgram(fs->present_program);
+    glActiveTexture(GL_TEXTURE0);
+    glBindTexture(src_tex->target ? src_tex->target : GL_TEXTURE_2D, src_tex->tex);
+    glBindSampler(0, src_smp ? src_smp->smp : 0);
+    glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+
+    glDisableVertexAttribArray(0);
+    glBindVertexArray(0);
+    glBindBuffer(GL_ARRAY_BUFFER, 0);
+    glBindSampler(0, 0);
+    glActiveTexture(GL_TEXTURE0);
+    restore_defaults();
+    glBindFramebuffer(GL_FRAMEBUFFER, GLuint(saved_fb));
+    check_gl(device, "draw_present_shader");
+    return true;
+}
+
+} // namespace gt3r::render::gles
 
 SDL_GPUGraphicsPipeline* gt3r_gl_CreateGPUGraphicsPipeline(SDL_GPUDevice* device,
                                                            const SDL_GPUGraphicsPipelineCreateInfo* info) {

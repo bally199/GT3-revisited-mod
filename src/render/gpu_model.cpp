@@ -82,6 +82,7 @@ void assemble(std::span<const scene::Mesh> meshes, size_t texture_count, bool li
                     lo[k] = std::min(lo[k], m.vertices[idx[i]].pos[k]), hi[k] = std::max(hi[k], m.vertices[idx[i]].pos[k]);
             GpuModel::MeshInfo::Sphere sp;
             sp.center = {(lo[0] + hi[0]) * 0.5f, (lo[1] + hi[1]) * 0.5f, (lo[2] + hi[2]) * 0.5f};
+            sp.half = {(hi[0] - lo[0]) * 0.5f, (hi[1] - lo[1]) * 0.5f, (hi[2] - lo[2]) * 0.5f};
             float r2 = 0;
             u8 min_a = 255;
             for (u32 i = 0; i < q.index_count; ++i) {
@@ -406,7 +407,7 @@ void GpuModel::upload(const std::vector<scene::Vertex>& vertices, const std::vec
 }
 
 // Each upload goes through staging_ (grown when too small), at 16-byte aligned offsets, into its
-// buffer from offset 0 with cycling: frames still drawing keep the old contents.
+// buffer at `offset` (with cycling when requested so frames still drawing keep the old contents).
 bool GpuModel::stage(const Upload* uploads, int count) {
     auto aligned = [](u32 v) { return (v + 15u) & ~15u; };
     u32 total = 0;
@@ -433,7 +434,7 @@ bool GpuModel::stage(const Upload* uploads, int count) {
         if (!uploads[i].size) continue;
         SDL_GPUTransferBufferLocation src{staging_, u32(at)};
         SDL_GPUBufferRegion dst{uploads[i].buffer, uploads[i].offset, uploads[i].size};
-        SDL_UploadToGPUBuffer(cp, &src, &dst, !uploads[i].part);
+        SDL_UploadToGPUBuffer(cp, &src, &dst, uploads[i].cycle);
     }
     SDL_EndGPUCopyPass(cp);
     if (!SDL_SubmitGPUCommandBuffer(cmd)) return false;
@@ -484,7 +485,7 @@ bool GpuModel::update_colors(size_t first, std::span<const u32> colors) {
     if (colors.empty()) return true;
     for (size_t i = 0; i < colors.size(); ++i) geometry_.vertices[first + i].color = colors[i];
     Upload u{vertices_, geometry_.vertices.data() + first, u32(colors.size() * sizeof(scene::Vertex))};
-    u.offset = u32(first * sizeof(scene::Vertex)), u.part = true;
+    u.offset = u32(first * sizeof(scene::Vertex)), u.cycle = false;
     return stage(&u, 1);
 }
 
@@ -492,6 +493,111 @@ bool GpuModel::texture_drawn(size_t index, u32 frames) const {
     if (index >= textures().size()) return false;
     const u64 at = textures()[index].drawn;
     return at != 0 && at + frames > ctx_->frame_serial();
+}
+
+bool GpuModel::same_range_update(const VertexRange* ranges, size_t range_count) {
+    if (ctx_->scene_still()) {
+        struct RangeDigest {
+            u32 first;
+            u32 count;
+            std::array<u64, 2> hash;
+        };
+        static_assert(sizeof(RangeDigest) == 24);
+        RangeDigest stack[16];
+        std::vector<RangeDigest> heap;
+        RangeDigest* digests = range_count <= 16 ? stack : (heap.resize(range_count), heap.data());
+        for (size_t i = 0; i < range_count; ++i) {
+            digests[i].first = ranges[i].first_vertex;
+            digests[i].count = ranges[i].count;
+            digests[i].hash = content_hash(ranges[i].data, size_t(ranges[i].count) * sizeof(scene::Vertex));
+        }
+        const std::array<u64, 2> body = content_hash(digests, range_count * sizeof(RangeDigest));
+        const u64 tagged[4] = {0x52414E4745533031ull, u64(range_count), body[0], body[1]};
+        const std::array<u64, 2> now = content_hash(tagged, sizeof(tagged));
+        const bool same = updated_ == now;
+        updated_ = now;
+        if (same) return true;
+    } else {
+        updated_.reset();
+    }
+    note_gpu_change();
+    return false;
+}
+
+bool GpuModel::update_vertex_ranges(const VertexRange* ranges, size_t range_count, bool discard_rest) {
+    if (!vertices_ || (range_count > 0 && !ranges)) return false;
+    if (range_count == 0) return true;
+    for (size_t i = 0; i < range_count; ++i) {
+        const VertexRange& r = ranges[i];
+        if (!r.data || r.count == 0 || r.first_vertex > vertex_count_ || r.count > vertex_count_ - r.first_vertex)
+            return false;
+    }
+    if (same_range_update(ranges, range_count)) return true;
+    if (keep_ && geometry_.vertices.size() >= vertex_count_) {
+        const size_t n = geometry_.vertices.size();
+        const bool has_pos = geometry_.positions.size() == 3 * n;
+        for (size_t i = 0; i < range_count; ++i) {
+            const VertexRange& r = ranges[i];
+            std::memcpy(geometry_.vertices.data() + r.first_vertex, r.data, size_t(r.count) * sizeof(scene::Vertex));
+            if (has_pos) {
+                float* x = geometry_.positions.data();
+                for (u32 j = 0; j < r.count; ++j) {
+                    const size_t idx = size_t(r.first_vertex) + j;
+                    x[idx] = r.data[j].pos[0], x[n + idx] = r.data[j].pos[1], x[2 * n + idx] = r.data[j].pos[2];
+                }
+            }
+        }
+        if (!has_pos) geometry_.fill_positions();
+    }
+    Upload stack[16];
+    std::vector<Upload> heap;
+    Upload* uploads = range_count <= 16 ? stack : (heap.resize(range_count), heap.data());
+    const bool full_cover = (range_count == 1 && ranges[0].first_vertex == 0 && ranges[0].count == vertex_count_);
+    for (size_t i = 0; i < range_count; ++i) {
+        const VertexRange& r = ranges[i];
+        // Cycle only on the first upload when replacing all drawn data: subsequent uploads in the
+        // same copy pass must target the freshly cycled buffer rather than cycling it again.
+        const bool cycle = (i == 0) && (discard_rest || full_cover);
+        uploads[i] = Upload{vertices_, r.data, u32(r.count * sizeof(scene::Vertex)),
+                            u32(r.first_vertex * sizeof(scene::Vertex)), cycle};
+    }
+    const bool ok = stage(uploads, int(range_count));
+    if (!ok) updated_.reset();
+    return ok;
+}
+
+bool GpuModel::update_vertex_range(const scene::Vertex* data, u32 first_vertex, u32 count, bool discard_rest) {
+    const VertexRange r{data, first_vertex, count};
+    return update_vertex_ranges(&r, 1, discard_rest);
+}
+
+void GpuModel::set_primitive_range(size_t mesh_index, size_t prim_index, u32 first_index, u32 index_count) {
+    if (mesh_index >= meshes_.size() || prim_index >= meshes_[mesh_index].primitives.size()) return;
+    scene::Primitive& p = meshes_[mesh_index].primitives[prim_index];
+    if (p.first_index == first_index && p.index_count == index_count) return;
+    updated_.reset();
+    note_gpu_change();
+    p.first_index = first_index;
+    p.index_count = index_count;
+}
+
+void GpuModel::set_primitive_index_count(size_t mesh_index, size_t prim_index, u32 index_count) {
+    if (mesh_index >= meshes_.size() || prim_index >= meshes_[mesh_index].primitives.size()) return;
+    set_primitive_range(mesh_index, prim_index, meshes_[mesh_index].primitives[prim_index].first_index, index_count);
+}
+
+void GpuModel::set_mesh_bounds(size_t mesh_index, const Vec3& center, float radius, bool clear_primitive_spheres) {
+    if (mesh_index >= meshes_.size()) return;
+    MeshInfo& m = meshes_[mesh_index];
+    const bool clearing = clear_primitive_spheres && !m.primitive_spheres.empty();
+    if (m.center.x == center.x && m.center.y == center.y && m.center.z == center.z &&
+        m.radius == radius && !clearing)
+        return;
+    updated_.reset();
+    note_gpu_change();
+    m.center = center;
+    m.radius = radius;
+    if (clearing) m.primitive_spheres.clear();
 }
 
 bool GpuModel::update_textures(const std::vector<TextureUpdate>& updates) {
@@ -679,7 +785,7 @@ bool GpuModel::update_pieces(const std::vector<const MeshPiece*>& pieces, bool i
             if (pieces[k]->changed && !pieces[k]->vertices.empty())
                 parts.push_back({vertices_, &geometry_.vertices[size_t(meshes_[k].vertex_offset)],
                                  u32(pieces[k]->vertices.size() * sizeof(scene::Vertex)),
-                                 u32(size_t(meshes_[k].vertex_offset) * sizeof(scene::Vertex)), true});
+                                 u32(size_t(meshes_[k].vertex_offset) * sizeof(scene::Vertex)), false});
         if (parts.empty() || stage(parts.data(), int(parts.size()))) return true;
         meshes_.clear(), node_start_.clear(), node_meshes_.clear(), geometry_ = {};
         return pieces_indices_sent_ = false;
