@@ -372,6 +372,7 @@ struct DrawItem {
     // multipliers for the ambient, diffuse and specular light colours, and a factor on the car
     // reflection passes (GT3: 1 - dirt).
     float light_scale[3] = {1, 1, 1};
+    bool plain = false; // without its additive and reflection passes (a car in the wet road's blurred picture)
     float reflection_scale = 1;
     const ItemLights* lights = nullptr; // own light set (must outlive the draw call)
     // Drawn whole at its place in the item list, as the PS2 sends a model: its opaque meshes,
@@ -432,6 +433,7 @@ struct DrawItem {
     u8 dest_alpha_blend = 0;
     // An alpha-only primitive multiplies the frame alpha by its own instead of replacing it.
     bool scale_frame_alpha = false;
+    bool fade_frame_alpha = false; // ...or takes it away: times (1 - theirs)
     // WetRoad stencil masking (when GpuContext::stencil() is on): 1 = alpha-zero clear + clear stencil bit 0,
     // 2 = mask mesh sets stencil bit 0, 3 = composite quad tests stencil bit 0 == 1 (skips non-road pixels).
     u8 wet_stencil = 0;

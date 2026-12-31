@@ -68,6 +68,10 @@ bool add_mod_event(CarDatabase& db, const ModEventDef& def, std::string* error, 
 // CarDatabase::load does this for every enabled mod after the mod cars, from the VFS's mod list
 // (Vfs::kModCarsList). Errors are logged and kept in db.mod_car_errors(), warnings in db.mod_car_warnings(), each
 // "<file>: <text>".
+// The leagues' pace the mods ask for (CarDatabase::league_pace), once every event is there: the opponents of the league's
+// races, the disc's and mods', use that much more (or less) of their throttle, brakes and corners, as far as those go, and
+// ease off that much less when they lead. docs/MODDING.md "How hard a league is".
+void apply_league_pace(CarDatabase& db);
 void load_mod_event_files(CarDatabase& db, const std::vector<std::string>& files, const std::string& mod = {});
 
 // The arcade race whose driving a race's skill (0 Easy .. 3 Professional) takes, as Quick race's

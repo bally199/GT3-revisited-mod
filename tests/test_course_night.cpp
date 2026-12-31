@@ -232,6 +232,17 @@ TEST(course_forecast_section) {
     rules::Rainfall w;
     w.points = f.rains[0], w.build();
     CHECK(w.wet[100] == 0 && w.wet[512] > 500 && w.wet[640] > w.wet[800] && w.wet[800] > w.wet[1024] && w.wet[1024] < 100);
+    // A short race's road takes more of it to dry than a long one's, and a race's record says how long.
+    rules::Rainfall quick, slow;
+    quick.pace(300), slow.pace(3000);
+    CHECK(quick.wets > slow.wets && quick.dries > slow.dries && slow.dries == 96 && quick.dries <= 300);
+    quick.points = w.points, quick.build();
+    CHECK(quick.wet[1024] > w.wet[1024] && quick.wet[100] == 0);
+    std::string why;
+    const auto book = rules::read(IniDocument::parse("[weather]\nrain = 200:0 300:800 600:0\nwets = 50\ndries = 250\n"), "", why);
+    CHECK(book && book->weather.wets == 50 && book->weather.dries == 250 && book->weather.wet[1024] > w.wet[1024]);
+    const auto old = rules::read(IniDocument::parse("[weather]\nrain = 200:0 300:800 600:0\n"), "", why);
+    CHECK(old && old->weather.wet == w.wet); // (a replay from before)
     using rules::Tires;
     CHECK(rules::wet_grip(Tires::Any, 0) == 1000 && rules::wet_grip(Tires::Any, 1000) == 800);
     CHECK(rules::wet_grip(Tires::Dry, 0) > rules::wet_grip(Tires::Wet, 0) && rules::wet_grip(Tires::Dry, 600) < rules::wet_grip(Tires::Wet, 600));

@@ -57,7 +57,7 @@ void DetailBudget::planned(size_t extra, bool wants_more) {
 }
 
 void DetailBudget::start_window() {
-    window_ms_ = totals_ = 0;
+    window_ms_ = totals_ = busy_ms_ = 0;
     frames_ = missed_ = wanting_ = 0;
 }
 
@@ -126,7 +126,7 @@ DetailBudget::State DetailBudget::frame(double frame_ms) {
     ease(frame_ms);
     if (window_ms_ < 1000) return state_ = state_ == State::Growing || (quick_ && wants_more_) ? State::Growing : steady;
 
-    const double avg = window_ms_ / frames_;
+    const double avg = window_ms_ / frames_, busy = busy_ms_ / frames_ / target_ms_;
     const size_t total = size_t(totals_ / frames_);
     const int missed = missed_;
     const bool wanting = wanting_ * 2 > frames_;
@@ -169,7 +169,14 @@ DetailBudget::State DetailBudget::frame(double frame_ms) {
         return state_ = State::Growing;
     }
     slow_ = 0;
+    if (busy > kBusyTooMuch && extra_ > 0) { // (nearly full: a step down before it misses)
+        ceiling_ = std::max(std::min(budget_, total), kLeastStep), ceiling_windows_ = hold_;
+        budget_ = size_t(double(std::min(budget_, std::max(total, kLeastStep))) * 0.9);
+        settle_ = 1, cut_ = true, quick_ = false;
+        return state_ = State::Growing;
+    }
     if (missed > 0) return state_ = steady; // the odd miss: as it is
+    if (busy > kBusyMost) return state_ = steady;
     if (!wanting || cap_ != kNoCap) return state_ = steady;
     const size_t from = std::max(budget_, total);
     const size_t up = from + std::max(size_t(double(from) * (quick_ ? 0.15 : 0.05)), kLeastStep);

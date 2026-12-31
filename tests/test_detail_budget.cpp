@@ -44,6 +44,31 @@ TEST(detail_budget_grows_to_what_is_wanted) {
     CHECK(p.budget.budget() == settled);
 }
 
+// A core that is full before the GPU is (the Switch's): the detail stops short of the first missed frame.
+TEST(detail_budget_leaves_the_cpu_room) {
+    DetailBudget b;
+    b.reset(60);
+    size_t last = 0;
+    int slow = 0;
+    double busy = 0;
+    const auto run = [&](double seconds, double fixed_ms) {
+        for (double t = 0; t < seconds * 1000;) {
+            const size_t extra = std::min<size_t>(b.room(last), 400000) / 4000 * 4000;
+            b.planned(extra, extra < 400000);
+            last = 60000 + extra;
+            busy = fixed_ms + double(extra) / 20000.0; // (400,000 more: 20 ms)
+            const double ms = std::ceil(busy / (1000.0 / 60.0) - 1e-9) * 1000.0 / 60.0;
+            b.busy(busy), b.frame(ms);
+            slow += ms > 20;
+            t += ms;
+        }
+    };
+    run(90, 8);
+    CHECK(slow == 0 && b.extra() > 0 && busy > 10 && busy < 16);
+    run(60, 13); // more cars about: some of it goes, before a frame is late for it
+    CHECK(slow <= 60 && busy < 15);
+}
+
 TEST(detail_budget_stays_under_the_limit) {
     Phone p;
     p.budget.reset(60);

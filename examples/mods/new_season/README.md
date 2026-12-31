@@ -35,7 +35,7 @@ the event files (see "Adding events" in [docs/MODDING.md](../../../docs/MODDING.
 | Professional | Monaco in the Rain | 1 (wet) | 16 |
 | Professional | The Truly Annoying Race | 1 (200 PS limit) | 32 |
 
-The turning light needs a build that knows `[change]`, the changing weather one that knows `[forecast]`. The power limits need a build with the `max_power` rule; an older one leaves them out. The last race asks for a build that makes
+The turning light needs a build that knows `[change]`, the changing weather one that knows `[forecast]`, the league one that knows `[pace]`. The power limits need a build with the `max_power` rule; an older one leaves them out. The last race asks for a build that makes
 passing lines where a course has none (Complex String): on an older one its cars drive in one long queue.
 
 Every circuit but the test course comes in other weather and at other hours, for Quick Race and time trials too. They are
@@ -53,6 +53,9 @@ The eleven of the first row also come "changeable": a GT Mode or Quick Race ther
 shower, or the other way round, and never the same way twice (docs/MODDING.md "Changing weather"). In the Beginner and
 Amateur events every tire loses a little grip on the wet road. In Slicks or Wets? and the two endurance races dry tires
 lose a lot of it, and the pits have wet ones ready.
+
+The Beginner league's opponents drive some 4% quicker than GT3's own, in the disc's races and the mods' (docs/MODDING.md "How hard
+a league is"). Take `events/league_pace.ini` away for GT3's own.
 
 Fifteen of them also turn from day to night as you race ("day to night" after the name: the eleven of the first row and the
 four rally tracks), over a race however long, or over twelve minutes in a time trial. "Midfield Raceway (round the clock)"

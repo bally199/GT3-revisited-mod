@@ -57,10 +57,14 @@ public:
     // `night`: a day course lit for the night, with its lamps (formats/course/night.h).
     bool load(render::GpuContext& ctx, const Vfs& vfs, ByteSpan course, ByteSpan env0, const course::NightLook* night = nullptr,
               const std::vector<course::NightLamp>* lamps = nullptr);
-    // Ours, a road that wets and dries (formats/course/forecast.h): how wet it is (0..1; 1: as loaded), and the sky's light
-    // on it (`rgb`: in place of the one it was made with).
-    void set_wet(float share, const float rgb[3] = nullptr);
+    // Ours, a road that wets and dries (load_made's dry_road; formats/course/forecast.h). `water` 0..1 stands on it: first in
+    // the dips, in the end all over, and last in the dips again; `damp` the share of it that is darker for being damp; `line`
+    // how far the cars have dried their line round the course; `rgb` the sky's light on it (none: the one it was made with).
+    void set_wet(float water, float damp, float line, const float rgb[3] = nullptr);
     float wet() const { return level_; }
+    float damp() const { return damp_level_; }
+    // Its darker, damp road alone (add_frame_items has it too).
+    void add_damp_items(std::vector<render::DrawItem>& items, const render::Mat4& view, const render::Frustum& fr);
     // Ours: the pass for a course whose road was made wet (a recipe's road = wet) and that has no reflection of its own: made
     // from its scenery and road, with the settings of `env0` (the recipe's `like`) and the visibility lists of the scenery.
     bool load_made(render::GpuContext& ctx, const Vfs& vfs, ByteSpan course, ByteSpan env0, const course::NightLook* night,
@@ -113,7 +117,7 @@ private:
     void finish(render::GpuContext& ctx, const Vfs& vfs); // the blur quads, the streaks
     struct FrameQuads {
         render::Frustum fr;
-        std::unique_ptr<render::GpuModel> clear, frame;
+        std::unique_ptr<render::GpuModel> clear, frame, dark;
         u64 used = 0;
     };
     FrameQuads& frame_quads(const render::Frustum& fr);
@@ -125,8 +129,11 @@ private:
     ClutAnimations cluts_;
     std::unique_ptr<render::GpuModel> reflection_, mask_;
     // The made reflection's: how much of it shows by the angle it is seen at (a dome round the eye), and its smear.
-    std::unique_ptr<render::GpuModel> grazing_, smear_, share_;
-    float level_ = 1;
+    std::unique_ptr<render::GpuModel> grazing_, smear_;
+    // The changing road's: the mask again for the damp, and the road the cars run on, by how near their line it is.
+    std::unique_ptr<render::GpuModel> damp_, line_;
+    float level_ = 1, damp_level_ = 0, line_level_ = 0;
+    float drawn_[3] = {-1, -1, -1}; // the levels the three pictures were last made for
     course::Visibility reflection_vis_, mask_vis_; // slots 10 and 14
     FrameQuads quads_[2];                       // the frame's alpha clear and composite, per view frustum
     u64 quad_uses_ = 0;

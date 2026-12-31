@@ -15,6 +15,7 @@ namespace gt3r::race_screen {
 
 // What the course's weather may need, loaded with the course (after its own weather and wet road: it takes their place).
 void RaceScreen::load_road_weather(App& app, ByteSpan course, ByteSpan env, const course::NightLook* relit) {
+    smoke_.set_spray(1);
     forecast_ = db_.course_forecast(courses_[size_t(course_sel_)].label);
     rain_now_ = wet_now_ = cloud_now_ = 0;
     road_weather_set_ = cloud_light_ = false;
@@ -23,7 +24,7 @@ void RaceScreen::load_road_weather(App& app, ByteSpan course, ByteSpan env, cons
     if (!forecast_.sky.empty())
         if (const std::optional<Bytes> file = app.vfs()->read(course_path(*app.vfs(), forecast_.sky))) course_scene_->load_clouds(*app.gpu(), *file, forecast_.sky);
     if (!wet_.active()) wet_.load_made(*app.gpu(), *app.vfs(), course, env, relit, &course_scene_->night_lamps(), true);
-    wet_.set_wet(0);
+    wet_.set_wet(0, 0, 0);
     const bool by_night = !turning() && relit && !relit->day();
     cloud_light_ = !turning() && !by_night && sun_.params().has_env && !point_lights_.active();
     if (cloud_light_) change_day_ = change_night_ = sun_.params();
@@ -58,15 +59,18 @@ void RaceScreen::update_road_weather() {
     weather_.rain = rain_now_ < 0.01f ? 0 : rain_now_;
     weather_.darkness = forecast_.darkness * cloud_now_ * (turning() ? 1 - 0.6f * dusk_.night : 1.0f);
     weather_.lightning = forecast_.lightning && rain_now_ > 0.5f;
+    smoke_.set_spray(std::clamp((wet_now_ - 0.15f) / 0.5f, 0.0f, 1.0f));
     if (course_scene_) {
         course_scene_->set_clouds(cloud_now_ * (turning() ? 1 - 0.35f * dusk_.night : 1.0f));
         // The road mirrors the sky it has now.
         const float *sky = course_scene_->sky_color(), *cloud = course_scene_->cloud_color();
         float rgb[3];
         for (size_t k = 0; k < 3; ++k) rgb[k] = (sky[k] + (cloud[k] - sky[k]) * cloud_now_) * (turning() ? 0.12f + 0.88f * std::min(dusk_.day[k], 1.0f) : 1.0f);
-        // (A damp road is dull: it shines when there is water on it.)
-        const float shine = std::clamp((wet_now_ - 0.12f) / 0.6f, 0.0f, 1.0f);
-        wet_.set_wet(shine * shine * (3 - 2 * shine), cloud_light_ || turning() ? rgb : nullptr);
+        // The first drops darken it, the water stands in its dips, then all over it. Once the rain is over the cars dry their
+        // line (faster than it rains lightly), the dips keep theirs longest, and the damp stays when the last of it is gone.
+        const auto ease = [](float x) { return x = std::clamp(x, 0.0f, 1.0f), x * x * (3 - 2 * x); };
+        const float line = std::clamp(1 - 2.5f * rain_now_, 0.0f, 1.0f) * ease((0.86f - wet_now_) / 0.5f);
+        wet_.set_wet(std::clamp((wet_now_ - 0.10f) / 0.72f, 0.0f, 1.0f), ease(wet_now_ / 0.36f), line, cloud_light_ || turning() ? rgb : nullptr);
     }
     if (replaying_ || paused_ || all) return;
     const auto tell = [&](int what, const char* text) {

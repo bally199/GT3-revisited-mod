@@ -1516,8 +1516,9 @@ darkness = 0.12        ; the share of the light the clouds take
 ```
 
 Every race draws one of the rains, so nobody knows what is coming; its replay, and a race put away and taken up again,
-keep theirs. Clouds come in before the first drops. The road wets in about a thirtieth of the race and dries in about a
-tenth, and its shine, its reflections and the cars' spray come and go with the water on it. Races against the computer
+keep theirs. Clouds come in before the first drops. The road is wet within half a minute or so and takes some minutes to dry: it
+darkens in patches, water stands in its dips and then all over it, and after the rain the cars dry a line round the
+course while the puddles beside it go last. The cars' spray comes and goes with it. Races against the computer
 have the weather; time trials, free runs, two-player and online races stay dry.
 
 What the water does to the cars is the event's to say. As it is, every tire loses up to a fifth of its grip, which is what
@@ -1882,6 +1883,19 @@ opponents = r34_gtr_v_99   ; a lineup of its own (single races only)
 - The race codes are `X<mod>_<name>_0001`... (a championship `..._0500`, its rounds
   `..._0501`...), so two mods can't clash. Renaming the file or the mod folder
   starts its results over.
+
+### How hard a league is
+
+A file in `events/` with a `[pace]` section makes a whole league's opponents drive harder, or easier: the disc's races and
+every mod's there.
+
+```ini
+[pace]
+beginner = 107 ; also amateur, pro, end and dirt; 80 to 120, GT3's own at 100
+```
+
+They use that much more of the throttle, the brakes and the corners' speed, as far as GT3's own fast drivers go, and those
+who lead ease off less for you to catch them. 107 makes a Beginner race some 4% quicker.
 
 ### Cars in the disc's races
 

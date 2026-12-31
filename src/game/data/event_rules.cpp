@@ -26,9 +26,14 @@ void Rainfall::build() {
         rain[size_t(i)] = r;
         const long long to = r > 0 ? 300000 + 700LL * r : 0; // light rain leaves a damp road, never a flooded one
         if (i == 0) water = to;                              // (a race that starts in it starts on a wet road)
-        else water += (to - water) / (to > water ? 32 : 96);
+        else water += (to - water) / (to > water ? wets : dries);
         wet[size_t(i)] = int(water / 1000);
     }
+}
+
+void Rainfall::pace(double seconds) {
+    const double step = std::max(seconds, 1.0) / kSteps;
+    wets = std::clamp(int(35 / step + 0.5), 24, 110), dries = std::clamp(int(100 / step + 0.5), 96, 300);
 }
 
 std::string Rainfall::write(const std::vector<std::array<int, 2>>& points) {
@@ -168,6 +173,12 @@ Options read(const IniDocument& ini, const std::string& prefix, std::string& err
                 ok = Rainfall::read(value, b->weather.points);
                 if (ok) b->weather.build();
                 else error = "rain needs shares and amounts in thousandths, as 220:0 300:800";
+            } else if (name == "weather" && key == "wets") {
+                read_number(b->weather.wets, 1, 1024);
+                b->weather.build();
+            } else if (name == "weather" && key == "dries") {
+                read_number(b->weather.dries, 1, 1024);
+                b->weather.build();
             } else if (name == "weather")
                 return fail("Unknown key " + key);
             else if (name == "rules" && key == "missed_stop_s") read_number(b->missed_stop_s, 1, 3600);

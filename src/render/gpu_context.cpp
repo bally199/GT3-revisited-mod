@@ -983,8 +983,9 @@ SDL_GPUGraphicsPipeline* GpuContext::create_pipeline(const PipelineKey& key) {
             b.dst_color_blendfactor = SDL_GPU_BLENDFACTOR_ZERO;
             b.color_blend_op = SDL_GPU_BLENDOP_ADD;
         }
-        b.src_alpha_blendfactor = key.alpha == AlphaWrite::Scale ? SDL_GPU_BLENDFACTOR_DST_ALPHA : SDL_GPU_BLENDFACTOR_ONE;
-        b.dst_alpha_blendfactor = SDL_GPU_BLENDFACTOR_ZERO;
+        b.src_alpha_blendfactor = key.alpha == AlphaWrite::Scale ? SDL_GPU_BLENDFACTOR_DST_ALPHA
+                                  : key.alpha == AlphaWrite::Fade ? SDL_GPU_BLENDFACTOR_ZERO : SDL_GPU_BLENDFACTOR_ONE;
+        b.dst_alpha_blendfactor = key.alpha == AlphaWrite::Fade ? SDL_GPU_BLENDFACTOR_ONE_MINUS_SRC_ALPHA : SDL_GPU_BLENDFACTOR_ZERO;
         b.alpha_blend_op = SDL_GPU_BLENDOP_ADD;
         b.color_write_mask = key.alpha >= AlphaWrite::Only
                                  ? SDL_GPU_COLORCOMPONENT_A

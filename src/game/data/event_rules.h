@@ -37,6 +37,10 @@ struct Rainfall {
     bool any() const { return !points.empty(); }
     // The points' tables: the road wets in about a thirtieth of the race and dries in about a tenth.
     void build();
+    // How many steps the road takes to be some two thirds of the way wet in the rain, and dry after it: as in the first
+    // races with rain, unless their record says otherwise (`pace`: a short race's road takes more of it).
+    int wets = 32, dries = 96;
+    void pace(double seconds); // a race about that long: half a minute, and one and a half or more
     static std::string write(const std::vector<std::array<int, 2>>& points); // "220:0 300:800 ..."
     static bool read(const std::string& s, std::vector<std::array<int, 2>>& points);
 };

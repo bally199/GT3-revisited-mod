@@ -113,7 +113,7 @@ void RaceScreen::render_vr_eyes(App& app, Ui& ui, const render::DrawOptions& o) 
         for (const auto& [k, t] : sky) items_[k].transform = render::translate(eye - head_pos) * t;
         const SDL_FRect full{0, 0, float(e.width), float(e.height)};
         if (!vr_views_[i]) vr_views_[i] = std::make_unique<render::View3D>(*app.gpu());
-        const size_t wet_items = wet_.active() && wet_.wet() > 0.02f ? add_wet_road(eye, view, proj, fr, o) : 0;
+        const size_t wet_items = wet_.active() && (wet_.wet() > 0.004f || wet_.damp() > 0.004f) ? add_wet_road(eye, view, proj, fr, o) : 0;
         // Straight into the eye's canvas (no composite pass); the glows go on top with the 2D
         // renderer, whose work runs after this.
         auto* tex = static_cast<SDL_GPUTexture*>(

@@ -346,6 +346,9 @@ public:
                 if (const auto rain = course::draw_rain(forecast, cfg_.weather_seed ? *cfg_.weather_seed : shuffle_grid_seed()); !rain.empty()) {
                     IniDocument doc = rs.behavior ? rs.behavior->source : IniDocument{};
                     doc.set("weather", "rain", rules::Rainfall::write(rain));
+                    rules::Rainfall pace; // (a timed race: some 24 minutes)
+                    pace.pace(opts_.laps > 0 ? double(opts_.laps) * double(course_->query->lap_length().host()) / 42 : 24 * 60.0);
+                    doc.set("weather", "wets", std::to_string(pace.wets)), doc.set("weather", "dries", std::to_string(pace.dries));
                     std::string why;
                     rs.behavior = rules::read(doc, "", why);
                     if (rs.behavior) LOG_INFO("Race (exact): the rain %s, %s", rules::Rainfall::write(rain).c_str(), rs.behavior->wet_tires ? "dry and wet tires" : "on every tire");

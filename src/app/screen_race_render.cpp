@@ -1392,7 +1392,7 @@ void RaceScreen::render_drive(App& app, Ui& ui) {
     hidden_opponent_ = -1;
     Uint64 h_c1 = SDL_GetTicksNS();
     hitch::collect_ms = double(h_c1 - h_e1) / 1e6;
-    const size_t wet_items = wet_.active() && wet_.wet() > 0.02f ? add_wet_road(eye, rect.w / rect.h, o) : 0;
+    const size_t wet_items = wet_.active() && (wet_.wet() > 0.004f || wet_.damp() > 0.004f) ? add_wet_road(eye, rect.w / rect.h, o) : 0;
     const Uint64 h_w1 = SDL_GetTicksNS();
     // This view's post-process passes (presentation §G16): the dissolve's frozen picture at
     // trunc(128 x^3) / 128, view mode 1's trail at trunc(128 a) / 128; every picture kept.
@@ -1674,6 +1674,12 @@ void RaceScreen::render_drive(App& app, Ui& ui) {
 size_t RaceScreen::add_wet_road(const render::Vec3& eye, const render::Mat4& view, const render::Mat4& proj,
                                 const render::Frustum& fr, const render::DrawOptions& o) {
     wet_items_.clear();
+    if (wet_.wet() <= 0.004f) { // (damp alone: nothing to mirror)
+        std::vector<render::DrawItem> damp;
+        wet_.add_damp_items(damp, view, fr);
+        items_.insert(items_.begin() + std::ptrdiff_t(scenery_items_), damp.begin(), damp.end());
+        return damp.size();
+    }
     const render::Vec3 fwd{-view.at(2, 0), -view.at(2, 1), -view.at(2, 2)};
 #if GT3R_UWP || GT3R_SWITCH
     // Every other frame, and never twice running, the buffer of the frame before (not in photos and exports, whose
@@ -1691,7 +1697,7 @@ size_t RaceScreen::add_wet_road(const render::Vec3& eye, const render::Mat4& vie
 #endif
     std::vector<WetRoad::Car> cars;
     CarLook mirrored;
-    mirrored.nearest = all_nearest_;
+    mirrored.nearest = all_nearest_ && !wet_.made();
     mirrored.lod = 2; // (GT3's, at any size)
     auto add = [&](const CarVisual* v, const sim::VehicleState& s, const sim::VehicleSetup& su, size_t idx) {
         if (!v) return;
@@ -1699,8 +1705,16 @@ size_t RaceScreen::add_wet_road(const render::Vec3& eye, const render::Mat4& vie
         if (!CarVisual::road_mirror(s, mir)) return;
         // (Where the reflection is made, on bigger pictures than GT3's: a far car is its lamps' streaks alone, a few blurred texels.)
         const render::Vec3 away{s.position.x - eye.x, s.position.y - eye.y, s.position.z - eye.z};
-        const bool near = !wet_.made() || (dot(away, away) < 60.0f * 60.0f && dot(away, fwd) > -6.0f);
-        if (wet_.params().cars && near) v->add_mirror_items(wet_items_, s, su, eye, mirrored);
+        const float far2 = dot(away, away);
+        const bool near = !wet_.made() || (far2 < 60.0f * 60.0f && dot(away, fwd) > -6.0f);
+        if (wet_.params().cars && near) {
+            const size_t first = wet_items_.size();
+            v->add_mirror_items(wet_items_, s, su, eye, mirrored);
+            if (wet_.made()) { // (a smear of a few texels: the paint without what it reflects, and no wheels further off)
+                if (far2 > 25.0f * 25.0f && wet_items_.size() > first + 1) wet_items_.resize(first + 1);
+                for (size_t i = first; i < wet_items_.size(); ++i) wet_items_[i].plain = true;
+            }
+        }
         if (!v->lamps().empty()) cars.push_back({&v->lamps(), v->body_matrix(s, su), mir, brake_lamps_.factor(idx), brake_lamps_.now(idx)});
     };
     add(car_visual_.get(), render_state_, vehicle_->setup(), 0);

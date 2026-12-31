@@ -43,6 +43,11 @@ public:
     size_t room(size_t last_total);
     // What of it was used, and whether more detail was wanted than there was room for.
     void planned(size_t extra, bool wants_more);
+    // The main thread's own time in the frame about to be given to frame() (its present's wait left out; not told: 0). Detail
+    // costs draws as well as triangles, and a slow core (the Switch's) is full before its GPU is: no more is tried above
+    // kBusyMost of the target, and some goes above kBusyTooMuch, before a frame is missed for it.
+    void busy(double ms) { busy_ms_ += ms > 0 ? ms : 0; }
+    static constexpr double kBusyMost = 0.70, kBusyTooMuch = 0.88;
     // One frame's wall time.
     State frame(double frame_ms);
     // The frame time for the dynamic resolution to judge after frame(), one of the two at a time: none (below 0) while the
@@ -64,7 +69,7 @@ private:
     bool fed_ = false, wants_more_ = false;     // the picture since the last frame; its planned()
     double late_ms_ = 0;                        // the last frame, when late: judged with the next
     // This window's.
-    double window_ms_ = 0, totals_ = 0;
+    double window_ms_ = 0, totals_ = 0, busy_ms_ = 0;
     int frames_ = 0, missed_ = 0, wanting_ = 0;
     int settle_ = 0;                            // windows not judged after a load, a pause or a step down
     bool cut_ = false;                          // `settle_` is a step down's

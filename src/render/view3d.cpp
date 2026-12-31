@@ -2761,6 +2761,7 @@ void View3D::encode(SDL_GPUCommandBuffer* cmd, SDL_GPURenderPass* pass, const Ma
     // (PipelineKey::cover_alpha), where nothing covers the picture.
     auto draw_prim_one = [&](const Visible& v, const scene::Primitive& p, int half, u8 pre_flags = 0) {
         if (v.item->hide_glass && (p.flags & scene::kGlass)) return;
+        if (v.item->plain && (p.flags & (scene::kAdditive | scene::kEnvironmentMap))) return;
         // The mask: what covers the picture (not the depth-only, alpha-only or added passes).
         if (spin_mask && (p.flags & (scene::kDepthOnly | scene::kAlphaOnly | scene::kAdditive | scene::kMultiplyDest)))
             return;
@@ -2796,7 +2797,7 @@ void View3D::encode(SDL_GPUCommandBuffer* cmd, SDL_GPURenderPass* pass, const Ma
             key.blend = BlendMode::Opaque, key.depth_only = true;
         } else if (p.flags & scene::kAlphaOnly) {
             if (!v.item->frame_alpha && (!(p.flags & scene::kFrameAlpha) || key.coverage)) return;
-            key.blend = BlendMode::Opaque, key.alpha = v.item->scale_frame_alpha ? AlphaWrite::Scale : AlphaWrite::Only;
+            key.blend = BlendMode::Opaque, key.alpha = v.item->scale_frame_alpha ? AlphaWrite::Scale : v.item->fade_frame_alpha ? AlphaWrite::Fade : AlphaWrite::Only;
             frame_alpha_written_ = true;
         } else if ((v.item->frame_alpha || (p.flags & scene::kFrameAlpha)) && !key.coverage) {
             if ((p.flags & scene::kAdditive) && (p.flags & scene::kDestAlphaAdd)) {

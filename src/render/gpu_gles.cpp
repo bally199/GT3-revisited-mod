@@ -418,6 +418,8 @@ struct SDL_GPUDevice {
     Uint64 submit_ns = 0;  // CPU time in run_pass this frame (our GL calls, ANGLE's work for them)
     double log_submit = 0; // its sum over the log's frames (ms)
     std::map<std::string, std::pair<double, double>> log_passes; // key -> ms, draws (summed)
+    std::map<std::string, std::pair<double, double>> cpu_passes; // the same, by the CPU's time in the pass's GL calls
+    int cpu_pass = 0, cpu_frames = 0;                            // the pass of the frame; the frames summed
     std::string description;          // gles::description()
     GLint ubo_align = 256;
     bool aniso = false;
@@ -816,13 +818,28 @@ void time_end(SDL_GPUDevice* dev, GLuint q, int w, int h, int draws, bool msaa) 
 
 // After a present: the frame's queries go in line; the frames whose queries are all in summed.
 void time_frame(SDL_GPUDevice* dev) {
-    if (!dev->timing) return;
     if (!dev->timing_log_checked) { // (args.txt's --env pairs are set after the device opens)
         dev->timing_log_checked = true;
         const char* e = SDL_getenv("GT3R_GPU_TIMES");
         dev->timing_log = e && *e && *e != '0';
         if (dev->timing_log) LOG_INFO("OpenGL ES: GPU times logged");
     }
+    dev->cpu_pass = 0;
+    if (dev->timing_log && ++dev->cpu_frames == 180) {
+        std::vector<std::pair<double, std::string>> top;
+        double ms = 0, draws = 0;
+        for (const auto& [key, e] : dev->cpu_passes) {
+            char line[128];
+            SDL_snprintf(line, sizeof line, "%s %.0f draws %.2f ms", key.c_str(), e.second / 180.0, e.first / 180.0);
+            top.push_back({e.first, line}), ms += e.first, draws += e.second;
+        }
+        std::sort(top.begin(), top.end(), [](const auto& a, const auto& b) { return a.first > b.first; });
+        std::string list;
+        for (size_t i = 0; i < top.size() && i < 14; ++i) list += (i ? "; " : "") + top[i].second;
+        LOG_INFO("CPU time in GL: %.2f ms and %.0f draws a frame; by pass: %s", ms / 180.0, draws / 180.0, list.c_str());
+        dev->cpu_passes.clear(), dev->cpu_frames = 0;
+    }
+    if (!dev->timing) return;
     dev->pending_times.push_back(std::move(dev->frame_times));
     dev->frame_times.clear();
     dev->log_submit += double(dev->submit_ns) / 1e6;
@@ -957,7 +974,14 @@ void run_pass(SDL_GPURenderPass* pass) {
     if (dev->probe & 2) glFinish();
     else if (dev->probe & 4) glFlush();
     check_gl(dev, "a render pass");
-    if (cpu0) dev->submit_ns += SDL_GetTicksNS() - cpu0;
+    if (cpu0) {
+        const Uint64 ns = SDL_GetTicksNS() - cpu0;
+        dev->submit_ns += ns;
+        char key[64];
+        SDL_snprintf(key, sizeof key, "#%02d %dx%d", dev->cpu_pass++, int(w), int(h));
+        auto& e = dev->cpu_passes[key];
+        e.first += double(ns) / 1e6, e.second += double(pass->draws.size());
+    }
 }
 
 } // namespace
@@ -1078,7 +1102,7 @@ bool update_levels(const std::vector<LevelUpdate>& levels) {
 }
 
 void frame_times() {
-    if (!g_device || !g_device->renderer || !g_device->timing) return;
+    if (!g_device || !g_device->renderer || (!g_device->timing && g_device->timing_log_checked && !g_device->timing_log)) return;
     begin_gl(g_device);
     time_frame(g_device);
 }

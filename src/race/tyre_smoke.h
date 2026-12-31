@@ -52,6 +52,8 @@ public:
     void update(double dt);
     // The light on the puffs, of that they were made for (a course that turns from day to night).
     void set_light(const std::array<float, 3>& light) { light_ = light; }
+    // The share of the wet road's spray there is (a road that wets and dries: little of it off a damp one).
+    void set_spray(float share) { spray_ = share; }
     using View = SmokeView;
     // GT3 drops a puff when its centre depth d is not inside (near, far) or when it would be
     // more than two screen widths across (proj_x * size / d >= 2): the camera never sees a
@@ -83,6 +85,7 @@ public:
 
 private:
     std::array<float, 3> light_{1, 1, 1};
+    float spray_ = 1;
     struct Class {
         float rgb[3] = {1, 1, 1};
         float opacity = 0, size = 0.3f, growth = 2.4f, vy = 0.9f, spin = 114, fade = 0.6f, gravity = 0, alphamix = 1;

@@ -132,6 +132,8 @@ void TyreSmoke::emit(const render::Vec3& contact, int surface_index, float inten
     int c = class_of(surface_index);
     const Class& k = classes_[size_t(c)];
     if (k.opacity < 0.01f) return;
+    if (surface_index >= 12) intensity *= spray_;
+    if (intensity <= 0.001f) return;
     Puff* slot = nullptr;
     for (Puff& p : puffs_)
         if (!p.live) {

@@ -1948,6 +1948,7 @@ SDL_AppResult App::iterate() {
     if (unseen_) frame_s = 0; // (its time says nothing about the scene's: not judged)
     // Automatic car detail first: a slow frame takes the added detail away before the resolution, and the detail grows
     // before the resolution does. One of them at a time judges the frames.
+    if (!frame_clock::fixed()) detail_.busy(double(present_start - now) / 1e6);
     detail_.frame(frame_s * 1000.0);
     if (const double ms = detail_.for_resolution(frame_s * 1000.0);
         dyn_on_ && !hold_scale_ && !shader_wait_.active() && !half_rate_ && ms >= 0) { // (at 30 fps on purpose, frames are not late)

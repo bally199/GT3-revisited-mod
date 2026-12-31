@@ -25,6 +25,7 @@ constexpr size_t kTimeLimit = 0x1E4, kLeague = 0x1E5, kClass = 0x1F4, kAspiratio
 constexpr size_t kMinSize = 0x1F8;
 constexpr size_t kTestKind = 0x19A, kStops = 0x1F8; // a pod race's (sim/exact/race_inputs.h)
 constexpr size_t kDriving = 0x19C, kDrivingEnd = 0x1B4; // CPU cars' grip and driver percentages per driveline class (ai §9.2)
+constexpr size_t kDrivers = 0x1A4; // of those the drivers': throttle, brakes, corners and offset, 4 each
 constexpr size_t kStartSpeed = 0x198, kCountdown = 0x1F2, kStartType = 0x1F3; // the start (docs/formats/database.md)
 constexpr size_t kWear = 0x1BD, kWearEnd = 0x1C4;                           // tire wear (physics §8.1)
 constexpr size_t kBand = 0x1B7, kBandEnd = 0x1BD; // the rubber band: slow-down, speed-up (sim::exact race_config +0x24 .. +0x2A)
@@ -990,6 +991,13 @@ int join_races(CarDatabase& db, const IniDocument& ini, const std::string& prefi
         if (warnings && !other && changed.empty()) warnings->push_back("[" + sec + "] races: none of this disc's races");
         for (Bytes& b : changed) db.put_record(TableId::Event, std::move(b)), ++joined;
     }
+    // [pace]: how hard the leagues' opponents drive.
+    for (const char* league : {"beginner", "amateur", "pro", "end", "dirt"})
+        if (const auto v = ini.get("pace", league)) {
+            const auto n = integer(std::string(trim(*v)));
+            if (n && *n >= 80 && *n <= 120) db.set_league_pace(league, int(*n)), ++joined;
+            else if (warnings) warnings->push_back(std::string("[pace] ") + league + ": a percentage from 80 to 120");
+        }
     // [prize1] .. [prize99]: a championship's or series' own prize cars in place of the disc's.
     for (int n = 1; n <= 99; ++n) {
         const std::string sec = "prize" + std::to_string(n);
@@ -1009,6 +1017,40 @@ int join_races(CarDatabase& db, const IniDocument& ini, const std::string& prefi
 
 } // namespace
 
+void apply_league_pace(CarDatabase& db) {
+    if (db.league_pace().empty()) return;
+    std::vector<Bytes> changed;
+    for (const Event& e : db.events()) {
+        if (e.label.empty() || e.bytes.size() < kMinSize) continue;
+        std::string league;
+        if (const auto* m = db.mod_event(e.label)) {
+            const std::string& page = m->def.league; // r/beginner/beginner
+            const size_t a = page.find('/'), b = page.find('/', a + 1);
+            if (a != std::string::npos) league = page.substr(a + 1, b == std::string::npos ? b : b - a - 1);
+        } else if (e.label[0] == 'G')
+            league = e.label.find("_e_") != std::string::npos ? "beginner" : e.label.find("_n_") != std::string::npos ? "amateur" : e.label.find("_h_") != std::string::npos ? "pro" : "";
+        else if (e.label[0] == 'E') league = "end";
+        else if (e.label[0] == 'D') league = "dirt";
+        const auto it = db.league_pace().find(league);
+        if (it == db.league_pace().end() || it->second == 100) continue;
+        const int pace = it->second;
+        Bytes b(e.bytes.begin(), e.bytes.end());
+        // Throttle, brakes and corners, four driveline classes each; none past what GT3's own fast races have (corners: 105).
+        for (size_t k = 0; k < 12; ++k) {
+            const int now = b[kDrivers + k] ? b[kDrivers + k] : 100, most = std::max(now, k < 8 ? 100 : 105);
+            put8(b, kDrivers + k, u8(std::clamp((now * pace + 50) / 100, 40, most)));
+        }
+        // The rubber band's slow-down of those ahead: a twentieth of it less for each percent.
+        const int less = std::clamp(100 - 5 * (pace - 100), 0, 200);
+        put8(b, kBand, u8(std::min(b[kBand] * less / 100, 60)));
+        changed.push_back(std::move(b));
+    }
+    const size_t n = changed.size();
+    for (Bytes& b : changed) db.put_record(TableId::Event, std::move(b));
+    if (n) db.rebuild();
+    LOG_INFO("Mod races: the leagues' own pace, %zu races", n);
+}
+
 void load_mod_event_files(CarDatabase& db, const std::vector<std::string>& files, const std::string& mod) {
     bool any = false;
     for (const std::string& f : files) {
@@ -1023,7 +1065,7 @@ void load_mod_event_files(CarDatabase& db, const std::vector<std::string>& files
         std::vector<std::string> warns;
         const std::string_view text(reinterpret_cast<const char*>(bytes->data()), bytes->size());
         // (a file of [join<N>] sections, without an [event], only adds cars to the disc's races)
-        if (IniDocument ini = IniDocument::parse(text); !ini.find("event") && (text.find("[join") != std::string_view::npos || text.find("[course") != std::string_view::npos || text.find("[prize") != std::string_view::npos)) {
+        if (IniDocument ini = IniDocument::parse(text); !ini.find("event") && (text.find("[join") != std::string_view::npos || text.find("[course") != std::string_view::npos || text.find("[prize") != std::string_view::npos || text.find("[pace") != std::string_view::npos)) {
             if (const int n = join_races(db, ini, "J" + mod + "_" + name, &warns)) {
                 LOG_INFO("Mod races %s: cars joined %d of the disc's races", f.c_str(), n);
                 db.rebuild(); // (the next file sees them)

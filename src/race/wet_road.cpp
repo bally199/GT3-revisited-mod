@@ -2,6 +2,7 @@
 
 #include "base/log.h"
 #include "formats/course/course_model.h"
+#include "formats/course/ai_lines.h"
 #include "formats/course/road.h"
 #include "formats/model/gltf.h"
 #include "formats/gs_memory.h"
@@ -309,35 +310,140 @@ scene::Model light_mirror(const scene::Model& m, const std::function<bool(float,
 // Wet tarmac is no mirror: water stands in its dips and the stones stick out of it elsewhere. A tile of that: the share
 // of the reflection each place gives.
 constexpr float kFilmTile = 13.0f; // metres
-scene::Texture water_film() {
-    constexpr u32 kSide = 128;
-    const auto hash = [](u32 x, u32 y, u32 seed) {
-        u32 h = x * 374761393u + y * 668265263u + seed * 2246822519u;
+constexpr u32 kFilmSide = 128;
+// One value a texel, 0..1, with as many texels below any value as that value's share: `t` of them are the lowest.
+std::vector<float> film_noise(std::initializer_list<std::array<float, 2>> octaves, u32 seed) {
+    const auto hash = [](u32 x, u32 y, u32 k) {
+        u32 h = x * 374761393u + y * 668265263u + k * 2246822519u;
         h = (h ^ (h >> 13)) * 1274126177u;
         return float((h ^ (h >> 16)) & 0xFFFF) / 65535.0f;
     };
-    const auto noise = [&](float x, float y, u32 cells, u32 seed) { // (it repeats after `cells`)
-        const float fx = x * float(cells), fy = y * float(cells);
-        const u32 ix = u32(fx), iy = u32(fy);
-        float tx = fx - float(ix), ty = fy - float(iy);
-        tx = tx * tx * (3 - 2 * tx), ty = ty * ty * (3 - 2 * ty);
-        const auto at = [&](u32 a, u32 b) { return hash(a % cells, b % cells, seed); };
-        const float p = at(ix, iy) + (at(ix + 1, iy) - at(ix, iy)) * tx, q = at(ix, iy + 1) + (at(ix + 1, iy + 1) - at(ix, iy + 1)) * tx;
-        return p + (q - p) * ty;
-    };
-    scene::Texture t;
-    t.name = "water_film", t.width = t.height = kSide;
-    std::vector<u32> px(kSide * kSide);
-    for (u32 y = 0; y < kSide; ++y)
-        for (u32 x = 0; x < kSide; ++x) {
-            const float u = float(x) / kSide, v = float(y) / kSide;
-            const float pools = 0.62f * noise(u, v, 4, 1) + 0.38f * noise(u, v, 9, 2), grain = 0.55f * noise(u, v, 32, 3) + 0.45f * noise(u, v, 64, 4);
-            const float p = std::clamp((pools - 0.36f) / 0.34f, 0.0f, 1.0f), pool = p * p * (3 - 2 * p);
-            const float a = 0.36f + 0.64f * pool - 0.22f * (1 - pool) * grain;
-            px[size_t(y) * kSide + x] = 0x00FFFFFFu | u32(std::clamp(a, 0.0f, 1.0f) * 255 + 0.5f) << 24;
+    std::vector<float> out(kFilmSide * kFilmSide, 0.0f);
+    for (const auto& [count, weight] : octaves) { // (it repeats after `cells`)
+        const u32 cells = u32(count);
+        ++seed;
+        for (u32 y = 0; y < kFilmSide; ++y)
+            for (u32 x = 0; x < kFilmSide; ++x) {
+                const float fx = float(x) / kFilmSide * float(cells), fy = float(y) / kFilmSide * float(cells);
+                const u32 ix = u32(fx), iy = u32(fy);
+                float tx = fx - float(ix), ty = fy - float(iy);
+                tx = tx * tx * (3 - 2 * tx), ty = ty * ty * (3 - 2 * ty);
+                const auto at = [&](u32 a, u32 b) { return hash(a % cells, b % cells, seed); };
+                const float p = at(ix, iy) + (at(ix + 1, iy) - at(ix, iy)) * tx, q = at(ix, iy + 1) + (at(ix + 1, iy + 1) - at(ix, iy + 1)) * tx;
+                out[size_t(y) * kFilmSide + x] += weight * (p + (q - p) * ty);
+            }
+    }
+    return out;
+}
+std::vector<float> ranked(const std::vector<float>& v) {
+    std::vector<u32> order(v.size());
+    for (u32 i = 0; i < order.size(); ++i) order[i] = i;
+    std::sort(order.begin(), order.end(), [&](u32 a, u32 b) { return v[a] < v[b]; });
+    std::vector<float> out(v.size());
+    for (size_t i = 0; i < order.size(); ++i) out[order[i]] = float(i) / float(order.size() - 1);
+    return out;
+}
+// The road's film, the damp's and the dried line's (WetRoad::set_wet).
+struct Films {
+    std::vector<float> full, dip, patch, worn; // the film all wet; the dips' ranks (1: the deepest); the line's
+    Films() {
+        const std::vector<float> pools = film_noise({{4, 0.62f}, {9, 0.38f}}, 0), grain = film_noise({{32, 0.55f}, {64, 0.45f}}, 2);
+        full.resize(pools.size());
+        std::vector<float> d(pools.size()), p(pools.size());
+        const std::vector<float> broad = film_noise({{3, 0.6f}, {7, 0.4f}}, 10), wear = film_noise({{5, 0.45f}, {13, 0.35f}, {40, 0.2f}}, 20);
+        for (size_t i = 0; i < pools.size(); ++i) {
+            const float t = std::clamp((pools[i] - 0.36f) / 0.34f, 0.0f, 1.0f), pool = t * t * (3 - 2 * t);
+            full[i] = std::clamp(0.36f + 0.64f * pool - 0.22f * (1 - pool) * grain[i], 0.0f, 1.0f);
+            d[i] = pools[i] + 0.10f * grain[i];
+            p[i] = 0.55f * pools[i] + 0.45f * broad[i] + 0.10f * grain[i];
         }
-    t.rgba = std::move(px);
+        dip = ranked(d), patch = ranked(p), worn = ranked(wear);
+    }
+};
+const Films& films() {
+    static const Films* f = new Films;
+    return *f;
+}
+// How much of a place of rank `r` is covered when `level` of the whole is (`soft`: the edge's width in ranks).
+float covered(float level, float r, float soft) {
+    const float t = std::clamp((level * (1 + soft) - (1 - r)) / soft, 0.0f, 1.0f);
+    return t * t * (3 - 2 * t);
+}
+enum Film { kWater, kDamp, kLine };
+std::vector<u32> film_texels(Film which, float level, float other = 0) {
+    const Films& f = films();
+    std::vector<u32> px(kFilmSide * kFilmSide);
+    // (Where water stands the road mirrors the sky; the damp shows most as that goes.)
+    const float dark = 0.52f * (1 - 0.62f * other);
+    for (size_t i = 0; i < px.size(); ++i) {
+        const float a = which == kWater ? f.full[i] * covered(level, f.dip[i], 0.45f) : which == kDamp ? dark * covered(level, f.patch[i], 0.6f) : 0.95f * covered(level, f.worn[i], 0.7f);
+        px[i] = 0x00FFFFFFu | u32(std::clamp(a, 0.0f, 1.0f) * 255 + 0.5f) << 24;
+    }
+    return px;
+}
+scene::Texture film_picture(Film which, float level) {
+    scene::Texture t;
+    t.name = which == kWater ? "water_film" : which == kDamp ? "damp_film" : "dry_line", t.width = t.height = kFilmSide;
+    t.rgba = film_texels(which, level);
     return t;
+}
+
+// The film's place on each surface: a tile of it every kFilmTile metres of ground.
+void tile_film(scene::Model& made) {
+    for (scene::Mesh& me : made.meshes) {
+        // (From its own corner of the tiling: small numbers for the texture's coordinates.)
+        const float x0 = me.vertices.empty() ? 0 : std::floor(me.vertices[0].pos[0] / kFilmTile), z0 = me.vertices.empty() ? 0 : std::floor(me.vertices[0].pos[2] / kFilmTile);
+        for (scene::Vertex& v : me.vertices) v.uv[0] = v.pos[0] / kFilmTile - x0, v.uv[1] = v.pos[2] / kFilmTile - z0;
+        for (scene::Primitive& p : me.primitives) p.texture = 0;
+    }
+}
+
+// The faces of the mask within reach of the line `near` measures to (m; far beyond it: over 100), cut small enough for it to
+// have edges, each corner with the line's share of it.
+scene::Model line_mask(const scene::Model& m, const std::function<float(const float*)>& near) {
+    constexpr float kInner = 0.7f, kOuter = 2.8f, kCut = 2.3f; // metres
+    Chunks out;
+    std::function<void(const scene::Vertex*, int)> face = [&](const scene::Vertex* v, int depth) {
+        float longest = 0, mid[3] = {}, reach = 0;
+        int at = 0;
+        for (int k = 0; k < 3; ++k) {
+            const float *p = v[k].pos, *q = v[(k + 1) % 3].pos;
+            const float d = (p[0] - q[0]) * (p[0] - q[0]) + (p[1] - q[1]) * (p[1] - q[1]) + (p[2] - q[2]) * (p[2] - q[2]);
+            if (d > longest) longest = d, at = k;
+            for (int i = 0; i < 3; ++i) mid[i] += p[i] / 3;
+        }
+        for (int k = 0; k < 3; ++k) reach = std::max(reach, std::hypot(v[k].pos[0] - mid[0], v[k].pos[2] - mid[2]));
+        if (reach < 90 && near(mid) > reach + kOuter) return;
+        if (longest > kCut * kCut && depth < 16) {
+            scene::Vertex half = v[at];
+            const scene::Vertex &q = v[(at + 1) % 3], &r = v[(at + 2) % 3];
+            for (int i = 0; i < 3; ++i) half.pos[i] = 0.5f * (v[at].pos[i] + q.pos[i]);
+            const scene::Vertex a[3] = {v[at], half, r}, b[3] = {half, q, r};
+            face(a, depth + 1), face(b, depth + 1);
+            return;
+        }
+        scene::Vertex w[3] = {v[0], v[1], v[2]};
+        u32 any = 0;
+        for (scene::Vertex& c : w) {
+            const float t = std::clamp((kOuter - near(c.pos)) / (kOuter - kInner), 0.0f, 1.0f);
+            const u32 a = u32(t * t * (3 - 2 * t) * 255 + 0.5f);
+            c.color = 0x00FFFFFFu | a << 24, any |= a;
+        }
+        if (any) out.add(w);
+    };
+    u32 flags = scene::kAlphaOnly | scene::kUnlit | scene::kNoDepthWrite | scene::kCoplanarOverlay;
+    for (const scene::Mesh& me : m.meshes)
+        for (const scene::Primitive& p : me.primitives) {
+            flags |= p.flags & scene::kDoubleSided;
+            for (u32 i = p.first_index; i + 2 < p.first_index + p.index_count && i + 2 < me.indices.size(); i += 3) {
+                const scene::Vertex v[3] = {me.vertices[me.indices[i]], me.vertices[me.indices[i + 1]], me.vertices[me.indices[i + 2]]};
+                face(v, 0);
+            }
+        }
+    scene::Model made = out.model("dry_line", flags);
+    made.textures.push_back(film_picture(kLine, 0));
+    tile_film(made);
+    return made;
 }
 
 scene::Model light_mask(const scene::Model& m) {
@@ -352,19 +458,13 @@ scene::Model light_mask(const scene::Model& m) {
             }
         }
     scene::Model made = out.model("road_reflection_mask", flags);
-    made.textures.push_back(water_film());
-    for (scene::Mesh& me : made.meshes) {
-        // (From its own corner of the tiling: small numbers for the texture's coordinates.)
-        const float x0 = me.vertices.empty() ? 0 : std::floor(me.vertices[0].pos[0] / kFilmTile), z0 = me.vertices.empty() ? 0 : std::floor(me.vertices[0].pos[2] / kFilmTile);
-        for (scene::Vertex& v : me.vertices) v.uv[0] = v.pos[0] / kFilmTile - x0, v.uv[1] = v.pos[2] / kFilmTile - z0;
-        for (scene::Primitive& p : me.primitives) p.texture = 0;
-    }
+    made.textures.push_back(film_picture(kWater, 1));
+    tile_film(made);
     return made;
 }
-
 // Water reflects little of what is above it seen from over it and nearly all seen along it: the weight by the angle below
 // the level the eye looks down at, on a ball of 1 m round it.
-scene::Model grazing_dome(float share = -1) {
+scene::Model grazing_dome() {
     constexpr struct { float down, weight; } kRings[] = {{-30, 1}, {0, 1}, {2.5f, 0.97f}, {5, 0.87f}, {8, 0.74f}, {12, 0.60f}, {17, 0.50f}, {24, 0.42f}, {35, 0.34f}, {55, 0.26f}, {90, 0.22f}};
     constexpr int kTurn = 24;
     scene::Mesh me;
@@ -374,7 +474,7 @@ scene::Model grazing_dome(float share = -1) {
             const float e = ring.down * 0.0174533f, a = float(k) * 6.2831853f / kTurn;
             scene::Vertex v;
             v.pos[0] = std::cos(e) * std::cos(a), v.pos[1] = -std::sin(e), v.pos[2] = std::cos(e) * std::sin(a);
-            v.color = 0x00FFFFFFu | u32((share < 0 ? ring.weight : share) * 255 + 0.5f) << 24;
+            v.color = 0x00FFFFFFu | u32(ring.weight * 255 + 0.5f) << 24;
             me.vertices.push_back(v);
         }
     for (u32 r = 0; r + 1 < std::size(kRings); ++r)
@@ -424,10 +524,11 @@ bool WetRoad::load_made(render::GpuContext& ctx, const Vfs& vfs, ByteSpan course
                         const std::vector<course::NightLamp>* lamps, bool dry_road) {
     if (dry_road) { // (a road that is dry in its file, and will be wet)
         ctx_ = &ctx;
-        reflection_.reset(), mask_.reset(), streaks_.reset(), grazing_.reset(), smear_.reset(), share_.reset();
+        reflection_.reset(), mask_.reset(), streaks_.reset(), grazing_.reset(), smear_.reset(), damp_.reset(), line_.reset();
         for (FrameQuads& q : quads_) q = FrameQuads{};
         for (auto& q : blur_quad_) q.reset();
-        level_ = 1;
+        level_ = 1, damp_level_ = line_level_ = 0;
+        std::fill(std::begin(drawn_), std::end(drawn_), -1.0f);
         std::fill(std::begin(sky_), std::end(sky_), 0.0f);
     }
     const course::CourseFile file = course::CourseFile::parse(course);
@@ -582,7 +683,48 @@ bool WetRoad::load_made(render::GpuContext& ctx, const Vfs& vfs, ByteSpan course
     p_.gain *= 0.92f;
     grazing_ = std::make_unique<render::GpuModel>(ctx, grazing_dome());
     smear_ = std::make_unique<render::GpuModel>(ctx, smear_quads(p_.width));
-    share_ = std::make_unique<render::GpuModel>(ctx, grazing_dome(1), true);
+    if (dry_road) {
+        scene::Model damp = mask;
+        damp.name = "road_damp", damp.textures[0] = film_picture(kDamp, 0);
+        damp_ = std::make_unique<render::GpuModel>(ctx, damp, true);
+        // The line the cars take, where the course's own file has one.
+        std::vector<course::Vec3> way;
+        try {
+            const course::AiLines ai = course::AiLines::parse(file.section(course, course::kSlotAiLines));
+            for (const size_t k : {size_t(0), size_t(1), size_t(2), size_t(5), size_t(6)})
+                if (way.empty() && k < ai.lines.size() && ai.lines[k].points.size() > 2) way = ai.lines[k].sample(road, 3.0f);
+        } catch (const std::exception& e) {
+            LOG_WARN("Wet road: the cars' line: %s", e.what());
+        }
+        std::unordered_map<u64, std::vector<u32>> by8;
+        const auto key8 = [](int x, int z) { return u64(u32(x)) << 32 | u32(z); };
+        for (u32 i = 0; i < way.size(); ++i) by8[key8(int(std::floor(way[i].x / 8)), int(std::floor(way[i].z / 8)))].push_back(i);
+        const auto near = [&](const float* p) {
+            float best = 1e9f;
+            const int cx = int(std::floor(p[0] / 8)), cz = int(std::floor(p[2] / 8));
+            for (int r = 0; r <= 12 && best > float((r - 1) * 8); ++r)
+                for (int dz = -r; dz <= r; ++dz)
+                    for (int dx = -r; dx <= r; ++dx) {
+                        if (std::max(std::abs(dx), std::abs(dz)) != r) continue;
+                        const auto it = by8.find(key8(cx + dx, cz + dz));
+                        if (it == by8.end()) continue;
+                        for (const u32 i : it->second) {
+                            const course::Vec3 &a = way[i], &b = way[(i + 1) % way.size()];
+                            if (std::fabs(a.y - p[1]) > 4) continue; // (another road over or under this one)
+                            const float ux = b.x - a.x, uz = b.z - a.z, l2 = ux * ux + uz * uz;
+                            const float t = l2 > 0.01f && l2 < 100 ? std::clamp(((p[0] - a.x) * ux + (p[2] - a.z) * uz) / l2, 0.0f, 1.0f) : 0.0f;
+                            best = std::min(best, std::hypot(p[0] - a.x - t * ux, p[2] - a.z - t * uz));
+                        }
+                    }
+            return best;
+        };
+        if (!way.empty())
+            if (const scene::Model line = line_mask(made.mask, near); !line.meshes.empty()) line_ = std::make_unique<render::GpuModel>(ctx, line, true);
+        size_t n = 0;
+        if (line_)
+            for (const auto& me : line_->meshes()) for (const auto& p : me.primitives) n += p.index_count / 3;
+        LOG_INFO("Wet road: it dries: the cars' line of %zu points, %zu triangles", way.size(), n);
+    }
     // The sky's mean colour where nothing else stands above the road.
     course::CourseModelOptions so;
     so.scenery = so.backdrop = so.course_line = false;
@@ -612,14 +754,26 @@ bool WetRoad::load_made(render::GpuContext& ctx, const Vfs& vfs, ByteSpan course
     return true;
 }
 
-void WetRoad::set_wet(float share, const float rgb[3]) {
-    share = std::clamp(share, 0.0f, 1.0f);
+void WetRoad::set_wet(float water, float damp, float line, const float rgb[3]) {
+    level_ = std::clamp(water, 0.0f, 1.0f), damp_level_ = std::clamp(damp, 0.0f, 1.0f), line_level_ = std::clamp(line, 0.0f, 1.0f);
     if (rgb)
         for (int k = 0; k < 3; ++k) sky_[k] = rgb[k];
-    const u32 now = u32(share * 255 + 0.5f), was = u32(level_ * 255 + 0.5f);
-    level_ = share;
-    if (now == was || !share_ || !share_->geometry()) return;
-    share_->update_colors(0, std::vector<u32>(share_->geometry()->vertices.size(), 0x00FFFFFFu | now << 24));
+    if (!damp_ || !mask_) return;
+    // One picture a call at most, the one furthest from what it should be.
+    const float now[3] = {level_, damp_level_, line_level_};
+    int most = -1;
+    float by = 1.0f / 96;
+    for (int k = 0; k < 3; ++k)
+        if (const float d = drawn_[k] < 0 ? 9 : std::fabs(now[k] - drawn_[k]); d >= by && (k != 2 || line_)) by = d, most = k;
+    const auto make = [&](int k) {
+        drawn_[k] = now[k];
+        const std::vector<u32> px = film_texels(Film(k), now[k], level_);
+        (k == kWater ? mask_ : k == kDamp ? damp_ : line_)->update_textures({{0, &px}});
+    };
+    if (by > 0.2f) { // (a run's start, a replay put elsewhere)
+        for (int k = 0; k < 3; ++k)
+            if (k != 2 || line_) make(k);
+    } else if (most >= 0) make(most);
 }
 
 void WetRoad::finish(render::GpuContext& ctx, const Vfs& vfs) {
@@ -795,6 +949,7 @@ WetRoad::FrameQuads& WetRoad::frame_quads(const render::Frustum& fr) {
         // (the buffer's XYOFFSET is whole pixels), so GT3's texels hold it half a texel up and left
         // of ours.
         float du = -0.5f / float(p_.width), dv = -0.5f / float(p_.height);
+        q->dark = make_quad(*ctx_, pos, {{{0, 0}, {1, 0}, {1, 1}, {0, 1}}}, 0xFF000000u, scene::kAlphaBlend | kQuadFlags);
         q->clear = make_quad(*ctx_, pos, {{{0, 0}, {1, 0}, {1, 1}, {0, 1}}}, 0x00FFFFFFu, scene::kAlphaOnly | kQuadFlags);
         // Its colour: the settings' tint x gain (1 on Gran Turismo 3's courses: the picture as it is).
         u32 color = 0xFF000000u;
@@ -846,12 +1001,38 @@ bool WetRoad::mask_visible(const render::Mat4& view, const render::Mat4& proj, c
     return false;
 }
 
+void WetRoad::add_damp_items(std::vector<render::DrawItem>& items, const render::Mat4& view, const render::Frustum& fr) {
+    if (!damp_ || damp_level_ < 0.004f || !ctx_) return;
+    FrameQuads& q = frame_quads(fr);
+    if (!q.clear || !q.dark) return;
+    const render::Mat4 cam = render::inverse(view);
+    render::DrawItem it{q.clear.get(), cam, 0};
+    it.in_order = it.frame_alpha = true;
+    it.wet_stencil = 1;
+    items.push_back(it);
+    it = {damp_.get(), {}, 0};
+    it.in_order = it.frame_alpha = it.guard_band = true;
+    it.wet_stencil = 2;
+    items.push_back(it);
+    if (line_ && line_level_ > 0.004f) {
+        it = {line_.get(), {}, 0};
+        it.in_order = it.frame_alpha = it.fade_frame_alpha = true;
+        items.push_back(it);
+    }
+    it = {q.dark.get(), cam, 0};
+    it.in_order = it.no_fog = true;
+    it.dest_alpha_blend = 1;
+    it.wet_stencil = 3;
+    items.push_back(it);
+}
+
 void WetRoad::add_frame_items(std::vector<render::DrawItem>& items, const render::Mat4& view, const render::Frustum& fr,
                               SDL_GPUTexture* buffer) {
     if (!reflection_ || !buffer || !ctx_) return;
     FrameQuads& q = frame_quads(fr);
     if (!q.clear || !q.frame) return;
     render::Mat4 cam = render::inverse(view); // camera -> world
+    if (damp_) add_damp_items(items, view, fr);
     if (mask_) { // (without slot 13 the frame alpha the scenery left is the weight)
         render::DrawItem clr{q.clear.get(), cam, 0};
         clr.in_order = clr.frame_alpha = true;
@@ -862,16 +1043,17 @@ void WetRoad::add_frame_items(std::vector<render::DrawItem>& items, const render
         mk.wet_stencil = 2;
         mk.nodes = mask_vis_.visible(cam.at(0, 3), cam.at(1, 3), cam.at(2, 3)); // (the camera's position)
         items.push_back(mk);
+        if (line_ && line_level_ > 0.004f) {
+            render::DrawItem dry{line_.get(), {}, 0};
+            dry.in_order = dry.frame_alpha = dry.fade_frame_alpha = true;
+            items.push_back(dry);
+        }
         if (grazing_) {
             render::Mat4 at;
             for (int i = 0; i < 3; ++i) at.at(i, 3) = cam.at(i, 3);
             render::DrawItem g{grazing_.get(), at, 0};
             g.in_order = g.frame_alpha = g.scale_frame_alpha = true;
             items.push_back(g);
-            if (share_ && level_ < 0.996f) {
-                g.model = share_.get();
-                items.push_back(g);
-            }
         }
     }
     render::DrawItem comp{q.frame.get(), cam, 0};

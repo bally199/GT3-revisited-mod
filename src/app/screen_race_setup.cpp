@@ -297,7 +297,7 @@ void RaceScreen::start(App& app, const Replay* replay) {
             pylons_.load(app.gpu(), *course); // pylons / cones (GTRW list + slot 36 types)
             if (sun_.params().has_shadow) pylons_.set_shadow(sun_.params().shadow_rgb, sun_.params().shadow_alpha);
             wet_last_ = nullptr;
-            wet_.set_wet(1);
+            wet_.set_wet(1, 0, 0);
             if (app.gpu()) wet_.load(*app.gpu(), *app.vfs(), *course, cf.section(*course, 32), relit.get(),
                                       course_scene_ ? &course_scene_->night_lamps() : nullptr); // wet-road reflection
             load_road_weather(app, *course, cf.section(*course, 32), relit.get());

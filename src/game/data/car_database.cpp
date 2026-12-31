@@ -204,6 +204,7 @@ bool CarDatabase::load(const Reader& read, std::optional<std::string> suffix_opt
     mod_events_.clear();
     allowed_extra_.clear();
     mod_prizes_.clear();
+    league_pace_.clear();
     mod_car_errors_.clear();
     mod_car_warnings_.clear();
     unsupported_ = false;
@@ -289,6 +290,7 @@ bool CarDatabase::load(const Reader& read, std::optional<std::string> suffix_opt
             }
             settle_mod_car_makers(*this); // (a later mod's makers/*.ini may name a car's maker)
             for (const auto& [mod, files] : events) load_mod_event_files(*this, files, mod);
+            apply_league_pace(*this);
             course_files_.clear();
         }
     } catch (const std::exception& e) {

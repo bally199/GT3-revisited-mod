@@ -593,6 +593,26 @@ TEST(mod_event_disc_join) {
     CHECK(std::any_of(db.mod_car_warnings().begin(), db.mod_car_warnings().end(), [](const std::string& s) { return s.find("no_such_car") != std::string::npos; }));
 }
 
+// A league's opponents driving harder ([pace]): its races alone, the disc's and mods', within what the bytes hold.
+TEST(mod_event_league_pace) {
+    Disc* disc = test_disc();
+    if (!disc) SKIP("needs GT3R_DISC");
+    EventWorld w = event_world(*disc);
+    const std::string path = (std::filesystem::temp_directory_path() / "gt3r_pace_test.ini").string();
+    std::ofstream(path) << "[pace]\nbeginner = 107\namateur = 300\n";
+    data::CarDatabase& db = w.data->db;
+    const auto bytes = [&](const char* code) { return std::vector<u8>(db.event(code)->bytes.begin() + 0x1A4, db.event(code)->bytes.begin() + 0x1BD); };
+    const std::vector<u8> sunday = bytes("Gsunday_e_0001"), amateur = bytes("Gff_n_0001"), pro = bytes("Gff_h_0001");
+    data::load_mod_event_files(db, {path}, "t");
+    std::remove(path.c_str());
+    data::apply_league_pace(db);
+    const std::vector<u8> now = bytes("Gsunday_e_0001");
+    CHECK(sunday[0] == 85 && now[0] == 91 && sunday[4] == 100 && now[4] == 100 && sunday[8] == 80 && now[8] == 86);
+    CHECK(now[0x13] == sunday[0x13] * 65 / 100); // (the slow-down of those ahead)
+    CHECK(bytes("Gff_n_0001") == amateur && bytes("Gff_h_0001") == pro);
+    CHECK(db.mod_car_warnings().size() >= 1); // (300)
+}
+
 // An exported Concept car's gear record keeps its gearbox kind past GT3's bytes, other tables' records their size.
 TEST(mod_event_disc_gear_record) {
     Disc* disc = test_disc();

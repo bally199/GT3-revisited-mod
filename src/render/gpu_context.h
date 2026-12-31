@@ -67,6 +67,7 @@ enum class AlphaWrite : u8 {
     Write, // the fragment's alpha replaces it, colour as the blend mode says
     Only,  // only the alpha is written (GS FBMSK 0x00FFFFFF)
     Scale, // ours: only the alpha, times the fragment's (DrawItem::scale_frame_alpha)
+    Fade,  // ours: only the alpha, times what the fragment's leaves of 1 (DrawItem::fade_frame_alpha)
 };
 enum class CullMode : u8 { None, Back, Front };
 
@@ -175,11 +176,11 @@ struct PipelineKey {
                (u64(alpha_fill) << 29) | (u64(cover) << 30) | ((u64(cover_alpha) & 3ull) << 31) |
                ((u64(offscreen) & 7ull) << 33) | (u64(no_discard) << 36) | (u64(post) << 37) |
                (u64(env_refl) << 38) | (u64(fast_plain) << 39) | (u64(fast_uvr) << 40) | (u64(alpha_zero) << 41) |
-               (u64(alpha_coverage) << 42);
+               (u64(alpha_coverage) << 42) | ((u64(alpha) >> 2) << 43);
     }
 };
 // pack() keeps every field, in the values each takes (blend up to 5, stencil up to 6, cull, alpha and cover_alpha up to
-// 2, offscreen up to 5): one added to the key needs its bits there too.
+// 4, its third bit apart, offscreen up to 5): one added to the key needs its bits there too.
 static_assert(sizeof(PipelineKey) == 34, "PipelineKey has a new field: give it bits in pack()");
 
 struct WarmDevice; // render/warm_keys.h
