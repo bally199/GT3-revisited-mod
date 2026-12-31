@@ -57,6 +57,10 @@ lose a lot of it, and the pits have wet ones ready.
 The Beginner league's opponents drive some 4% quicker than GT3's own, in the disc's races and the mods' (docs/MODDING.md "How hard
 a league is"). Take `events/league_pace.ini` away for GT3's own.
 
+Every one of them has a race somewhere in GT Mode: `events/career_skies.ini` gives one round of twenty-three of GT3's own series
+(never more) another hour or other weather, such as Formula GT's Tokyo R246 into the night or the American Championship's
+Seattle in the rain. Take the file away to have them all as on the disc.
+
 Fifteen of them also turn from day to night as you race ("day to night" after the name: the eleven of the first row and the
 four rally tracks), over a race however long, or over twelve minutes in a time trial. "Midfield Raceway (round the clock)"
 goes on into the morning.

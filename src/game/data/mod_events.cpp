@@ -872,7 +872,7 @@ int join_races(CarDatabase& db, const IniDocument& ini, const std::string& prefi
     if (!tuned.empty()) db.rebuild();
     auto list = [&](const std::string& sec, const char* key) {
         std::vector<std::string> out;
-        const std::string v = ini.get(sec, key).value_or("");
+        const std::string v = ini_value(ini.get(sec, key).value_or("")); // (without a comment after it)
         for (size_t i = 0; i <= v.size();) {
             const size_t e = std::min(v.find(',', i), v.size());
             if (const std::string_view t = trim(std::string_view(v).substr(i, e - i)); !t.empty()) out.emplace_back(t);
@@ -934,8 +934,8 @@ int join_races(CarDatabase& db, const IniDocument& ini, const std::string& prefi
         const std::string sec = "course" + std::to_string(n);
         if (!ini.find(sec)) continue;
         const std::vector<std::string> races = list(sec, "races"), from = list(sec, "from");
-        const std::string to(trim(ini.get(sec, "course").value_or("")));
-        const long laps = integer(ini.get(sec, "laps").value_or("")).value_or(0);
+        const std::string to = ini_value(ini.get(sec, "course").value_or(""));
+        const long laps = integer(ini_value(ini.get(sec, "laps").value_or(""))).value_or(0);
         auto surface = [&](const std::string& label) {
             for (const Course& c : db.courses())
                 if (c.label == label) return int(c.surface);
