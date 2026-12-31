@@ -7,7 +7,7 @@
 namespace gt3r::rules {
 
 void Rainfall::build() {
-    rain.assign(kSteps + 1, 0), wet.assign(kSteps + 1, 0);
+    rain.assign(kSteps + 1, 0), wet.assign(kSteps + 1, 0), line.assign(kSteps + 1, 0);
     if (points.empty()) return;
     // (The water in millionths, so that a step's share of it is a whole number of some size.)
     long long water = 0;
@@ -27,7 +27,10 @@ void Rainfall::build() {
         const long long to = r > 0 ? 300000 + 700LL * r : 0; // light rain leaves a damp road, never a flooded one
         if (i == 0) water = to;                              // (a race that starts in it starts on a wet road)
         else water += (to - water) / (to > water ? wets : dries);
-        wet[size_t(i)] = int(water / 1000);
+        const int w = wet[size_t(i)] = int(water / 1000);
+        // (None in a real rain, all of it once the road is down to a third or so; never quite dry before the rest is.)
+        const long long lets = std::clamp(1000 - 5 * r / 2, 0, 1000), x = std::clamp((860 - w) * 2, 0, 1000);
+        line[size_t(i)] = int(lets * (x * x * (3000 - 2 * x) / 1000000) / 1000 * 9 / 10);
     }
 }
 
@@ -176,6 +179,10 @@ Options read(const IniDocument& ini, const std::string& prefix, std::string& err
             } else if (name == "weather" && key == "wets") {
                 read_number(b->weather.wets, 1, 1024);
                 b->weather.build();
+            } else if (name == "weather" && key == "line") {
+                int on = 0;
+                read_number(on, 0, 1);
+                b->weather.line_grip = on != 0;
             } else if (name == "weather" && key == "dries") {
                 read_number(b->weather.dries, 1, 1024);
                 b->weather.build();

@@ -104,6 +104,8 @@ bool wear_grip(Car& c, const WearParams& cp);
 F load_per_width(const Params& p, int wheel, F load);
 // 0x1EA1E8: each wheel's peak tire force [physics §3.1], wear grip first.
 void peak_force(Car& c, const WearParams& cp);
+// Ours: the surfaces water stands on, in the dry and (12 .. 14) with it.
+inline bool sealed_surface(u8 s) { return s <= 1 || s == 7 || s == 9 || (s >= 12 && s <= 14); }
 // 0x1EA348: the velocity direction atan2(-vy, vx) of a hub velocity and its low-speed fade (0 when the fade is).
 F slip_angle(F vx, F vy, F& fade);
 // ... as the race's build has it (Rule::SlipAngle): the later builds' atan2f (build_math.h); 2002 Tokyo-Geneva's fade speeds
@@ -790,6 +792,8 @@ struct CarInputs {
     AiInputs ai;                   // phase 3's AI step
     bool mark_flagged = false;     // phase 12 (ChassisInputs)
     u8 road_flags = 0;             // ... ours
+    std::array<F, 4> road_grip{F(1.0f), F(1.0f), F(1.0f), F(1.0f)}; // ours, phase 2: a drying road's under each wheel, to the car's mu
+    bool own_grip = false;         // ... they are set
     F box_heading;                 // phase 12
     u32 x70 = 0, ghost_switch = 0; // phase 12
     PitMode pit;                   // phase 13's wear flags

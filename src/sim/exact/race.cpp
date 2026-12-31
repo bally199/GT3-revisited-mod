@@ -1,6 +1,7 @@
 // A whole race in GT3's arithmetic; see race.h.
 
 #include "sim/exact/race.h"
+#include "base/ee_math.h"
 
 #include "formats/course/course_file.h"
 #include "sim/course_collision.h"
@@ -628,6 +629,7 @@ ExactRace::RoadWeather ExactRace::road_weather() const {
     const int at = race_step_of();
     w.changes = true, w.share = float(at) / gt3r::rules::Rainfall::kSteps;
     w.rain = float(behavior_->weather.rain[size_t(at)]) / 1000, w.wet = float(behavior_->weather.wet[size_t(at)]) / 1000;
+    w.line = float(behavior_->weather.line[size_t(at)]) / 1000;
     constexpr int kBefore = 56, kAfter = 64; // (some twentieth of the race each)
     for (int k = -kAfter; k <= kBefore; ++k) {
         const int s = std::clamp(at + k, 0, gt3r::rules::Rainfall::kSteps);
@@ -643,7 +645,7 @@ namespace {
 int grip_over(const gt3r::rules::Book& b, gt3r::rules::Tires t, int from, int to) {
     to = std::clamp(to, from, gt3r::rules::Rainfall::kSteps);
     long long sum = 0;
-    for (int k = from; k <= to; ++k) sum += gt3r::rules::wet_grip(t, b.weather.wet[size_t(k)]);
+    for (int k = from; k <= to; ++k) sum += gt3r::rules::wet_grip(t, b.weather.water_at(k, 750)); // (most of a lap is on its line)
     return int(sum / (to - from + 1));
 }
 } // namespace
@@ -655,15 +657,54 @@ gt3r::rules::Tires ExactRace::tires_to_fit() const {
 }
 
 // Every sealed surface's grip in each car's parameters, where the ticks, the driving aids and the AI's plans read it.
+std::array<int, 4> ExactRace::on_dry_line(size_t i) const {
+    std::array<int, 4> near{};
+    const Car& c = cars_[i];
+    const int line = ai().resolve(6);
+    F x, y, h;
+    if (line < 0 || !ai().evaluate(line, 0, c.f3e4, x, y, h)) return near;
+    // Across the line there, to its right; the wheels of some car or other: 0.75 m either side, 1.3 m fore and aft.
+    const F along = ai_line_heading(ai(), line, 0, c.f3e4), nx = ee::cos(along), ny = ee::sin(along);
+    const F off = (c.pos.x - x) * nx + (c.pos.y - y) * ny;
+    const F turned = c.heading - along, fore = -ee::sin(turned) * F(1.3f), side = ee::cos(turned) * F(0.75f);
+    for (size_t k = 0; k < 4; ++k) {
+        F d = off + (k < 2 ? fore : -fore) + ((k & 1) != 0 ? side : -side);
+        if (d < F()) d = -d;
+        // The same edge as the picture's (race/wet_road.cpp): whole within 1 m, none from 3.4 m.
+        const int t = std::clamp(ee::to_int((F(3.4f) - d) * F(417.0f)), 0, 1000);
+        near[k] = int((long long)(t) * t * (3000 - 2 * t) / 1000000);
+    }
+    return near;
+}
+
+// The road's grip in each car's parameters, and what each wheel has of it.
 void ExactRace::wet_grips() {
     const int at = race_step_of();
-    if (at == weather_step_) return;
+    const auto& w = behavior_->weather;
+    // (With a dried line it is the wheels' own, every step.)
+    const bool line = w.line_grip && w.line[size_t(at)] > 0 && w.wet[size_t(at)] > 0;
+    if (at == weather_step_ && !line) return;
     weather_step_ = at;
-    const int wet = behavior_->weather.wet[size_t(at)];
     // (The wet road's surfaces 12, 13 and 14 have the dry road's grip here, theirs is in the water.)
     constexpr std::array<std::array<u8, 2>, 7> kSealed{{{0, 0}, {1, 1}, {7, 7}, {9, 9}, {12, 0}, {13, 1}, {14, 9}}};
     for (size_t i = 0; i < cars_.size(); ++i) {
-        const F k = F(float(gt3r::rules::wet_grip(tires(i), wet)) / 1000.0f);
+        const auto t = tires(i);
+        int mean = gt3r::rules::wet_grip(t, w.wet[size_t(at)]);
+        if (line) {
+            const std::array<int, 4> near = on_dry_line(i);
+            std::array<int, 4> grip;
+            int sum = 0;
+            for (size_t k = 0; k < 4; ++k) sum += grip[k] = gt3r::rules::wet_grip(t, w.water_at(at, near[k]));
+            // What the driving aids and the computer's drivers take the road for: what is under the car, and for a driver on
+            // another line, going by someone, no better than half way out of the dry one.
+            mean = sum / 4;
+            const Car& c = cars_[i];
+            if (c.ai.line != 6 && (c.control || c.driver_kind == 1)) mean = std::min(mean, gt3r::rules::wet_grip(t, w.water_at(at, 300)));
+            if (inputs_.size() != cars_.size()) continue; // (the race's setup: before its first step)
+            inputs_[i].own_grip = true;
+            for (size_t k = 0; k < 4; ++k) inputs_[i].road_grip[k] = F(float(grip[k])) / F(float(mean));
+        }
+        const F k = F(float(mean) / 1000.0f);
         for (size_t r = 0; r < dry_mu_[i].size(); ++r)
             for (const auto& [to, from] : kSealed) cars_[i].p.tire[r].mu[to] = dry_mu_[i][r][from] * k;
     }
@@ -689,14 +730,14 @@ void ExactRace::call_drivers() {
         const u32 who = (u32(i) + 1 + salt) * 2654435761u;
         const int nerve = int((who >> 16) % 26), seen = std::max(0, at - int(lap * 0.5f * float((who >> 24) % 4)));
         const auto better = [&](int step) {
-            const int wet = behavior_->weather.wet[size_t(step)];
+            const int wet = behavior_->weather.water_at(step, 750); // (on the line, most of the lap)
             return gt3r::rules::wet_grip(other, wet) - gt3r::rules::wet_grip(on, wet) > nerve;
         };
         if (!better(at) || !better(seen)) continue;
         // (Its worth over the laps to come: a lap's fifth of the grip lost is some seconds, a stop some twenty.)
         const int gain = grip_over(*behavior_, other, at, at + ahead) - grip_over(*behavior_, on, at, at + ahead);
         const float laps = std::min(5.0f, float(gt3r::rules::Rainfall::kSteps - at) / lap);
-        if (float(gain) * laps < 300.0f + float(nerve)) continue;
+        if (float(gain) * laps < 240.0f + float(nerve)) continue;
         c.x535 = u8(c.x535 | 8);
     }
 }

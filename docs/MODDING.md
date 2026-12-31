@@ -1527,7 +1527,10 @@ GT3's own wet roads take, for you and the computer's drivers alike. With `wet_ti
 which are slower on a dry road and much faster on a wet one: come in for them, or stay out and hope. The computer's
 drivers face the same choice, and do not all make it on the same lap.
 
-| Water on the road | none | a damp road (0.3) | wet (0.6) | flooded (1.0) |
+The dry line is dry for the tires too: every wheel has the grip of the road under it, so a car off the line, or with two
+wheels off it, has less than one that keeps to it.
+
+| Water under the tire | none | a damp road (0.3) | wet (0.6) | flooded (1.0) |
 | --- | --- | --- | --- | --- |
 | Every tire (no `wet_tires`) | 100% | 94% | 88% | 80% |
 | Dry tires | 100% | 85% | 74% | 60% |

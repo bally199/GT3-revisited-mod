@@ -84,7 +84,12 @@ void tick_until_collision(std::span<Car> cars, std::span<const CarInputs> in, co
         }
     }
     for (size_t i = 0; i < n; ++i)
-        if (run(i)) prep(cars[i], race.prep);
+        if (run(i)) {
+            prep(cars[i], race.prep);
+            if (!in[i].own_grip) continue;
+            for (size_t k = 0; k < 4; ++k)
+                if (sealed_surface(cars[i].w[k].surface)) cars[i].w[k].peak_force = cars[i].w[k].peak_force * in[i].road_grip[k];
+        }
     const u8 course_kind = course_category(race.aids.course_category);
     for (size_t i = 0; i < n; ++i)
         if (run(i)) driver_input(cars[i], race.pad, in[i].pad, course_kind, in[i].ai, plan);

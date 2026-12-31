@@ -313,10 +313,13 @@ public:
     struct RoadWeather {
         bool changes = false;
         float share = 0, rain = 0, wet = 0;
+        float line = 0; // how far the cars have dried the line they drive (0..1)
         float cloud = 0; // the sky closes in before the rain and clears after it
     };
     RoadWeather road_weather() const;
     gt3r::rules::Tires tires(size_t i) const;
+    // How near the middle of the dried line each of a car's wheels is (thousandths; 0 beyond its edge).
+    std::array<int, 4> on_dry_line(size_t i) const;
     // The tires a pit stop would give a car now: those that are better over the two laps to come.
     gt3r::rules::Tires tires_to_fit() const;
     int penalty(size_t i) const { return behavior_ ? steward(i).seconds(*behavior_, int(i)) : 0; }

@@ -401,7 +401,7 @@ void tile_film(scene::Model& made) {
 // The faces of the mask within reach of the line `near` measures to (m; far beyond it: over 100), cut small enough for it to
 // have edges, each corner with the line's share of it.
 scene::Model line_mask(const scene::Model& m, const std::function<float(const float*)>& near) {
-    constexpr float kInner = 0.7f, kOuter = 2.8f, kCut = 2.3f; // metres
+    constexpr float kInner = 1.0f, kOuter = 3.4f, kCut = 2.3f; // metres
     Chunks out;
     std::function<void(const scene::Vertex*, int)> face = [&](const scene::Vertex* v, int depth) {
         float longest = 0, mid[3] = {}, reach = 0;
@@ -691,7 +691,7 @@ bool WetRoad::load_made(render::GpuContext& ctx, const Vfs& vfs, ByteSpan course
         std::vector<course::Vec3> way;
         try {
             const course::AiLines ai = course::AiLines::parse(file.section(course, course::kSlotAiLines));
-            for (const size_t k : {size_t(0), size_t(1), size_t(2), size_t(5), size_t(6)})
+            for (const size_t k : {size_t(5), size_t(0), size_t(1), size_t(2), size_t(6)}) // (5: the one the computer's drivers keep to)
                 if (way.empty() && k < ai.lines.size() && ai.lines[k].points.size() > 2) way = ai.lines[k].sample(road, 3.0f);
         } catch (const std::exception& e) {
             LOG_WARN("Wet road: the cars' line: %s", e.what());

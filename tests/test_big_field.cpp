@@ -580,6 +580,57 @@ grid = listed
     }
 }
 
+// The dried line (rules::Rainfall::line): every wheel has the grip of the road under it, where the picture shows it dry.
+TEST(changing_weather_dry_line) {
+    if (!database() || !program()) SKIP("needs GT3R_DISC");
+    std::string error;
+    auto def = data::parse_mod_event(R"(
+[event]
+title = Drying
+[field]
+opponents = r34_gtr_v_99
+[race1]
+course = midfield
+laps = 3
+grid = listed
+)", "drying_test", &error);
+    CHECK(def);
+    if (!def) return;
+    CHECK(data::add_mod_event(*database(), *def, &error));
+    database()->rebuild();
+    auto dry = make_field(data::mod_event_series("", def->id) + "_0001", 1, true);
+    if (!dry.race) return;
+    const auto record = race::exact_recording(*dry.field);
+    const auto* e = test::test_disc()->volume().find("courses/US/midfield");
+    CHECK(record && e);
+    if (!record || !e) return;
+    const auto course = ex::RaceCourse::load(test::test_disc()->volume().read(*e), *program());
+    const auto race = [&](bool line) {
+        ex::RaceRecord r = *record;
+        r.behavior = rules::read(IniDocument::parse(std::string("[weather]\nrain = 0:1000 20:1000 40:0\ndries = 300\n") + (line ? "line = 1\n" : "")), "", error);
+        r = ex::RaceRecord::parse(r.serialize());
+        return ex::ExactRace(r.setup(*program(), *database(), course));
+    };
+    ex::ExactRace with = race(true), without = race(false), again = race(true);
+    int on = 0, gain = 0;
+    for (int i = 0; i < 60 * 150; ++i) {
+        with.step({}), without.step({}), again.step({});
+        if (i < 60 * 90 || with.cars()[1].speed.host() < 20) continue;
+        const std::array<int, 4> near = with.on_dry_line(1);
+        on += near[0] > 500 && near[3] > 500, ++gain;
+    }
+    CHECK(gain > 1000 && on > gain * 6 / 10); // (the computer's driver keeps to it)
+    CHECK(with.road_weather().line > 0.3f && with.road_weather().wet > 0.2f);
+    CHECK(with.cars()[1].p.tire[0].mu[0].host() > with.cars()[0].p.tire[0].mu[0].host() * 1.02f || with.on_dry_line(0)[0] > 500);
+    CHECK(with.cars()[1].f3e4.host() != without.cars()[1].f3e4.host());
+    CHECK(ex::race_hash(with) == ex::race_hash(again));
+    const auto loaded = ex::parse_exact_snapshot(ex::encode_exact_snapshot(ex::capture_exact_snapshot(with), 9000, ex::race_hash(with)));
+    ex::ExactRace c = race(true);
+    ex::install_exact_snapshot(c, loaded.state);
+    for (int i = 0; i < 300; ++i) with.step({}), c.step({});
+    CHECK(ex::race_hash(with) == ex::race_hash(c));
+}
+
 // A mod event race's tire_wear_scale: its race runs on the wear curve the player's own Tire wear multiplier of the same
 // factor gives (race::apply_wear_x), recorded for its replay; the same race without one keeps its own rules.
 TEST(mod_event_race_tire_wear_scale) {

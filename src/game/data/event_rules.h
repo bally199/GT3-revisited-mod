@@ -34,6 +34,12 @@ struct Rainfall {
     // The rain as drawn for this race: (share, amount) in thousandths, by share; straight between them.
     std::vector<std::array<int, 2>> points;
     std::vector<int> rain, wet; // by step (kSteps + 1): the rain, and the water it leaves on the road
+    // By step: how much of that water the cars have taken off the line they drive (thousandths), once the rain lets up.
+    std::vector<int> line;
+    // Whether the tires feel it (`line = 1`: not in the records of the first races with rain).
+    bool line_grip = false;
+    // The water under a tire with `near` thousandths of the dried line's middle.
+    int water_at(int step, int near) const { return int((long long)(wet[size_t(step)]) * (1000000 - (long long)(line_grip ? line[size_t(step)] : 0) * near) / 1000000); }
     bool any() const { return !points.empty(); }
     // The points' tables: the road wets in about a thirtieth of the race and dries in about a tenth.
     void build();
