@@ -251,7 +251,7 @@ void OnlineLobby::lobby_update(MenuInput& m) {
         update_discord_prompt(m);
         return;
     }
-    if (editing_) { // text entry has the keyboard (lobby_event); a click elsewhere finishes it
+    if (editing_) { // text entry has the keyboard (lobby_event); a click outside its dialog does nothing
         if (!keyboard_.is_open()) edit_pointer(m);
         else if (TextKeyboard::Result r = keyboard_.update(m, pointer_.take(), edit_target()); r != TextKeyboard::Result::None)
             end_edit(m, r == TextKeyboard::Result::Done);
@@ -300,6 +300,7 @@ bool OnlineLobby::session_event(const net::Event& e) {
         to_start();
         break;
     case K::Retire:
+        if (e.player == kicking_id_) kick_ = {};
         if (const net::Player* p = ns.player(e.player)) status(p->name + " left", false);
         else status("A player left", false);
         break;
@@ -322,6 +323,7 @@ bool OnlineLobby::session_event(const net::Event& e) {
 }
 
 void OnlineLobby::begin_race() {
+    if (has_overview()) reset_views();
     in_race_ = true;
     page_ = kPageLobby; // a page of the side's left open closes for the race
     close_side_page();
@@ -438,6 +440,8 @@ const std::string& OnlineLobby::course_label() const {
 // ---- Drawing.
 
 void OnlineLobby::reset_views() {
+    panel_ = RoomPanel::Overview;
+    overview_sel_ = 1;
     primary_.reset();
     secondary_.reset();
     side_table_.reset();
@@ -502,7 +506,7 @@ void OnlineLobby::copy_code(bool link) {
     status(link ? "Invite link copied" : "Session code " + code + " copied", false);
 }
 
-// Only explicit confirmation can join a session. Clicking away cancels.
+// Only explicit confirmation can join a session. A right click cancels; a click off the two buttons does nothing.
 void OnlineLobby::edit_pointer(MenuInput& m) {
     // The first controller press can arrive before its keyboard is drawn.
     if (m.pressed(PadButton::Triangle) || m.pressed(PadButton::Circle)) return end_edit(m, false);
@@ -580,7 +584,6 @@ void OnlineLobby::to_start() {
     page_ = kPageStart, sel_ = start_row_;
     course_download_ = {};
     course_error_.clear();
-    pointer_.clear();
     reset_views();
 }
 
@@ -835,22 +838,12 @@ void OnlineLobby::join_through(const std::string& server, const std::string& cod
 }
 
 void OnlineLobby::update_discord_prompt(MenuInput& m) {
-    bool yes = m.pressed(PadButton::Cross), no = m.pressed(PadButton::Circle) || m.pressed(PadButton::Triangle);
-    using K = PointerInput::Action::Kind;
-    prompt_.tick(m.dt());
-    for (const PointerInput::Action& a : pointer_.take())
-        if (prompt_.input(a)) continue;
-        else if (a.kind == K::Back) no = true;
-        else if (a.kind == K::Click)
-            if (const HitArea* h = hits_.at(a.x, a.y)) {
-                yes = yes || h->id == kHitPromptYes;
-                no = no || h->id == kHitPromptNo;
-            }
-    if (!yes && !no) return;
+    const std::optional<bool> answer = prompt_answer(m);
+    if (!answer) return;
     const DiscordPrompt p = *discord_;
     discord_.reset();
     m.suppress();
-    if (yes && !no) join_through(p.server, p.code);
+    if (*answer) join_through(p.server, p.code);
     else status(net::online().active() ? "Stayed in this session" : "Did not join", false);
 }
 
@@ -1005,15 +998,6 @@ std::string& OnlineLobby::edit_target() {
     }
 }
 
-int OnlineLobby::edit_row() const {
-    switch (edit_) {
-    case Edit::Address: return kJoinIp;
-    case Edit::Name: return kName;
-    case Edit::Code: return kJoinCode;
-    default: return kServer;
-    }
-}
-
 void OnlineLobby::begin_edit(Edit which, After then) {
     edit_ = which;
     after_edit_ = then;
@@ -1095,6 +1079,40 @@ int OnlineLobby::roster_rows(const OnlineLobby& l) {
     return int(net::online().players().size()) + l.roster_extra_count();
 }
 
+// The overview already has the course and vehicle pickers. The two panels contain
+// the rest of the normal lobby rows and use exactly the same actions and locks.
+std::vector<int> OnlineLobby::panel_rows(const std::vector<Row>& all) const {
+    std::vector<int> out;
+    for (int i = 0; i < int(all.size()); ++i) {
+        const Slot s = all[size_t(i)].slot;
+        if (panel_ == RoomPanel::Race && (s == Slot::Laps || s == Slot::Ghost || s == Slot::Overlays || s == Slot::Rules)) out.push_back(i);
+        if (panel_ == RoomPanel::Vehicle && s == Slot::Car) out.push_back(i);
+    }
+    return out;
+}
+
+void OnlineLobby::show_panel(RoomPanel panel) {
+    panel_ = panel;
+    primary_.reset();
+    secondary_.reset();
+    hits_.clear();
+    pointer_.clear();
+    follow_ = true;
+    const auto indices = panel_rows(rows());
+    sel_ = indices.empty() ? 0 : indices.front();
+}
+
+std::string OnlineLobby::player_warnings(u8 id) const { return warnings_of(net::online(), id); }
+
+void OnlineLobby::confirm_removal(u8 id) {
+    const auto& ns = net::online();
+    const auto* p = ns.player(id);
+    if (!ns.is_host() || !id || !p) return;
+    kicking_name_ = p->name;
+    kicking_id_ = id;
+    kick_.ask("Remove player?", p->name + " will leave this session.", "Remove");
+}
+
 void OnlineLobby::update_lobby(MenuInput& m) {
     const auto r = rows();
     const int n = int(r.size());
@@ -1124,6 +1142,42 @@ void OnlineLobby::update_lobby(MenuInput& m) {
         return;
     }
     const auto tap = input(m, primary_, &secondary_, &roster_);
+    if (has_overview()) {
+        if (panel_ == RoomPanel::Overview) {
+            if (tap.back || m.pressed(PadButton::Triangle)) return leave();
+            if (m.pressed(PadButton::Select)) return copy_code();
+            if (m.pressed(PadButton::Circle) && can_invite()) return copy_code(true);
+            if (m.pressed(PadButton::Start)) {
+                overview_sel_ = 0;
+                return;
+            }
+            if (tap.row == 0 || (overview_sel_ == 0 && m.pressed(PadButton::Cross))) {
+                overview_sel_ = 0;
+                return lobby_action(row_of(Slot::Go), 0, true);
+            }
+            return update_overview(m, tap.row);
+        }
+        if (tap.back || m.pressed(PadButton::Triangle) || m.pressed(PadButton::Circle)) return show_panel(RoomPanel::Overview);
+        const auto indices = panel_rows(r);
+        if (indices.empty()) return;
+        if (tap.row >= 0) {
+            if (std::find(indices.begin(), indices.end(), tap.row) == indices.end()) return;
+            sel_ = tap.row;
+        } else if (const int v = m.vertical()) {
+            const int count = int(indices.size());
+            const int at = int(std::find(indices.begin(), indices.end(), sel_) - indices.begin());
+            sel_ = indices[size_t((at + v + count) % count)];
+            follow_ = true;
+        }
+        const int h = tap.row >= 0 ? tap.step : m.horizontal();
+        const bool cross = tap.row >= 0 ? !tap.step : m.pressed(PadButton::Cross);
+        if (std::find(indices.begin(), indices.end(), sel_) == indices.end()) return;
+        const Row row = r[size_t(sel_)];
+        if (!h && !cross) return;
+        if ((row.slot == Slot::Car || row.slot == Slot::Rules) && !lobby_row(row.id).enabled) return;
+        lobby_action(sel_, h, cross);
+        return;
+    }
     if (tap.back || m.pressed(PadButton::Triangle)) return leave();
     if (tap.row >= 0 && tap.row < n) {
         sel_ = tap.row;
@@ -1289,12 +1343,7 @@ void OnlineLobby::lobby_action(int index, int h, bool cross) {
             kick_sel_ = (kick_sel_ + (h > 0 ? 1 : -1) + int(k.size())) % int(k.size());
         }
         kick_sel_ = std::clamp(kick_sel_, 0, int(k.size()) - 1);
-        if (cross) {
-            const net::Player* p = k[size_t(kick_sel_)];
-            kicking_name_ = p->name;
-            kicking_id_ = p->id;
-            kick_.ask("Remove player?", p->name + " will leave this session.", "Remove");
-        }
+        if (cross) confirm_removal(k[size_t(kick_sel_)]->id);
         break;
     }
     }
@@ -1400,7 +1449,7 @@ void OnlineLobby::render_room_header(Ui& ui, const net::Session& ns, int waiting
     if (status.w) ui.label(inset(status, 4), message, small ? 13 : 15, state, .5f);
     else ui.label({x, safe.y + launch.h * .5f, space, launch.h * .5f}, message, 13, state);
     const auto face = inset(launch, 2, 4);
-    const bool focused = sel_ == go;
+    const bool focused = (has_overview() ? overview_sel_ : sel_) == go;
     if (focused || hovering(pointer_, launch)) ui.selection(face);
     else ui.fill(face.x, face.y, face.w, face.h, can_go ? p.primary : p.panel);
     const std::string action = host ? queued ? "Cancel start" : "Start race" : ready ? "Unready" : "Ready";
@@ -1605,6 +1654,18 @@ void OnlineLobby::render_lobby(Ui& ui, const net::Session& ns) {
         detail = !problem.empty() ? problem : !remote.empty() ? remote : warning;
         bad = true;
     }
+    if (has_overview() && panel_ == RoomPanel::Overview) {
+        render_room_header(ui, ns, waiting, blocked, 0);
+        UiRect body = menu_body(ui);
+        if (overlay_busy()) body.h -= 31;
+        else if (touch && !detail.empty()) body = menu_message(ui, body, detail, bad, 1);
+        render_overview(ui, body, course);
+        if (!touch && !detail.empty() && !overlay_busy())
+            menu_note(ui, {body.x, body.bottom(), body.w, ui.footer_height()}, detail, bad);
+        choices_.draw(ui);
+        kick_.draw(ui);
+        return;
+    }
     std::vector<LobbyRow> values(all.size());
     std::vector<int> grid, settings;
     int course_index = -1, first_car = -1, go = -1;
@@ -1653,6 +1714,39 @@ void OnlineLobby::render_lobby(Ui& ui, const net::Session& ns) {
         }
         (rw.slot == Slot::Grid || rw.slot == Slot::Kick ? grid : settings).push_back(i);
     }
+    const auto paint = [&](MenuTable& table, UiRect box, int i, bool selected, bool held) {
+        const auto& item = values[size_t(i)];
+        if (touch && box.w < 300)
+            return render_compact_field(ui, table, box, i, item, all[size_t(i)].slot == Slot::Kick);
+        MenuField field{item.opens || !item.arrows ? MenuField::Style::Action : MenuField::Style::Choice, item.label, item.value};
+        field.enabled = item.enabled;
+        field.steps = item.arrows && !pad;
+        auto place = field.draw(ui, box, selected, held, i, false);
+        if (item.indent > 0) {
+            const float em = touch ? 16.5f : 16;
+            const float text = std::max(place.value.x, place.value.right() - Ui::measure(item.value, em));
+            if (text - box.x > Ui::measure(item.label, em) + item.indent + 17)
+                draw_row_extra(ui, all[size_t(i)].id, box.y + box.h / 2 - 4, text - item.indent, false);
+        }
+        if (item.enabled) table.add(place);
+    };
+    if (has_overview()) {
+        const bool race = panel_ == RoomPanel::Race;
+        UiRect back;
+        menu_header(ui, race ? "Race rules" : "Car setup", race && !host ? "Set by host" : "", &back);
+        hits_.add(back, kHitBack);
+        UiRect body = menu_body(ui);
+        if (overlay_busy()) body.h -= 31;
+        else if (!detail.empty()) body = menu_message(ui, body, detail, bad, 2);
+        const auto indices = panel_rows(all);
+        const int at = int(std::find(indices.begin(), indices.end(), sel_) - indices.begin());
+        primary_.draw(ui, body, int(indices.size()), at, std::exchange(follow_, false),
+            [&](int) { return touch ? ui.row_height() : 39.f; },
+            [&](int k, UiRect box, bool on, bool held) { paint(primary_, box, indices[size_t(k)], on, held); }, false);
+        menu_footer(ui, "{Up/Down} Select    {Left/Right} Change    {Cross} Confirm    {Triangle} Back");
+        choices_.draw(ui);
+        return;
+    }
     render_room_header(ui, ns, waiting, blocked, go);
 
     // The roster has a fixed viewport. Joining, changing a setup and
@@ -1680,22 +1774,6 @@ void OnlineLobby::render_lobby(Ui& ui, const net::Session& ns) {
         render_preview(ui, {x, course_tile.y, left.right() - x, course_tile.h}, first_car, values[size_t(first_car)], true, label);
     }
 
-    const auto paint = [&](MenuTable& table, UiRect box, int i, bool selected, bool held) {
-        const auto& item = values[size_t(i)];
-        if (touch && box.w < 300)
-            return render_compact_field(ui, table, box, i, item, all[size_t(i)].slot == Slot::Kick);
-        MenuField field{item.opens || !item.arrows ? MenuField::Style::Action : MenuField::Style::Choice, item.label, item.value};
-        field.enabled = item.enabled;
-        field.steps = item.arrows && !pad;
-        auto place = field.draw(ui, box, selected, held, i, false);
-        if (item.indent > 0) {
-            const float em = touch ? 16.5f : 16;
-            const float text = std::max(place.value.x, place.value.right() - Ui::measure(item.value, em));
-            if (text - box.x > Ui::measure(item.label, em) + item.indent + 17)
-                draw_row_extra(ui, all[size_t(i)].id, box.y + box.h / 2 - 4, text - item.indent, false);
-        }
-        if (item.enabled) table.add(place);
-    };
     const auto locate = [&](const std::vector<int>& v) {
         auto it = std::find(v.begin(), v.end(), sel_);
         return it == v.end() ? -1 : int(it - v.begin());

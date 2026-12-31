@@ -3,12 +3,13 @@
 // A race on the exact core: RaceField over sim::exact::ExactRace (GT3's own race step, its cars' records and its race flow),
 // so the race screen, HUD, sounds, cameras, results and GT-mode rewards run on it unchanged.
 //
-// Car 0 is player 1 (car 1 player 2 in a split-screen battle), the opponents follow (opponent i = car humans + i), as GT3
-// orders its race entries. The players' cars read their race pads through the pad read (pad_read.h; RaceVehicle::set_pad),
-// or, where the screen gives no pad (scripts, demos, replays), a frame made from its ControlInputs. Everything else is the
-// race's own: the start countdown and the holds, the AI of every CPU car and of a player's car when it drives it (the
-// rolling start's run-up, the pit lane, the end of a run), laps, splits, finishes, the ranking, the rubber band, tyre wear
-// and pit stops. No respawns (the original has none). Online races: below.
+// Car 0 is player 1 (car 1 player 2 in a split-screen battle), then a ghost car when the race has one, then the
+// opponents (opponent i = car humans + i, one more with a ghost), as GT3 orders its race entries. The players' cars
+// read their race pads through the pad read (pad_read.h; RaceVehicle::set_pad), or, where the screen gives no pad
+// (scripts, demos, replays), a frame made from its ControlInputs. Everything else is the race's own: the start
+// countdown and the holds, the AI of every CPU car and of a player's car when it drives it (the rolling start's run-up,
+// the pit lane, the end of a run), laps, splits, finishes, the ranking, the rubber band, tyre wear and pit stops. No
+// respawns (the original has none). Online races: below.
 
 #include "net/protocol.h"
 #include "race/field.h"
@@ -23,6 +24,7 @@
 
 namespace gt3r::sim::exact {
 class ExactRace;
+struct RaceSetup;
 struct RaceRecord;
 struct SoloRecorders;
 struct Snapshot;
@@ -49,6 +51,8 @@ std::vector<std::vector<sim::exact::SparkPoint>> exact_spark_points(
 const sim::exact::ExactRace* exact_race_of(const RaceField& f);
 // The places of ExactRace::made_places in the world (y up): the middle of each car's place and the way it faced.
 std::vector<std::pair<sim::Vec3, sim::Vec3>> made_grid_places(const RaceField& f);
+// The live field's original entries, including the fitted parts and the start sequence.
+const sim::exact::RaceSetup* exact_setup_of(const RaceField& f);
 const std::vector<sim::exact::PadFrame>* exact_frames_of(const RaceField& f);
 // Each car's best laps of the run (ms; sim::exact::kNoTime for none), player 1's first, then each opponent's (empty for another
 // field): the car's (car + 0x16C4: every lap, and in free practice its entry's at the start) and its race entry's best lap's

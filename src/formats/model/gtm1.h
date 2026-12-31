@@ -438,6 +438,7 @@ public:
         std::vector<scene::Vertex> key0, key1;
         std::vector<u32> indices;                 // into key0 / key1
         std::vector<scene::Primitive> primitives; // first_index into indices
+        std::vector<u32> by_day, by_night;        // (mix_light: the vertices' colours by each light)
     };
     struct Draw {
         int animator = -1;      // -1: fixed
@@ -524,12 +525,7 @@ public:
 
 private:
     friend scene::Model build_model(const Gtm1& g, const Options& opt, const std::string& name);
-    struct Part {
-        std::vector<scene::Vertex> key0, key1;
-        std::vector<u32> indices;                // into key0 / key1
-        std::vector<scene::Primitive> primitives; // first_index into indices
-        std::vector<u32> by_day, by_night;        // (mix_light: the vertices' colours by each light)
-    };
+    using Part = MovingParts::Piece;
     using Key = std::vector<u32>; // the chunk and the draw state its primitives depend on
     static Key key(const Draw& d);
 
@@ -537,7 +533,6 @@ private:
     Gtm1 g_;                                // over programs_
     RunParams run_;
     std::vector<u32> nodes_;
-    std::vector<Gtm1::Animator> animators_;
     std::vector<float> values_; // per animator: the angle or phase
     std::map<u32, u32> operands_;
     std::map<Key, Part> parts_;
@@ -567,11 +562,7 @@ public:
 
 private:
     friend scene::Model build_model(const Gtm1& g, const Options& opt, const std::string& name);
-    struct Part {
-        std::vector<scene::Vertex> key0, key1;
-        std::vector<u32> indices;                 // into key0 / key1
-        std::vector<scene::Primitive> primitives; // first_index into indices
-    };
+    using Part = MovingParts::Piece;
     struct Entry {
         u8 id = 0;                       // the callback id whose phase picks the chunk (0: the draw's own chunk)
         CallbackBranches when = kNoBranches;

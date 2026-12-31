@@ -42,7 +42,9 @@ concurrency:
 # .ccache in the workspace, kept by actions/cache per job and platform. Master's push runs save it; every run
 # restores master's newest, so a pull request recompiles only what it changed. The release packages and the nightly
 # build from scratch, without it.
-# Desktop, Android and iOS run on pull requests and master. The unsigned iOS build is advisory.
+# Linux, Windows and Android run on pull requests and master. macOS and the unsigned iOS build run on master and on
+# a private repository's pull requests: a public repository's pull requests skip them (GitHub's hosted Mac runners
+# are few), and its macOS build is the one master's push run makes. The iOS build is advisory.
 # The tag waits for Linux, Windows and Android on the same commit. A pending macOS
 # test can finish separately once this tag's Mac package succeeds. Only a confirmed
 # GitHub capacity failure can defer the package itself (tools/release/release_gate.py).
@@ -132,7 +134,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-24.04, windows-2022, macos-15]
+        # (a public repository's pull requests: no macOS row; master's push runs build it)
+        os: ${{ fromJSON(github.event_name == 'pull_request' && !github.event.repository.private && '["ubuntu-24.04", "windows-2022"]' || '["ubuntu-24.04", "windows-2022", "macos-15"]') }}
     runs-on: ${{ github.event.repository.private && fromJSON(format('["self-hosted", "{0}"]', matrix.os == 'macos-15' && 'gt3r-macos' || matrix.os == 'windows-2022' && 'gt3r-windows' || 'gt3r-linux')) || matrix.os }}
     env:
       CCACHE_DIR: ${{ github.workspace }}/.ccache
@@ -149,7 +152,7 @@ jobs:
           sudo apt-get install -y ninja-build ccache pkg-config libasound2-dev libpulse-dev libpipewire-0.3-dev \
             libx11-dev libxext-dev libxrandr-dev libxcursor-dev libxfixes-dev libxi-dev libxss-dev libxtst-dev \
             libwayland-dev libdecor-0-dev libxkbcommon-dev libegl1-mesa-dev libdrm-dev libgbm-dev \
-            libudev-dev libdbus-1-dev zlib1g-dev
+            libudev-dev libdbus-1-dev zlib1g-dev libcurl4-openssl-dev
       # (zstd: the cache's archive format must match across runners; GitHub's have it, the VMs may not)
       - name: Ninja and ccache (macOS)
         if: runner.os == 'macOS'
@@ -191,6 +194,12 @@ jobs:
         with:
           path: .ccache
           key: ${{ steps.ccache.outputs.cache-primary-key }}
+      - name: Validate launcher profile and game ID
+        if: runner.os == 'Linux'
+        run: |
+          python3 -m venv build/manifest-env
+          build/manifest-env/bin/python -m pip install jsonschema==4.25.1
+          build/manifest-env/bin/python tools/check_launcher.py GT3
       - name: Unit tests (no disc image)
         run: ctest --test-dir build -C Release --output-on-failure
 
@@ -281,7 +290,7 @@ jobs:
   # players do.
   ios:
     needs: changes
-    if: github.event_name != 'schedule' && !inputs.nightly && github.event.action != 'closed' && !(github.event_name == 'push' && startsWith(github.ref, 'refs/tags/')) && needs.changes.outputs.ios == 'true' # (the nightly's and a tag's commit passed them in its push run)
+    if: github.event_name != 'schedule' && !inputs.nightly && github.event.action != 'closed' && !(github.event_name == 'push' && startsWith(github.ref, 'refs/tags/')) && needs.changes.outputs.ios == 'true' && !(github.event_name == 'pull_request' && !github.event.repository.private) # (the nightly's and a tag's commit passed them in its push run)
     # The self-hosted macOS image has Xcode 27.1.
     runs-on: ${{ github.event.repository.private && fromJSON('["self-hosted", "gt3r-macos"]') || 'macos-15' }}
     env:
@@ -464,7 +473,7 @@ jobs:
           sudo apt-get install -y ninja-build pkg-config libasound2-dev libpulse-dev libpipewire-0.3-dev \
             libx11-dev libxext-dev libxrandr-dev libxcursor-dev libxfixes-dev libxi-dev libxss-dev libxtst-dev \
             libwayland-dev libdecor-0-dev libxkbcommon-dev libegl1-mesa-dev libdrm-dev libgbm-dev \
-            libudev-dev libdbus-1-dev zlib1g-dev
+            libudev-dev libdbus-1-dev zlib1g-dev libcurl4-openssl-dev
       # Windows: ANGLE (OpenGL ES on Direct3D 11) for the 3D renderer on GPUs without Vulkan
       # (docs/dev/RENDERING.md "OpenGL ES", packaging/angle.ps1); it ships next to gt3r.exe.
       # Restored from the cache that job angle-cache keeps, built here when the cache has none.
@@ -493,9 +502,13 @@ jobs:
         run: cmake --install build --config Release --prefix "dist/${{ env.PKG }}"
       # recomplauncher.json (a launcher that installs releases from GitHub reads it to start the game):
       # at the top of every desktop package, beside gt3r.exe / gt3r.app (Linux: bin/gt3r below it).
-      - name: Launcher manifest
+      - name: Validate packaged launcher manifest
         shell: bash
-        run: cp recomplauncher.json "dist/$PKG/"
+        run: |
+          python3 -m venv build/profile-check
+          if [ "$RUNNER_OS" = Windows ]; then checker=build/profile-check/Scripts/python.exe; else checker=build/profile-check/bin/python; fi
+          "$checker" -m pip install jsonschema==4.25.1
+          "$checker" tools/check_launcher.py GT3 --package "dist/$PKG"
       - name: Archive (macOS)
         if: runner.os == 'macOS'
         run: ditto -c -k --keepParent "dist/$PKG" "$PKG.zip"
@@ -549,26 +562,24 @@ jobs:
       GRADLE_USER_HOME: ${{ github.workspace }}/.gradle-home
       PKG: gt3r-${{ needs.nightly.outputs.build == 'true' && format('{0}{1}', needs.nightly.outputs.version, needs.nightly.outputs.suffix) || github.ref_name }}-android
     steps:
-      - uses: actions/checkout@v4
+      - &checkout
+        uses: actions/checkout@v4
         with:
           ref: ${{ needs.nightly.outputs.sha }} # (empty: the run's own commit)
-      - name: Nightly version
+      - &nightly-version
+        name: Nightly version
         if: needs.nightly.outputs.build == 'true'
         shell: bash
         env:
           VERSION: ${{ needs.nightly.outputs.version }}
           SUFFIX: ${{ needs.nightly.outputs.suffix }}
         run: tools/release/nightly-version.sh "$VERSION" "$SUFFIX"
-      - uses: actions/setup-java@v4
+      - &setup-java
+        uses: actions/setup-java@v4
         with:
           distribution: zulu
           java-version: 21
-      # The cache's archive format must match across runners: GitHub's have zstd, the VMs may not.
-      - name: zstd (for the Gradle cache)
-        if: runner.os == 'macOS'
-        run: command -v zstd >/dev/null || HOMEBREW_NO_AUTO_UPDATE=1 brew install zstd
       - name: Gradle cache (restore)
-        id: gradle-cache
         uses: actions/cache/restore@v4
         with:
           path: |
@@ -576,7 +587,8 @@ jobs:
             .gradle-home/wrapper/dists
           key: gradle-${{ hashFiles('android/build.gradle', 'android/app/build.gradle', 'android/gradle/wrapper/gradle-wrapper.properties') }}
           restore-keys: gradle-
-      - name: Install NDK and CMake
+      - &ndk
+        name: Install NDK and CMake
         run: |
           yes | "$ANDROID_SDK_ROOT/cmdline-tools/latest/bin/sdkmanager" --install \
             "ndk;27.0.12077973" "cmake;3.22.1" > /dev/null
@@ -604,11 +616,13 @@ jobs:
       - name: Rename
         if: steps.apk.outputs.built == 'true'
         run: cp android/app/build/outputs/apk/release/app-release.apk "$PKG.apk"
-      - uses: actions/attest-build-provenance@v2
+      - &attest
+        uses: actions/attest-build-provenance@v2
         if: startsWith(github.ref, 'refs/tags/v') && steps.apk.outputs.built == 'true'
         with:
           subject-path: ${{ env.PKG }}.apk
-      - uses: actions/upload-artifact@v4
+      - &upload
+        uses: actions/upload-artifact@v4
         if: steps.apk.outputs.built == 'true'
         with:
           name: ${{ env.PKG }}
@@ -634,26 +648,10 @@ jobs:
       GRADLE_USER_HOME: ${{ github.workspace }}/.gradle-home
       PKG: gt3r-${{ needs.nightly.outputs.build == 'true' && format('{0}{1}', needs.nightly.outputs.version, needs.nightly.outputs.suffix) || github.ref_name }}-quest
     steps:
-      - uses: actions/checkout@v4
-        with:
-          ref: ${{ needs.nightly.outputs.sha }} # (empty: the run's own commit)
-      - name: Nightly version
-        if: needs.nightly.outputs.build == 'true'
-        shell: bash
-        env:
-          VERSION: ${{ needs.nightly.outputs.version }}
-          SUFFIX: ${{ needs.nightly.outputs.suffix }}
-        run: tools/release/nightly-version.sh "$VERSION" "$SUFFIX"
-      - uses: actions/setup-java@v4
-        with:
-          distribution: zulu
-          java-version: 21
-      # The cache's archive format must match across runners: GitHub's have zstd, the VMs may not.
-      - name: zstd (for the Gradle cache)
-        if: runner.os == 'macOS'
-        run: command -v zstd >/dev/null || HOMEBREW_NO_AUTO_UPDATE=1 brew install zstd
+      - *checkout
+      - *nightly-version
+      - *setup-java
       - name: Gradle cache (restore)
-        id: gradle-cache
         uses: actions/cache/restore@v4
         with:
           path: |
@@ -661,10 +659,7 @@ jobs:
             .gradle-home/wrapper/dists
           key: gradle-${{ hashFiles('android/build.gradle', 'android/app/build.gradle', 'android/gradle/wrapper/gradle-wrapper.properties') }}
           restore-keys: gradle-
-      - name: Install NDK and CMake
-        run: |
-          yes | "$ANDROID_SDK_ROOT/cmdline-tools/latest/bin/sdkmanager" --install \
-            "ndk;27.0.12077973" "cmake;3.22.1" > /dev/null
+      - *ndk
       - name: Fetch SDL (development branch)
         run: android/fetch-sdl.sh --xr
       - name: Build Quest APK (release key)
@@ -686,16 +681,8 @@ jobs:
       - name: Rename
         if: steps.apk.outputs.built == 'true'
         run: cp android/app/build/outputs/apk/release/app-quest-release.apk "$PKG.apk"
-      - uses: actions/attest-build-provenance@v2
-        if: startsWith(github.ref, 'refs/tags/v') && steps.apk.outputs.built == 'true'
-        with:
-          subject-path: ${{ env.PKG }}.apk
-      - uses: actions/upload-artifact@v4
-        if: steps.apk.outputs.built == 'true'
-        with:
-          name: ${{ env.PKG }}
-          path: ${{ env.PKG }}.apk
-          if-no-files-found: error
+      - *attest
+      - *upload
 
   # A version tag's run: check the tag's commit in another run (normally its push to
   # master, which may still be going: this waits for it). A run that ended without passing them

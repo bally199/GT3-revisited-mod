@@ -84,10 +84,16 @@ Not built.
 
 ## State (protocol 8)
 
-GT3 0.11 and GT4 0.4 use protocol 8. It keeps protocol 7's race motion and changes
-the lobby messages. Both games require confirmation of a mod course. GT3 includes
+GT3 0.11–0.12 and GT4 0.4–0.5 use protocol 8. It keeps protocol 7's race motion
+and changes the lobby messages. Both games require confirmation of a mod course. GT3 includes
 the wheel offer in the car descriptor. The relay matches major and minor game
 versions, so protocol 7 players stay on the GT3 0.10 and GT4 0.3 lines.
+
+The game version also separates clients that can read the same packets but build
+different cars. GT3 0.12 corrects the reverse ratio on mod cars with certain donor
+gearboxes. A 0.11 client can reject the resulting car digest. GT4 0.5 adds mod car
+handling options and sound files that 0.4 cannot share. These changes require
+separate lobbies even with the same protocol number.
 
 A car's state is 133 bytes on the wire with three frames of history when one repeats,
 136 while steering (every frame different), at most 145. A race datagram carrying it is
@@ -593,11 +599,10 @@ Triangle cancels the course or goes back one level in **Change car**.
   The header, right-click, Escape and Triangle use the same Back action.
 - The car picker can group by maker or class. Switch with L1 or R1, or choose
   **Makers** or **Classes** in the header.
-- Makers: GT Mode's dealers (`cd/cd` -> `cd/cd_<region>` in gt_mode.mbl; each `dealer<n>`
-  item links `cd/cd_<region>_<maker>`, its layer holds the maker's `logo<n>`, the region
-  page its `flag`), in the dealers' region order; the garage first. Makers without a
-  dealer use the tune shop's logo of the same name (ts/ts), else their name. Groups are
-  keyed by the maker name without spaces (the database has "CHEVROLET" two ways).
+- Makers: each maker under its name, in the order of GT Mode's dealer regions (`cd/cd` ->
+  `cd/cd_<region>` in gt_mode.mbl; each `dealer<n>` item links `cd/cd_<region>_<maker>`, its
+  layer holds the maker's `logo<n>`); the garage first, makers without a dealer last. Groups
+  are keyed by the maker name without spaces (the database has "CHEVROLET" two ways).
   Every disc and mod car, as the database builds it.
 - Classes: the arcade's class page (`ar/select_class`): Class C, B, A, S and rally cars
   with its `class_<x>_logo` art, then the garage (the page's `home_garage`). Every car is
@@ -676,6 +681,8 @@ remain labels. For local sources the host converts glTF, takes only the slots a 
 and re-encodes pictures. The receiver assigns the paths under `inputs/` and `courses/` and
 builds the recipe in memory. GT3 checks the road, grid and scenery (`game/gt3_course_package.cpp`).
 GT4 also packages the separate driver data with a local base or road and includes its digest.
+GT4's menu fields in `[course]`, `[menu]` and `[pictures]` travel with the recipe. Picture names
+are assigned by section and key, so the download keeps both an override and its fallback.
 The downloaded mod lives in `mods/dl-<first 12 hash digits>/`.
 
 After the rescan, the guest checks that the mounted course produces the advertised package

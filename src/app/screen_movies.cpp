@@ -119,7 +119,6 @@ private:
 
     struct MovieFile {
         std::string path, name;
-        u64 size = 0;
     };
 
     void load(App& app) {
@@ -128,9 +127,7 @@ private:
         Vfs& vfs = *app.vfs();
         for (const std::string& name : vfs.list_dir("stream")) {
             if (name.size() < 4 || name.substr(name.size() - 4) != ".pss") continue;
-            MovieFile f{"stream/" + name, name, 0};
-            if (const Volume::Entry* e = vfs.base() ? vfs.base()->find(f.path) : nullptr) f.size = e->size;
-            files_.push_back(f);
+            files_.push_back({"stream/" + name, name});
         }
         previews_.load(vfs);
         if (std::getenv("GT3R_MOVIE_STILLS")) gallery_ = true;
@@ -296,8 +293,6 @@ public:
 
 private:
     void finish(App& app) {
-        if (done_) return;
-        done_ = true;
         if (player_.active()) LOG_INFO("Movie %s: %s", path_.c_str(), player_.summary().c_str());
         player_.stop();
         app.pop();
@@ -308,7 +303,7 @@ private:
     std::function<void(App&)> on_done_;
     MovieScreenOptions opt_;
     video::MoviePlayer player_;
-    bool started_ = false, done_ = false;
+    bool started_ = false;
 };
 
 } // namespace
@@ -333,7 +328,7 @@ std::unique_ptr<Screen> make_boot_screen() {
 
 GT3R_REGISTER_PLAYER_SCREEN(boot, "boot", "Play", "Opening movie, then the game's title menu.", 0,
                      [] { return make_boot_screen(); });
-GT3R_REGISTER_PLAYER_SCREEN(movies, "movies", "Movie theater", "Watch the game's movies: opening, endings and more.", 9,
+GT3R_REGISTER_SCREEN(movies, "movies", "Movie theater", "Watch the game's movies: opening, endings and more.", 27,
                      [] { return std::make_unique<MoviesScreen>(); });
 
 } // namespace gt3r

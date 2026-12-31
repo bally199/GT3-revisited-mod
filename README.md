@@ -9,6 +9,9 @@ modern platforms: **Windows, macOS, Linux, Android, iOS, Meta Quest and PC VR**.
 
 [Join the official GT Revisited Discord](https://discord.gg/BaxPA5DRA7)
 
+**Mods on GameBanana** · [GT3 Revisited](https://gamebanana.com/games/26834) ·
+[GT4 Revisited](https://gamebanana.com/games/26837) · [TT Revisited](https://gamebanana.com/games/26838)
+
 You need a disc image (`.iso` or `.chd`) of your own copy of the game. Nothing
 from the game is included here. Cars, courses, menus, movies and music are
 loaded from your image at runtime and never extracted to disk.
@@ -37,6 +40,10 @@ PS2.
 
 - The full game: GT Mode, Arcade, licenses, championships, endurance races
   with pit stops, 2-player split screen, the Replay Theater
+- Find, install and update mods with the [built-in GameBanana browser](docs/MODDING.md#gamebanana-mods)
+  and [adjust their settings](docs/MODDING.md#installed-mod-settings) in the game
+- Earn [RetroAchievements in Casual Mode](#retroachievements) and track your progress
+  on US, European and Japanese GT3 discs
 - Any resolution, widescreen, high refresh rates and MSAA, or the original
   640×448 if you prefer it
 - Online races for up to 16 players on PC, Mac, Linux, Android and Quest, with
@@ -62,6 +69,8 @@ PS2.
 
 ### Mods
 
+- [Race displays and cameras](docs/OVERLAYS.md) with optional timing towers,
+  radar, shift lights and offline replay direction
 - Texture packs at any resolution. Dump the game's textures from the Mods
   screen, edit them, and reload them live without restarting. You can convert
   PCSX2 texture packs too.
@@ -224,8 +233,10 @@ Press **Select** on the title menu or tap **GT3R menu** to open Revisited.
 | **Time trial** includes saved replays | **Mods** shows the number of active mods |
 | **Online battle** connects over the internet or a LAN | **Saved games** lets you select or edit a GT Mode game |
 | **Event creator** builds GT Mode events | **Save editor** opens a game for editing |
-| **Car database** lists specs, curves, parts and event eligibility | **Music & movies** opens the jukebox or theater |
+| **Car database** lists specs, curves, parts and event eligibility | [**RetroAchievements**](#retroachievements) tracks progress in Casual Mode |
 | **Resume race** appears for suspended races | **Developer tools** includes the asset browser, viewers and test screens |
+
+Choose **Developer tools → Music & movies** to open the **Music jukebox** or **Movie theater**.
 
 Move up from the first row to reach the header with a controller. On a phone, swipe
 either column to reveal lower rows. Tap once to stop a moving list, then tap a row to
@@ -470,6 +481,9 @@ the main menu. The disc's Arcade shortcut opens the same lobby.
 - The host opens **Course** with Cross. Up and Down preview courses. L2
   or F opens **Find**. Accepting a search narrows the list. Cross or
   **Use course** applies the highlighted layout and returns to the lobby.
+- Before guests ready up, the host sets [Race display mods](docs/OVERLAYS.md#online-races)
+  under **Race rules**. **Off** is the default. **Player only** allows instruments
+  and timing. **Full** also allows radar and standings.
 - Square opens **Change car** at the current maker or class. L1 and R1
   switch indexes. Open a group and use Up and Down to browse. Left and
   Right change paint. Cross returns the chosen car to the lobby. Triangle
@@ -521,8 +535,9 @@ the main menu. The disc's Arcade shortcut opens the same lobby.
     **Download update** downloads the package for your system, **Later**
     keeps playing, and **Release notes** opens the release page. A badge in
     the main menu's title bar opens it again.
-  - Sessions through the relay server need an up-to-date game. An older one
-    shows "Update required to play online" when you open Online battle.
+  - Joining by code requires the same major and minor version. For example,
+    0.11 and 0.12 players race separately. A game below the relay's minimum
+    version shows "Update required to play online" when you open Online battle.
   - Offline play is never blocked. Host / Join by address needs the same
     version on both machines.
   - Turn the startup check off under Settings → General ("Check for updates at
@@ -536,6 +551,35 @@ the main menu. The disc's Arcade shortcut opens the same lobby.
     **Download update** or **Release notes**.
 
 How it works, and how to run your own relay: [ONLINE](docs/dev/ONLINE.md).
+
+### RetroAchievements
+
+Select **Setup & tools → RetroAchievements** on the home menu and sign in. You can also
+open **Settings → General → RetroAchievements → Casual Mode**.
+Open the same page to see each achievement's description and progress.
+Use the first row to switch between **All**, **Locked** and **Unlocked**.
+Hardcore and leaderboard submissions are disabled.
+
+Use a US, European or Japanese Gran Turismo 3 disc. Gran Turismo Concept
+is not supported.
+RetroAchievements checks your [disc hash](https://retroachievements.org/game/2830/hashes)
+and supplies the current set and your previous unlocks. Wait for the unlocked
+count before starting a challenge. Live play counts once the set has loaded.
+Replays and demonstrations do not earn achievements. Loading a save does
+not replay past wins.
+
+Signing in shares game activity and unlocks with RetroAchievements.
+**Remember me** saves your username and a login token on this device.
+Your password is never saved. Use **Sign out** before sharing a desktop
+profile or portable installation. If the connection drops, keep the game
+open until pending unlocks sync. RetroAchievements may show an
+[Unknown Emulator warning](https://docs.retroachievements.org/general/recomps-and-decomps#registering-your-user-agent)
+until it recognizes this app's name.
+
+Report problems specific to GT3 Revisited on the
+[project issue tracker](https://github.com/matt-pulsipher/GT3-revisited/issues).
+Include your disc region, game version and the name of the achievement.
+Keep login files and account details private.
 
 ### Discord
 
@@ -570,7 +614,8 @@ It's off until you turn on **Show what you're playing** under Settings → Gener
 
 ### Mods
 
-The **Mods** screen installs mods from a .zip (**Install from .zip**, or drop
+Use **Browse Mods** to [find and install GameBanana mods](docs/MODDING.md#gamebanana-mods).
+The **Mods** screen also installs mods from a .zip (**Install ZIP**, or drop
 the .zip onto the window on a computer), turns them on and off, and removes
 them. Mods live in `mods/` in the user data folder; **Open folder** opens it
 (on Android and iOS, in the Files app). A mod can replace any file of the game, add
@@ -618,8 +663,8 @@ are in [CONTRIBUTING](CONTRIBUTING.md).
 ## Building
 
 Requirements: CMake 3.21 or later, a C++20 compiler, and SDL3 (3.4 or
-later). zlib is optional. If SDL3 or zlib is not installed, CMake fetches and
-builds it.
+later). Linux also needs the libcurl development package. CMake fetches
+rcheevos and any missing SDL3 or zlib sources.
 
 ```bash
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
@@ -642,7 +687,7 @@ cmake --build build -j
   fetch and build it. Building SDL needs its window, audio and input
   headers; on Debian / Ubuntu (tested on Ubuntu 24.04):
   ```bash
-  sudo apt install build-essential cmake ninja-build pkg-config zlib1g-dev libx11-dev libxext-dev libxrandr-dev libxcursor-dev libxi-dev libxss-dev libxtst-dev libxfixes-dev libxkbcommon-dev libwayland-dev wayland-protocols libdecor-0-dev libegl-dev libgl-dev libvulkan-dev libdrm-dev libgbm-dev libasound2-dev libpulse-dev libpipewire-0.3-dev libudev-dev libdbus-1-dev libibus-1.0-dev libusb-1.0-0-dev
+  sudo apt install build-essential cmake ninja-build pkg-config zlib1g-dev libcurl4-openssl-dev libx11-dev libxext-dev libxrandr-dev libxcursor-dev libxi-dev libxss-dev libxtst-dev libxfixes-dev libxkbcommon-dev libwayland-dev wayland-protocols libdecor-0-dev libegl-dev libgl-dev libvulkan-dev libdrm-dev libgbm-dev libasound2-dev libpulse-dev libpipewire-0.3-dev libudev-dev libdbus-1-dev libibus-1.0-dev libusb-1.0-0-dev
   ```
   The 3D renderer uses Vulkan: install your GPU's Vulkan driver (Mesa's
   `mesa-vulkan-drivers` on AMD / Intel).
@@ -678,10 +723,10 @@ gt3r [disc.iso] [--hub] [--host | --join <code>] [--screen <id>] [--browse <vol 
   (`Session code: ABCD-EFGH`) when the relay server gives it. With no relay server set,
   it hosts by address and prints the port and LAN addresses instead.
 - `--join <code>` starts in Online battle joining the session with that code.
-- `--screen <id>` opens a screen: the main menu's `online`, `settings`,
-  `mods`, `jukebox`, `quickrace`, `race` (time trial), `movies`,
-  `database`, `saveeditor`, or a developer tool (`browser`, `gt3menu`, `cars`,
-  `courses`, `menu`, `text`, `sound`, `viewer`, ...).
+- `--screen <id>` opens a screen directly. Home menu screens include `online`, `settings`,
+  `mods`, `quickrace`, `race` (time trial), `database`, `saveeditor` and `achievements`.
+  Developer tools include `browser`, `gt3menu`, `cars`, `courses`, `menu`, `text`,
+  `sound`, `jukebox`, `movies` and `viewer`.
 - `--browse <path>` opens the asset browser on a file in `GT3.VOL`.
 - `--shot out.png` saves a screenshot after a few frames and exits. Scripted runs like this one
   run without a window; `--visible` shows it, `--headless` hides any run
@@ -757,6 +802,8 @@ original program's code in any form.
   Font License 1.1
   ([third_party/fonts/promptfont/OFL.txt](third_party/fonts/promptfont/OFL.txt)).
   It is compiled into the executable.
+- [stb_image](https://github.com/nothings/stb) v2.34 for JPEG and PNG mod previews (public domain or MIT).
+  Linux uses system [libcurl](https://curl.se/libcurl/) for GameBanana HTTPS requests.
 - [stb_truetype](https://github.com/nothings/stb) v1.26 by Sean Barrett,
   public domain (or MIT), rasterises these fonts.
 - [dr_mp3, dr_flac and dr_wav](https://github.com/mackron/dr_libs) by David

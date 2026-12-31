@@ -1,4 +1,7 @@
 #include "app/app.h"
+
+#include "app/achievements_ui.h"
+#include "game/gt3_achievements.h"
 #include "app/shot_frames.h"
 #include "net/join_link.h"
 #include "base/hitch.h"
@@ -296,6 +299,7 @@ bool App::init(int argc, char** argv) {
                  "starting any installed game to open the homebrew menu with all of it");
 #endif
     SDL_CreateDirectory(data_dir_.c_str());
+    achievements.start(data_dir_, !scripted_ && !windowless_ && !device_test && !benchmark_);
     SDL_CreateDirectory(mods_dir().c_str());
     delete_removed_mods(mods_dir()); // (what a game closed meanwhile left)
     config_path_ = data_dir_ + "config.ini";
@@ -797,29 +801,30 @@ void App::apply_mod_effects() {
     if (gpu_) gpu_->set_mod_shaders(vfs_ ? vfs_->shader_passes() : std::vector<render::ModShaderPass>{});
 }
 
-void App::rescan_mods() {
+void App::rescan_mods(std::vector<gt3r::ModInfo>* scanned) {
     if (!vfs_) return;
-    vfs_->scan_mods(mods_dir(), &config_);
-    apply_mod_effects();
-    pcsx2_relister_.start(*vfs_);
-    texture_pack::set_pack(vfs_->textures()); // for what loads from now on
-    race::set_custom_paints(race::load_custom_paints(*vfs_));
-    game::reload_gt_mode_data(); // loaded at the first title menu, with the mods of then
-    if (audio_) audio_->forget_disc_music(); // mods may replace the music index and files
-    measure_disc_music();
+    race::forget_course_ahead(); // its thread reads the mods' files, and what it built is of the mods before
+    if (scanned) vfs_->apply_mods(std::move(*scanned));
+    else vfs_->scan_mods(mods_dir(), &config_);
+    reload_mods();
 }
 
 void App::set_mod_enabled(const std::string& id, bool enabled) {
     if (!vfs_) return;
     config_.set(vfs_->mods_section(), id, enabled ? "on" : "off"); // this disc's choice
     save_config();
+    race::forget_course_ahead();
     vfs_->set_mod_enabled(id, enabled);
+    reload_mods();
+}
+
+void App::reload_mods() {
     apply_mod_effects();
     pcsx2_relister_.start(*vfs_); // (a registered pack turned on: listed now from its mod's listing)
-    texture_pack::set_pack(vfs_->textures());
+    texture_pack::set_pack(vfs_->textures()); // for what loads from now on
     race::set_custom_paints(race::load_custom_paints(*vfs_));
-    game::reload_gt_mode_data();
-    if (audio_) audio_->forget_disc_music();
+    game::reload_gt_mode_data(); // loaded at the first title menu, with the mods of then
+    if (audio_) audio_->forget_disc_music(); // mods may replace the music index and files
     measure_disc_music();
 }
 
@@ -858,6 +863,7 @@ std::string App::open_disc(const std::string& path) {
         apply_language();
         measure_disc_music();
         const DiscInfo& info = disc_->info();
+        achievements.open_disc(disc_->iso().sectors(), game::gt3_achievements(info));
         flight_recorder::record("disc", "open %s (%s)", info.serial.c_str(), region_key(info.region));
         race::seed_replay_dir(save_folder(), info.key, info.region); // its saves: SaveLibrary, on GT Mode's first use
         config_.set("game", "disc", full);
@@ -888,6 +894,10 @@ std::vector<std::string> App::recent_discs() const {
         if (std::find(list.begin(), list.end(), found) == list.end()) list.push_back(found);
 #endif
     return list;
+}
+
+bool App::disc_available(const std::string& path) {
+    return path.find("://") != std::string::npos || host_path_exists(path);
 }
 
 std::optional<platform::DiscRecord> App::disc_record(const std::string& path) const {
@@ -1590,6 +1600,7 @@ void App::reset_dynamic_scale() {
 }
 
 void App::close_disc() {
+    achievements.close_disc();
     if (disc_) flight_recorder::record("disc", "close");
     if (audio_) {
         audio_->stop_music();
@@ -1744,8 +1755,9 @@ SDL_AppResult App::iterate() {
     music_.poll();
     apply_screen_changes();
     Screen* top = screens_.empty() ? nullptr : screens_.back().get();
+    achievements.idle(dt);
     discord_status().frame(*this, top && top->update_prompts());
-    updates().frame(*this, !shader_wait_.active() && top && top->update_prompts());
+    updates().frame(!shader_wait_.active() && top && top->update_prompts());
     const bool modal = updates().modal(); // the update dialog takes the input
     const Uint64 input_start = SDL_GetTicksNS();
     if (modal && top && top->landscape_ui()) top->cancel_contact();
@@ -1834,6 +1846,7 @@ SDL_AppResult App::iterate() {
     if (held) shader_wait_.render(*ui_);
     else if (!screens_.empty()) screens_.back()->render(*this, *ui_);
     apply_half_rate();
+    gt3r::ra::draw_notifications(achievements, *ui_);
     updates().dialog_render(*ui_);
     Uint64 h_r1 = SDL_GetTicksNS();
     touch_.set_safe_area(safe_area_window());
@@ -1948,10 +1961,12 @@ SDL_AppResult App::iterate() {
     if (unseen_) frame_s = 0; // (its time says nothing about the scene's: not judged)
     // Automatic car detail first: a slow frame takes the added detail away before the resolution, and the detail grows
     // before the resolution does. One of them at a time judges the frames.
-    if (!frame_clock::fixed()) detail_.busy(double(present_start - now) / 1e6);
-    detail_.frame(frame_s * 1000.0);
+    // (Neither judges the frames of a paused race that shows its last picture again: they have no scene in them.)
+    const bool drew = !gpu_ || !gpu_->holding_scene() || dyn_cycle_s() > 0;
+    if (drew && !frame_clock::fixed()) detail_.busy(double(present_start - now) / 1e6);
+    if (drew) detail_.frame(frame_s * 1000.0);
     if (const double ms = detail_.for_resolution(frame_s * 1000.0);
-        dyn_on_ && !hold_scale_ && !shader_wait_.active() && !half_rate_ && ms >= 0) { // (at 30 fps on purpose, frames are not late)
+        dyn_on_ && !hold_scale_ && !shader_wait_.active() && !half_rate_ && drew && ms >= 0) { // (at 30 fps on purpose, frames are not late)
         double gpu_wait_ms = present_ms;
 #if GT3R_UWP
         // Xbox (ANGLE): a GPU that is behind holds up the next frame's drawing, not the present,
@@ -2002,7 +2017,7 @@ SDL_AppResult App::iterate() {
         LOG_WARN("Frame %d: %.0f ms between frames", frame_, double(now - hitch_prev_end_) / 1e6);
     if (windowless_ && !quit_) pace_frame(); // (not counted in GT3R_HITCH's frame times)
     hitch_prev_end_ = SDL_GetTicksNS();
-    memory_log_.frame(hitch_prev_end_);
+    if (memory_log_.frame(hitch_prev_end_) && vfs_) vfs_->race_loaded();
     if (quit_ && benchmark_ && !benchmark_->valid()) return SDL_APP_FAILURE; // (the result is still written: shutdown)
     return quit_ ? SDL_APP_SUCCESS : SDL_APP_CONTINUE;
 }
@@ -2105,6 +2120,10 @@ SDL_AppResult App::event(const SDL_Event& e) {
     if ((e.type == SDL_EVENT_KEY_DOWN || e.type == SDL_EVENT_KEY_UP) && e.key.scancode == SDL_SCANCODE_AC_BACK)
         return SDL_APP_CONTINUE;
 #endif
+    // Anything of the app, the display or the window (the events before the keyboard's), or the GPU's contents lost: a
+    // paused race's picture is drawn again, not shown again.
+    if (e.type < SDL_EVENT_KEY_DOWN || (e.type >= SDL_EVENT_RENDER_TARGETS_RESET && e.type <= SDL_EVENT_RENDER_DEVICE_LOST))
+        render::note_gpu_change();
 #if defined(SDL_PLATFORM_IOS)
     // iOS stops every thread soon after this returns, and may then end the app: pictures still being written get their time.
     if (e.type == SDL_EVENT_WILL_ENTER_BACKGROUND || e.type == SDL_EVENT_TERMINATING) pictures_.wait(std::chrono::seconds(3));
@@ -2657,6 +2676,7 @@ void App::shutdown() {
     menu::MenuRenderer::stop_loader();
     text::GameFonts::set_atlas_pack({});
     if (movie_dump_.joinable()) movie_dump_.join();
+    achievements.shutdown();
     discord_status().shutdown(); // clears the Discord status
     remember_race_scale();
     // The device test's copy ended before its result (the player stopped it, the window closed): a stop, not a failure.

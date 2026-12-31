@@ -68,7 +68,7 @@ public:
     const std::array<float, 3>& night_ambient() const { return night_ambient_; }
     // How far set_night's lamps are on, 0 .. 1 (a course that turns from day to night).
     void set_level(float level) { level_ = level; }
-    bool active() const { return active_ && !lamps_.empty(); }
+    bool active() const { return !lamps_.empty(); }
     const std::vector<CourseLamp>& lamps() const { return lamps_; }
     // Up to four lamps for a car at `p` whose front-left wheel is over lamp index `hint`
     // (lamp_index of the wheel's road attribute A; a car keeps its last one while the wheel
@@ -81,7 +81,7 @@ public:
 private:
     // The nine lamps around `hint` with their weights, strongest first (stable).
     std::vector<SelectedLamp> candidates(const SunParams& env, const render::Vec3& p, int hint) const;
-    bool active_ = false, near_ = false;
+    bool near_ = false;
     float level_ = 1;
     std::array<float, 3> night_ambient_{};
     std::vector<CourseLamp> lamps_;

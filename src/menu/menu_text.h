@@ -4,6 +4,9 @@
 
 #include "menu/menu_renderer.h"
 
+#include <functional>
+#include <string>
+
 namespace gt3r::text {
 class GameFonts;
 }
@@ -18,5 +21,8 @@ TextDrawer make_game_font_drawer(text::GameFonts& fonts);
 MenuRenderer::TextHd make_game_font_hd(text::GameFonts& fonts);
 // Both, into `r`.
 void use_game_fonts(MenuRenderer& r, text::GameFonts& fonts);
+// GameFlow::measure_text with `fonts` (menu units at the font's own size; 0 when they are not
+// loaded). `fonts` must outlive the function.
+std::function<float(const std::string&, const std::string&)> make_game_font_measure(text::GameFonts& fonts);
 
 } // namespace gt3r::menu

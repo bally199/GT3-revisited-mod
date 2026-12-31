@@ -19,8 +19,6 @@ constexpr std::pair<size_t, size_t> kReflectionRanges[] = {{0xC10, 0xC58}, {0xE6
 // The spray of wheels on a wet road (the last of the six smoke classes at +0x4D0) and how the puffs are drawn.
 constexpr std::pair<size_t, size_t> kSprayRanges[] = {{0x624, 0x668}, {0x910, 0x920}};
 
-bool has_magic_glb(ByteSpan d) { return d.size() >= 4 && std::memcmp(d.data(), "glTF", 4) == 0; }
-
 } // namespace
 
 const std::vector<CoursePartRole>& course_part_roles() {
@@ -129,7 +127,7 @@ Bytes build_course_recipe(const IniDocument& ini, const std::string& label, cons
     // (A .glb's models of its own take their draw settings from the course's scenery so far: plain_like.)
     auto sections_of_source = [&](const Bytes& data, const std::string& value, const std::string& what,
                                   const std::vector<int>& slots, ByteSpan plain_like = {}) {
-        if (has_magic_glb(data)) {
+        if (has_magic(data, "glTF")) {
             try {
                 return course_sections_from_glb(data, slots, nullptr, plain_like);
             } catch (const std::exception& e) {

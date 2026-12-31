@@ -94,6 +94,20 @@ renderer then composites the view as an ordinary texture
   The rule follows the allocation even when dynamic resolution drops below 100%. Native, smaller
   and fixed-size views still allow cycling when overwriting a target. A pass that loads the
   previous contents always keeps the same texture.
+- A still scene (a paused race; off unless the game asks): `GpuContext::set_scene_still`, said again
+  each frame, has `View3D::draw`, `render_env_cube` and `render_offscreen` compare everything they are
+  drawn from with the frame before (`View3D::unchanged`): the camera, every field of the items and the
+  options and what their pointers point to, the targets' size, the context's settings, the pictures they
+  sample (`GpuContext::target_drawing`) and `render::gpu_changes`, which every upload and every change to a
+  `GpuModel` raises. All of it the same: nothing is drawn, and `draw` lays its last picture over the frame
+  again. The game still builds its items each frame, so its own state goes on as if the scene had been
+  drawn. A new field of `DrawItem` or `DrawOptions` is compared without being listed. Every half second
+  (`GpuContext::kStillNs`) one frame is drawn and uploaded whatever is the same, so a change that none of
+  this sees is in the picture by then. Every event of the app, the display and the window, and new
+  samplers, count as a change. Drawn each time all the same: a view with an optional pass, a dissolve, a
+  trail, a snapshot or photo mode's mean, one that samples a texture whose contents nobody counts, and
+  everything in a headset, on OpenGL ES or with shader mods. The dynamic resolution and the car detail do
+  not judge the frames of a scene that is held (`holding_scene`). Test `render_gpu_still_scene`.
 - Photo mode's motion blur (ours; RACE.md "Pause"): `DrawOptions::accumulate` = Add lays the
   finished picture over a running mean at 1 / k (the k-th since `View3D::reset_accumulation`;
   `encode_resample` into a target-sized texture of `GpuContext::accum_format`: RGBA16F where the
@@ -163,7 +177,8 @@ game with a message.
 ## Shaders
 
 Shaders are authored once in Vulkan GLSL (`src/render/shaders/model.vert`,
-`model.frag`; `present.vert` / `.frag` are VR's present pass, [VR](VR.md); `gamma.frag` /
+`model.frag`; `present.vert` / `.frag` are VR's present pass, [VR](VR.md), and `present.vert` also draws the cinema
+passes' full-screen triangle; `gamma.frag` /
 `.vert` the player's gamma, "Frame structure"; `no_color.frag` the depth reset, "GT3 lighting") and
 compiled **offline**. The outputs are committed, so CI and
 the Android Gradle build need no shader tools:
@@ -552,17 +567,23 @@ The list is `render/warm_keys.*`. It names each pass once (blend, cull, depth an
 stencil, target), and `add_draw_variants` adds every way View3D can draw that pass, which changes
 with the camera and the settings: clipped at the guard band, as a coplanar overlay, with or without
 the alpha test, on the plain or a fast path, its cut-outs smoothed with MSAA. A new way to draw goes
-there, and a new pass in the list. It is about 1,200 pipelines without MSAA and 1,600 with it.
+there, and a new pass in the list. It is about 1,200 pipelines without MSAA and 1,600 with it, and about 1,900 and
+2,400 with the stencil (the cars' reflections per pixel).
 `canonical_key` folds the keys whose pipelines are equal on the device. A combination the list lacks
-is created on first use, and the log names it with its packed key ("3D pipeline built on first use").
+is created on first use. After the list finishes, each new key gives a warning with its packed value
+and counts toward `GpuContext::warm_misses()`. A draw that gets ahead of an unfinished list after
+Skip still logs "3D pipeline built on first use" but does not count as a miss.
 
 The "Building shaders" page (`app/shader_wait.*`) holds the game as it opens while the list
 is built: a bar, the count, and Skip (Cross, Circle, Triangle, Start or a tap), which opens the game
-with the rest built behind it. The first 0.4 s measure the pace, with the screen black: when under
-5 s of work is left, as on a start whose pipelines the driver kept, the game opens without the page
-and the rest is built while the opening movie and title play. It comes once a run, with a disc open,
-so the first-run screen is never held; not on OpenGL ES, which builds nothing ahead, nor in the
-device test, benchmarks and scripted runs. `GT3R_SHADER_WAIT=<ms>` (testing) makes each pipeline
+with the rest built behind it. The first 0.4 s stay black so a cached build can finish without
+flashing the page. By default the game waits for the whole list, including on a later rebuild
+after an MSAA change. The optional rendering passes, including requested ray tracing, count
+as one job until their build finishes, including on failure. Only callers that explicitly choose
+`ShaderWait::Policy::AllowBackground` let a build with under 5 s left finish behind the menus.
+The wait applies with a disc open, outside the device test, benchmarks and scripted runs.
+OpenGL ES builds nothing ahead.
+`GT3R_SHADER_WAIT=<ms>` (testing) makes each pipeline
 take at least that long and shows the page in scripted runs too.
 
 On Android the compiling thread is named after the key while the driver works ("pipe" + blend,

@@ -1,5 +1,6 @@
 #pragma once
 
+#include "achievements/client.h"
 #include "app/benchmark.h"
 #include "overlay/overlay.h"
 #include "app/screen_touch_overlay.h"
@@ -125,6 +126,8 @@ public:
     void request_disc(const std::string& path) { set_dialog_result(path); }
     // The disc library: [game] recent1..N, most recent first (see platform/recent_discs.h).
     std::vector<std::string> recent_discs() const;
+    // A library path's disc is there to open: a URI (which cannot be checked cheaply) or a file that exists.
+    static bool disc_available(const std::string& path);
     void forget_recent_disc(const std::string& path);
     // What a library image is, as of when it was last opened (nullopt: not opened by this version yet).
     std::optional<platform::DiscRecord> disc_record(const std::string& path) const;
@@ -306,6 +309,7 @@ public:
 
     Disc* disc() { return disc_.get(); }
     overlay::Host overlays;
+    gt3r::ra::Client achievements;
     Vfs* vfs() { return vfs_.get(); }
     InputManager& input() { return *input_; }
     // A race calls this on each frame the players drive (not paused, not a replay): with mouse
@@ -378,7 +382,7 @@ public:
     // Scans the mods folder again (after an install, a removal or a visit to the file manager),
     // or turns a mod on or off and keeps that in the config; the game's next start (title menu,
     // GT Mode, arcade) has the mods as they are now.
-    void rescan_mods();
+    void rescan_mods(std::vector<gt3r::ModInfo>* scanned = nullptr);
     // Refresh shader passes and Lua overlays when the disc or its mods change.
     void apply_mod_effects();
     void set_mod_enabled(const std::string& id, bool enabled);
@@ -483,6 +487,8 @@ private:
     bool music_access_ = true;
     // The disc's race songs (with mods) to the library, to measure their loudness.
     void measure_disc_music();
+    // After the mods change: their shaders, textures, paints, GT Mode data and music from now on.
+    void reload_mods();
     std::vector<std::unique_ptr<Screen>> screens_;
     std::vector<std::unique_ptr<Screen>> pending_;
     int pops_ = 0;
@@ -605,6 +611,7 @@ std::unique_ptr<Screen> make_new_livery_screen(); // a livery template for a car
 // Settings; `tab` picks the first page shown (SettingsTab order: 0 General .. 7 Disc & saves).
 // `to_game`: opened from the game's menus, which it returns to ("Back to game"). `focus`: a row to open on
 // (kSettingsFocusExpert: General's Expert mode switch, with its game's rules under it).
+std::unique_ptr<Screen> make_achievements_screen();
 std::unique_ptr<Screen> make_settings_screen(int tab = 0, bool to_game = false, int focus = 0);
 constexpr int kSettingsFocusExpert = 1;
 constexpr int kSettingsTabControls = 3;

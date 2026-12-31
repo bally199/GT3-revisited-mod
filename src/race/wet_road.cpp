@@ -918,7 +918,7 @@ SDL_GPUTexture* WetRoad::render(render::View3D& v, const render::Mat4& view, con
         it.in_order = true;
         return v.render_offscreen(1, p_.width, p_.height, {}, {}, {0, 0, 0}, {it}, bo);
     }
-    for (int k = 0; k < p_.blur && blur_quad_[0]; ++k) {
+    for (int k = 0; k < p_.blur; ++k) {
         render::DrawItem it{blur_quad_[k & 1].get(), {}, 0};
         it.texture = t;
         it.gs_bilinear = true;
@@ -1028,9 +1028,8 @@ void WetRoad::add_damp_items(std::vector<render::DrawItem>& items, const render:
 
 void WetRoad::add_frame_items(std::vector<render::DrawItem>& items, const render::Mat4& view, const render::Frustum& fr,
                               SDL_GPUTexture* buffer) {
-    if (!reflection_ || !buffer || !ctx_) return;
+    if (!reflection_ || !buffer) return;
     FrameQuads& q = frame_quads(fr);
-    if (!q.clear || !q.frame) return;
     render::Mat4 cam = render::inverse(view); // camera -> world
     if (damp_) add_damp_items(items, view, fr);
     if (mask_) { // (without slot 13 the frame alpha the scenery left is the weight)

@@ -1,6 +1,7 @@
 #include "base/threads.h"
 #include "net/update_check.h"
 
+#include "net/session.h"
 #include "net/socket.h"
 
 #include <algorithm>
@@ -9,10 +10,6 @@
 #include <cstring>
 #include <mutex>
 #include <thread>
-
-#if defined(__APPLE__)
-#include <TargetConditionals.h>
-#endif
 
 namespace gt3r::net {
 
@@ -117,29 +114,10 @@ std::string release_asset(RvPlatform platform, CpuArch arch, bool vr) {
 }
 
 std::string this_release_asset() {
-    RvPlatform p = RvPlatform::Other;
-#if defined(__ANDROID__)
-    p = RvPlatform::Android;
-#elif defined(_WIN32)
-    p = RvPlatform::Windows;
-#elif defined(__APPLE__)
-    p = RvPlatform::MacOS;
-#elif defined(__linux__)
-    p = RvPlatform::Linux;
-#endif
-#if defined(__APPLE__) && TARGET_OS_IPHONE
-    p = RvPlatform::Other; // no iOS package
-#endif
-#if GT3R_UWP
-    p = RvPlatform::Other; // no Xbox package: it is sideloaded (docs/dev/XBOX.md)
-#endif
-#if GT3R_SWITCH
-    p = RvPlatform::Other; // no Switch package in the releases (docs/dev/SWITCH.md)
-#endif
 #if GT3R_XR
-    return release_asset(p, this_arch(), true);
+    return release_asset(this_platform(), this_arch(), true);
 #else
-    return release_asset(p, this_arch());
+    return release_asset(this_platform(), this_arch());
 #endif
 }
 

@@ -201,6 +201,18 @@ protected:
     virtual int roster_extra_count() const { return 0; }
     virtual std::vector<RosterExtra> roster_extras(int first, int end) { return {}; }
 
+    // A side can replace the room body with an overview. The shared header, session actions,
+    // status messages and dialogs stay in the lobby. Use kHitRow with positive targets for
+    // overview controls. Zero is the header's Start / Ready action. No tap is -1.
+    virtual bool has_overview() const { return false; }
+    virtual void render_overview(Ui&, UiRect body, const std::string& course) {}
+    virtual void update_overview(MenuInput&, int tapped) {}
+    int overview_sel_ = 1;
+    enum class RoomPanel { Overview, Race, Vehicle };
+    void show_panel(RoomPanel panel);
+    std::string player_warnings(u8 id) const;
+    void confirm_removal(u8 id);
+
     // Readiness and the start (the default: the session's own).
     virtual bool my_ready() const;
     virtual void set_my_ready(bool ready);
@@ -369,6 +381,8 @@ private:
     bool other_server(const std::string& server) const; // named, and not the player's own
     void discord_frame();
     void update_discord_prompt(MenuInput& m);
+    // The yes/no prompt's answer this frame (no wins when both are pressed), or none.
+    std::optional<bool> prompt_answer(const MenuInput& m);
     void render_discord_prompt(Ui& ui);
     void course_frame(MenuInput& m);
     game::CourseDownload course_download_;
@@ -388,7 +402,6 @@ private:
     void copy_address(int i);
     void edit_pointer(MenuInput& m);
     std::string& edit_target();
-    int edit_row() const;
     void begin_edit(Edit which, After then = After::Nothing);
     void end_edit(MenuInput& m, bool keep);
     void to_lobby(int from, bool host);
@@ -396,6 +409,8 @@ private:
     int row_of(Slot s, int id = 0) const;
     static int roster_rows(const OnlineLobby& l);
     void update_lobby(MenuInput& m);
+    RoomPanel panel_ = RoomPanel::Overview;
+    std::vector<int> panel_rows(const std::vector<Row>& all) const;
     bool can_change_overlays() const;
     void lobby_action(int row, int h, bool cross);
     void render_room_header(Ui& ui, const net::Session& ns, int waiting, bool blocked, int go);

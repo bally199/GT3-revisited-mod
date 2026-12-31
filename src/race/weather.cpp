@@ -154,7 +154,6 @@ bool Rain::load(render::GpuContext& ctx, size_t max_streaks) {
 }
 
 void Rain::add_items(std::vector<render::DrawItem>& items, const View& v, double t, float amount, float flash) {
-    drawn_ = 0;
     if (!gpu_ || amount <= 0) return;
     using render::Vec3;
     constexpr float kAcross = 24.0f, kUp = 12.0f; // the lattice's repeat
@@ -206,7 +205,6 @@ void Rain::add_items(std::vector<render::DrawItem>& items, const View& v, double
         }
         ++q;
     }
-    drawn_ = q;
     if (q == 0) return;
     gpu_->update_vertices(verts_);
     render::DrawItem it{gpu_.get(), {}, 0};

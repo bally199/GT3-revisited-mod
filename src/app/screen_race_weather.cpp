@@ -22,7 +22,7 @@ void RaceScreen::load_road_weather(App& app, ByteSpan course, ByteSpan env, cons
     weather_told_ = 0;
     if (!forecast_.any() || !app.gpu() || !course_scene_) return;
     if (!forecast_.sky.empty())
-        if (const std::optional<Bytes> file = app.vfs()->read(course_path(*app.vfs(), forecast_.sky))) course_scene_->load_clouds(*app.gpu(), *file, forecast_.sky);
+        if (const std::optional<Bytes> file = app.vfs()->read(course_file_path(*app.vfs(), forecast_.sky))) course_scene_->load_clouds(*app.gpu(), *file, forecast_.sky);
     if (!wet_.active()) wet_.load_made(*app.gpu(), *app.vfs(), course, env, relit, &course_scene_->night_lamps(), true);
     wet_.set_wet(0, 0, 0);
     const bool by_night = !turning() && relit && !relit->day();

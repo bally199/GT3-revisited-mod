@@ -11,8 +11,8 @@
 //              cars, tune shop, wheels, wash, oil, licenses, races,
 //              championships, prizes) and the bridge to sim::CarSpec.
 //
-// Every operation that can fail returns a Check naming the original's
-// refusal popup (Check::page()).
+// The refusals are Checks, each naming the original's refusal popup (the
+// comment on each value; check_name gives its name).
 
 #include "base/game_random.h"
 #include "game/data/car_database.h"
@@ -374,11 +374,11 @@ public:
     std::optional<GarageCar> make_car(const std::string& car) const;
     // Puts the new-car aids (NewCarAids) on a car joining the garage: Level 0 on the ASM / TCS sliders its parts open.
     void apply_new_car_aids(GarageCar& c) const;
-    // Gives every car of a loaded save the goods it comes with: a save from an older version
-    // lacks those of its empty stock slots, so the car could not go back to stock.
     // The goods of the parts a car wears (`car.parts`: its own, or another set on a copy of its record), as a new
     // garage car owns them (0x236A68 in GT3; Concept's 0x239620).
     std::bitset<88> fitted_ownership(const data::Car& car) const;
+    // Gives every car of a loaded save the goods it comes with: a save from an older version
+    // lacks those of its empty stock slots, so the car could not go back to stock.
     void own_stock_goods(GameState& s) const;
 
     // --- Tune shop (always the ride car) ---------------------------------
@@ -446,6 +446,7 @@ public:
 
     // --- Licenses ---------------------------------------------------------
     static int license_index_of(const std::string& code); // 0..5 for L0B/L0A/LIB/LIA/L0S/L0R, else -1
+    static int license_test_slot(const std::string& code); // index in GameState::license_tests, -1 if unknown
     bool license_held(int lic) const;      // all 8 tests have a medal
     bool license_all_gold(int lic) const;
     int highest_license() const;           // -1 none, 0 B .. 4 S (rally not counted)
@@ -655,7 +656,6 @@ public:
     std::string model_of(const GarageCar& c) const;
 
 private:
-    float rand01() { return GameRandom::rand01(state_.rng); }
     int prize_paint(const PrizeCar& pc);   // paint index of a prize candidate (random when unset)
     int pick_prize(const std::vector<PrizeCar>& cars); // weighted candidate pick
     // The cars a set can still give: all of them for a roulette; for a series with joined cars those not given yet, from

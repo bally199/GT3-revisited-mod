@@ -3,6 +3,7 @@
 // grid size races as before with the switch on; a 32-car field starts with its cars apart and on the road on every course, races, and practises.
 
 #include "test_framework.h"
+#include "disc_fixtures.h"
 
 #include "disc/core_image.h"
 #include "disc/volume.h"
@@ -31,28 +32,6 @@ namespace ex = gt3r::sim::exact;
 
 namespace {
 
-data::CarDatabase* database() {
-    static data::CarDatabase db;
-    static bool tried = false, ok = false;
-    if (!tried) {
-        tried = true;
-        if (Disc* d = test::test_disc()) ok = db.load(d->volume());
-    }
-    return ok ? &db : nullptr;
-}
-
-std::shared_ptr<const ex::ProgramData> program() {
-    static std::shared_ptr<const ex::ProgramData> d;
-    static bool tried = false;
-    if (!tried) {
-        tried = true;
-        if (Disc* disc = test::test_disc())
-            if (std::optional<Bytes> core = disc->volume().read_program())
-                d = std::make_shared<const ex::ProgramData>(ex::ProgramData::load(CoreImage::decode(*core)));
-    }
-    return d;
-}
-
 struct BigField {
     std::unique_ptr<race::RaceTrack> track;
     std::unique_ptr<race::RaceField> field;
@@ -65,7 +44,7 @@ BigField make_field(const std::string& event, int opponents, bool made, std::str
                     ex::Conductor kind = ex::Conductor::SinglePlayer, std::vector<int> grid = {}, int remote = 0,
                     float section_start = -1, float section_finish = 0) {
     BigField out;
-    data::CarDatabase& db = *database();
+    data::CarDatabase& db = *test::database();
     const data::Event* ev = db.event(event);
     CHECK(ev != nullptr);
     if (!ev || ev->entries.empty()) return out;
@@ -85,7 +64,7 @@ BigField make_field(const std::string& event, int opponents, bool made, std::str
     cfg.grid_slots = std::move(grid);
     for (int k = 0; k < remote; ++k) cfg.remote.push_back({"r34_gtr_v_99", opponents + 1 + k, {}, {}, std::nullopt});
     race::ExactFieldOptions o;
-    o.data = program();
+    o.data = test::program();
     o.course_file = std::make_shared<const Bytes>(file);
     o.course = course;
     o.kind = kind;
@@ -110,7 +89,7 @@ void run(BigField& f, int steps) {
 
 // A race of the course's own size races exactly as before with the switch on (no grid place is made).
 TEST(big_field_small_race_unchanged) {
-    if (!database() || !program()) SKIP("needs GT3R_DISC");
+    if (!test::database() || !test::program()) SKIP("needs GT3R_DISC");
     BigField a = make_field("Gsunday_e_0001", 5, false), b = make_field("Gsunday_e_0001", 5, true);
     CHECK(a.race && b.race);
     if (!a.race || !b.race) return;
@@ -123,7 +102,7 @@ TEST(big_field_small_race_unchanged) {
 // 32 cars: every one on the grid apart from the others, on the road, facing on along the lap; after a minute of racing every
 // CPU car has driven on (none stuck in a wall at its start) and the ranking holds all 32.
 TEST(big_field_32_cars) {
-    if (!database() || !program()) SKIP("needs GT3R_DISC");
+    if (!test::database() || !test::program()) SKIP("needs GT3R_DISC");
     for (const char* event : {"Gsunday_e_0001", "Dr_tahitimaze_0001"}) {
         BigField f = make_field(event, 31, true);
         CHECK(f.race != nullptr);
@@ -166,7 +145,7 @@ TEST(big_field_32_cars) {
 // lap (on courses with long straights or a part of the lap beside the grid too), and clear of the walls: nothing pushes a car
 // in the two seconds it stands there. On the courses whose grid runs past a pit lane's mouth every CPU car drives away from it.
 TEST(big_field_grid_every_course) {
-    if (!database() || !program()) SKIP("needs GT3R_DISC");
+    if (!test::database() || !test::program()) SKIP("needs GT3R_DISC");
     const std::vector<std::string> drive = {"apricot", "deepforest", "midfield", "route11", "r_apricot", "r_midfield", "r_route11"};
     int courses = 0;
     for (const Volume::Entry& e : test::test_disc()->volume().entries()) {
@@ -214,7 +193,7 @@ TEST(big_field_grid_every_course) {
 // Free practice (QUALIFY) with a bigger field: every one of the race's cars runs it, apart on the line behind (on a lap too
 // short for 200 m a car as well), and the grid its times leave (race::practice_grid) fits the race.
 TEST(big_field_practice) {
-    if (!database() || !program()) SKIP("needs GT3R_DISC");
+    if (!test::database() || !test::program()) SKIP("needs GT3R_DISC");
     for (const int opponents : {9, 31}) {
         BigField f = make_field("Gsunday_e_0001", opponents, true, "", ex::Conductor::FreePractice); // (Super Speedway: 2,404 m)
         CHECK(f.race != nullptr);
@@ -253,7 +232,7 @@ TEST(big_field_practice) {
 // An online race (the i.LINK battle's conductor, issue 453) of 32 cars: the CPU cars on the first places, the player and two
 // other players behind them past the course's grid.
 TEST(big_field_online) {
-    if (!database() || !program()) SKIP("needs GT3R_DISC");
+    if (!test::database() || !test::program()) SKIP("needs GT3R_DISC");
     for (const char* course : {"midfield", "route11"}) {
         BigField f = make_field("Gsunday_e_0001", 29, true, course, ex::Conductor::BattleMP, {}, 2);
         CHECK(f.race != nullptr);
@@ -274,8 +253,8 @@ TEST(big_field_online) {
 // its own puts it, whichever car's place is made first and whatever start ran before (another course, its reverse, a wet or a
 // dirt one, a section, v0.8.0's grid, an online race).
 TEST(big_field_grid_measured_once) {
-    if (!database() || !program()) SKIP("needs GT3R_DISC");
-    const data::CarDatabase& db = *database();
+    if (!test::database() || !test::program()) SKIP("needs GT3R_DISC");
+    const data::CarDatabase& db = *test::database();
     const data::Event* ev = db.event("Gsunday_e_0001");
     CHECK(ev != nullptr);
     if (!ev) return;
@@ -298,12 +277,12 @@ TEST(big_field_grid_measured_once) {
         if (!e) std::printf("  no course %s\n", c.course);
         CHECK(e != nullptr);
         if (!e) return;
-        courses.push_back(ex::RaceCourse::load(test::test_disc()->volume().read(*e), *program()));
+        courses.push_back(ex::RaceCourse::load(test::test_disc()->volume().read(*e), *test::program()));
         const ex::RaceCourse& k = *courses.back();
         ex::StartRace r;
-        r.db = &db, r.course = k.query.get(), r.ai = &k.ai, r.sets = &k.sets, r.data = program().get();
+        r.db = &db, r.course = k.query.get(), r.ai = &k.ai, r.sets = &k.sets, r.data = test::program().get();
         r.rules = ex::race_config(ev->bytes), r.category = race::exact_course_category(db, c.course), r.kind = c.kind;
-        r.wear = ex::wear_params(r.rules, *program(), false);
+        r.wear = ex::wear_params(r.rules, *test::program(), false);
         r.made_grid = c.made, r.walls = k.collision.get();
         r.section = c.section >= 0, r.section_start = ex::F(c.section * k.query->lap_length().host());
         races.push_back(r);
@@ -361,7 +340,7 @@ TEST(big_field_grid_measured_once) {
 // The pit boxes: a stop line has boxes for six cars; a bigger field's other cars share them (but the player's), so every car
 // sent in for tyres gets its stop and leaves the lane. A field of six keeps its own boxes.
 TEST(big_field_pit_stops) {
-    if (!database() || !program()) SKIP("needs GT3R_DISC");
+    if (!test::database() || !test::program()) SKIP("needs GT3R_DISC");
     BigField f = make_field("Gsunday_e_0001", 15, true, "midfield");
     CHECK(f.race != nullptr);
     if (!f.race) return;
@@ -411,7 +390,7 @@ TEST(big_field_race_record) {
 
 // RaceSetup::field_traffic: six cars race the same with it and without, to the last bit; seven do not.
 TEST(big_field_traffic) {
-    if (!database() || !program()) SKIP("needs GT3R_DISC");
+    if (!test::database() || !test::program()) SKIP("needs GT3R_DISC");
     for (const int opponents : {5, 6}) {
         const BigField f = make_field("Gsunday_e_0001", opponents, true);
         CHECK(f.race != nullptr);
@@ -423,7 +402,7 @@ TEST(big_field_traffic) {
         const Bytes file = v.read(*v.find("courses/US/" + record->course));
         u64 hash[2];
         for (const bool on : {false, true}) {
-            ex::RaceSetup s = record->setup(*program(), *database(), ex::RaceCourse::load(file, *program()));
+            ex::RaceSetup s = record->setup(*test::program(), *test::database(), ex::RaceCourse::load(file, *test::program()));
             s.field_traffic = on;
             ex::ExactRace race(s);
             race.start_countdown();
@@ -454,7 +433,7 @@ TEST(mod_event_race_record) {
 }
 
 TEST(mod_event_race_service_replay_and_suspend) {
-    if (!database() || !program()) SKIP("needs GT3R_DISC");
+    if (!test::database() || !test::program()) SKIP("needs GT3R_DISC");
     std::string error;
     auto def = data::parse_mod_event(R"(
 [event]
@@ -485,8 +464,8 @@ care_pct = 125
 )", "stints_test", &error);
     CHECK(def && def->races.front().wear == 1);
     if (!def) return;
-    CHECK(data::add_mod_event(*database(), *def, &error));
-    database()->rebuild();
+    CHECK(data::add_mod_event(*test::database(), *def, &error));
+    test::database()->rebuild();
     const auto label = data::mod_event_series("", def->id) + "_0001";
     auto live = make_field(label, 1, true);
     if (!live.race) return;
@@ -506,7 +485,7 @@ care_pct = 125
     const auto& volume = test::test_disc()->volume();
     const auto* e = volume.find("courses/US/midfield");
     if (!e) return;
-    const auto setup = saved.setup(*program(), *database(), ex::RaceCourse::load(volume.read(*e), *program()));
+    const auto setup = saved.setup(*test::program(), *test::database(), ex::RaceCourse::load(volume.read(*e), *test::program()));
     ex::ExactRace replay(setup);
     ex::RacePlayback playback(&saved);
     while (playback.step(replay)) {}
@@ -528,7 +507,7 @@ care_pct = 125
 // A changing weather (rules::Book::weather): the road takes grip as it wets, the computer's driver comes in for wet tires,
 // and the race is the same again, whole or resumed in the rain.
 TEST(changing_weather_race) {
-    if (!database() || !program()) SKIP("needs GT3R_DISC");
+    if (!test::database() || !test::program()) SKIP("needs GT3R_DISC");
     std::string error;
     auto def = data::parse_mod_event(R"(
 [event]
@@ -542,8 +521,8 @@ grid = listed
 )", "showers_test", &error);
     CHECK(def);
     if (!def) return;
-    CHECK(data::add_mod_event(*database(), *def, &error));
-    database()->rebuild();
+    CHECK(data::add_mod_event(*test::database(), *def, &error));
+    test::database()->rebuild();
     auto dry = make_field(data::mod_event_series("", def->id) + "_0001", 1, true);
     if (!dry.race) return;
     auto record = race::exact_recording(*dry.field);
@@ -551,14 +530,14 @@ grid = listed
     if (!record) return;
     const auto* e = test::test_disc()->volume().find("courses/US/midfield");
     if (!e) return;
-    const auto course = ex::RaceCourse::load(test::test_disc()->volume().read(*e), *program());
+    const auto course = ex::RaceCourse::load(test::test_disc()->volume().read(*e), *test::program());
     for (const bool rule : {false, true}) {
         ex::RaceRecord r = *record;
         r.behavior = rules::read(IniDocument::parse(std::string("[rules]\nwet_tires = ") + (rule ? "1" : "0") + "\n[weather]\nrain = 60:0 100:1000 800:1000\n"), "", error);
         CHECK(r.behavior && r.behavior->weather.any());
         if (!r.behavior) return;
         r = ex::RaceRecord::parse(r.serialize()); // (a replay's file has the rain)
-        const auto setup = r.setup(*program(), *database(), course);
+        const auto setup = r.setup(*test::program(), *test::database(), course);
         ex::ExactRace a(setup), b(setup);
         const float mu = a.cars()[1].p.tire[0].mu[0].host();
         CHECK(a.tires(1) == (rule ? rules::Tires::Dry : rules::Tires::Any));
@@ -582,7 +561,7 @@ grid = listed
 
 // The dried line (rules::Rainfall::line): every wheel has the grip of the road under it, where the picture shows it dry.
 TEST(changing_weather_dry_line) {
-    if (!database() || !program()) SKIP("needs GT3R_DISC");
+    if (!test::database() || !test::program()) SKIP("needs GT3R_DISC");
     std::string error;
     auto def = data::parse_mod_event(R"(
 [event]
@@ -596,20 +575,20 @@ grid = listed
 )", "drying_test", &error);
     CHECK(def);
     if (!def) return;
-    CHECK(data::add_mod_event(*database(), *def, &error));
-    database()->rebuild();
+    CHECK(data::add_mod_event(*test::database(), *def, &error));
+    test::database()->rebuild();
     auto dry = make_field(data::mod_event_series("", def->id) + "_0001", 1, true);
     if (!dry.race) return;
     const auto record = race::exact_recording(*dry.field);
     const auto* e = test::test_disc()->volume().find("courses/US/midfield");
     CHECK(record && e);
     if (!record || !e) return;
-    const auto course = ex::RaceCourse::load(test::test_disc()->volume().read(*e), *program());
+    const auto course = ex::RaceCourse::load(test::test_disc()->volume().read(*e), *test::program());
     const auto race = [&](bool line) {
         ex::RaceRecord r = *record;
         r.behavior = rules::read(IniDocument::parse(std::string("[weather]\nrain = 0:1000 20:1000 40:0\ndries = 300\n") + (line ? "line = 1\n" : "")), "", error);
         r = ex::RaceRecord::parse(r.serialize());
-        return ex::ExactRace(r.setup(*program(), *database(), course));
+        return ex::ExactRace(r.setup(*test::program(), *test::database(), course));
     };
     ex::ExactRace with = race(true), without = race(false), again = race(true);
     int on = 0, gain = 0;
@@ -634,7 +613,7 @@ grid = listed
 // A mod event race's tire_wear_scale: its race runs on the wear curve the player's own Tire wear multiplier of the same
 // factor gives (race::apply_wear_x), recorded for its replay; the same race without one keeps its own rules.
 TEST(mod_event_race_tire_wear_scale) {
-    if (!database() || !program()) SKIP("needs GT3R_DISC");
+    if (!test::database() || !test::program()) SKIP("needs GT3R_DISC");
     std::string error;
     std::vector<std::string> warnings;
     const char* text = R"(
@@ -656,9 +635,9 @@ laps = 2
     if (!def || def->races.size() != 2) return;
     CHECK(def->races[0].tire_wear_scale == 2 && def->races[0].fuel_usage_scale == 4 && def->races[1].tire_wear_scale == 0);
     warnings.clear();
-    CHECK(data::add_mod_event(*database(), *def, &error, &warnings));
+    CHECK(data::add_mod_event(*test::database(), *def, &error, &warnings));
     CHECK(std::any_of(warnings.begin(), warnings.end(), [](const std::string& w) { return w.find("fuel_usage_scale") != w.npos; }));
-    database()->rebuild();
+    test::database()->rebuild();
     const std::string series = data::mod_event_series("", def->id);
     auto rules_of = [](const std::string& label) -> std::optional<ex::RaceConfig> {
         auto f = make_field(label, 1, true);
@@ -670,12 +649,12 @@ laps = 2
     const auto scaled = rules_of(series + "_0001"), plain = rules_of(series + "_0002");
     CHECK(scaled && plain);
     if (!scaled || !plain) return;
-    const data::Event* own = database()->event(series + "_0002");
+    const data::Event* own = test::database()->event(series + "_0002");
     CHECK(own != nullptr);
     if (!own) return;
     ex::RaceConfig expected = ex::race_config(own->bytes);
     CHECK(*plain == expected);
-    race::apply_wear_x(expected, 2, *database());
+    race::apply_wear_x(expected, 2, *test::database());
     CHECK(*scaled == expected && (*scaled)[0x2C] != 0);
 }
 
@@ -683,7 +662,7 @@ laps = 2
 // finish at its finish, each once, with their time from the green light, ahead of the cars still racing; the start line on
 // the way (a section over it) counts no lap and ends nothing.
 TEST(point_to_point_section) {
-    if (!database() || !program()) SKIP("needs GT3R_DISC");
+    if (!test::database() || !test::program()) SKIP("needs GT3R_DISC");
     struct Case {
         float start, finish;
     };
@@ -706,17 +685,20 @@ TEST(point_to_point_section) {
                                                        cars[i].pos.y.host() - cars[j].pos.y.host()));
         }
         CHECK(closest > 2.5f);
-        // The screen's lap crossings: one per car, its finish, with its run's time (the start line on the way none).
-        int line_crossings = 0;
+        // The screen's lap crossings: one per CPU car (opponent 0 up; the player's car, -1, stands), its finish, with its run's
+        // time (the start line on the way none).
+        std::vector<int> line_crossings(cars.size() - 1);
         for (int k = 0; k < 60 * 240; ++k) {
             run(f, 1);
             for (const race::RaceField::CarCrossing& x : f.field->last_crossings())
                 if (x.crossing.line) {
-                    ++line_crossings;
+                    const bool opponent = x.car >= 0 && size_t(x.car) < line_crossings.size();
+                    CHECK(opponent);
+                    if (opponent) ++line_crossings[size_t(x.car)];
                     CHECK(x.crossing.lap == 0 && x.crossing.split_ms > 0);
                 }
         }
-        CHECK(line_crossings == int(cars.size()) - 1);
+        CHECK((line_crossings == std::vector<int>(cars.size() - 1, 1)));
         int finished = 0;
         for (size_t i = 1; i < cars.size(); ++i)
             if (cars[i].finished != 0) {
@@ -754,7 +736,7 @@ TEST(big_field_rank_ordinal) {
 // Complex String has no passing lines: a race of ours on it makes them beside the racing line, on the road, and its CPU cars
 // use them; GT3's own races and courses that have them are left alone, and a record keeps the choice.
 TEST(big_field_made_passing_lines) {
-    if (!database() || !program()) SKIP("needs GT3R_DISC");
+    if (!test::database() || !test::program()) SKIP("needs GT3R_DISC");
     BigField own = make_field("Gsunday_e_0001", 5, false, "slalom80r"), f = make_field("Gsunday_e_0001", 11, true, "slalom80r");
     BigField has = make_field("Gsunday_e_0001", 11, true);
     CHECK(own.race && f.race && has.race);
@@ -815,7 +797,7 @@ TEST(big_field_grid_boxes) {
         CHECK(v.color == 0xFFFFFF80u);
     }
     CHECK(race::GridBoxes::build({{{200, 2, 20}, {1, 0, 0}}}, flat).meshes.empty());
-    if (!database() || !program()) return;
+    if (!test::database() || !test::program()) return;
     // The places themselves: those past the course's table, none in a field GT3's size.
     BigField own = make_field("Gsunday_e_0001", 5, false), big = make_field("Gsunday_e_0001", 19, true);
     if (!own.race || !big.race) return;

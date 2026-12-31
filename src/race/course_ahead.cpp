@@ -58,8 +58,7 @@ void build_course_ahead(std::shared_ptr<Vfs> vfs, render::GpuContext& gpu, const
             made->scene = std::make_unique<CourseScene>(*gpu, *made->file, label, sheen, night.get(), made->into ? ByteSpan(*made->into) : ByteSpan{});
             made->relit = night != nullptr;
         } catch (const std::exception& e) {
-            made->scene.reset(); // (its models' uploads are skipped)
-            made->uploads = {};
+            made->uploads = {}; // (its models' uploads are skipped)
             LOG_WARN("Race: course %s not built ahead: %s", label.c_str(), e.what());
         }
         return made;
