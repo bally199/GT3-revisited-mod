@@ -63,6 +63,13 @@ cmake --build build-switch --target gt3r_nro      # build-switch/gt3r.nro
 - **Defaults**: 720p in the hand, in the dock 1080p with the 3D at 85% (Settings has more), no web access, no MSAA, reflections at half size, replays at 30 fps,
   the program cache on. They are starting points, to be set from measurements on the console.
 
+- **Big fields.** The processor is what runs out first, in two places. A draw call costs it far more than the twenty
+  triangles in it cost the GPU, and GT3's cars are a hundred each: `formats/model/batch_model.h` puts a car's small
+  textures on one sheet and joins what then draws alike, and a car far off is one model with its wheels
+  (`CarVisual::far_model`). The physics shares the cars among the cores (`ExactRace::share_work`, `frame_parallel`): the
+  same race, bit for bit. 32 cars at Laguna Seca: 2,700 draw calls a frame before, 920 after. `GT3R_LEAN=1` gives a PC
+  the same settings, to measure it there. Phones have the joined cars too.
+
 ## Not there yet
 
 - RetroAchievements, the mod browser and the update check's downloads (no HTTPS client yet).

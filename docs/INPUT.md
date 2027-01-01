@@ -80,6 +80,13 @@ both players' sets. (While driving with the modern layout the keyboard has its
 own race keys, below.) On any screen, F11 toggles fullscreen and F12 saves a
 screenshot (into `screenshots/` in the save folder chosen in the settings).
 
+In **Photo mode**, the camera uses one race key each for accelerate, brake
+and steering left and right (W/S and A/D by default). The other controls
+use menu keys. By default Enter saves, V focuses when held and the arrows
+operate the camera menu. If movement takes a menu key, the camera uses
+another binding for that action or assigns a free key for the shot. The
+legend shows the resulting keys. Your saved bindings stay the same.
+
 **Keyboard** (`keyboard = off`, hidden under Keyboard only) stops the keyboard
 also driving a player, except player 1 with buttons only the keyboard can
 drive (no device connected, custom bindings with only keys, or a wheel SDL
@@ -145,8 +152,8 @@ then holds the controllers and their bindings, for player 1 and player 2
 
 - **Player N race controls**: the race actions in driving order (Accelerate,
   Brake, Shift up, Shift down, Handbrake, Reverse, Change view, Look back,
-  Look left / right, Look ahead / behind, Look left, Look right, Pause, Steer,
-  Steer left / right, the performance overlay);
+  Look left / right, Look ahead / behind, Look left, Look right, Pause, Steering axis,
+  Steer left / right (analog and digital), the performance overlay);
 - **Player N menu buttons**: a reset row, then the DualShock 2's buttons and
   sticks, as the game's menus read them.
 
@@ -170,6 +177,11 @@ then:
   end (a pedal, a joystick's trigger) captured on a button or a stick half reads
   over its whole travel (`pedal`, with `invert` when it rests at +1), not from
   half way; one resting in the middle (combined pedals) keeps its half.
+- **Steering axis** takes a stick or wheel. **Steer left/right (analog)** drives
+  one side of the axis (A and D by default). **Steer left/right (digital)**
+  uses the original directional buttons (D-pad and arrow keys). Both can
+  stay bound. When assigning a steering key to another race control, choose
+  **Remove** to free that key from steering or **Keep both** to share it.
 - **Square**: add an input instead of replacing
 - **Select** (Delete on the keyboard): clear the highlighted column
 - **Left/Right**: switch between the two columns

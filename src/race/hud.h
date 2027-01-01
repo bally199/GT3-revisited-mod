@@ -24,6 +24,7 @@
 //   player dot 1pcar_dot on top of ecar_dot opponents.
 // - Which parts a run shows and where come from its display mode's rows (race/hud_layout.h).
 
+#include "formats/sharp_art.h"
 #include "race/hud_layout.h"
 #include "race/lap_events.h"
 #include "text/game_font.h"
@@ -302,6 +303,10 @@ private:
 
     text::GameFonts fonts_;
     std::map<std::string, Image> images_; // display.imgs entries by name
+    // The disc's art enlarged for the screen, each in place of the disc's own once it is done (formats/sharp_art.h).
+    std::vector<std::pair<Image*, std::shared_ptr<const SharpPicture>>> sharper_;
+    void sharpen(Image& im, u32 w, u32 h, const std::vector<u32>& rgba);
+    void take_sharper(SDL_Renderer* r);
     bool fonts_ok_ = false;
     // Course map.
     Image map_;

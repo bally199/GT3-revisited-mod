@@ -24,6 +24,7 @@
 #include "formats/text/charset.h"
 #include "formats/text/fnt.h"
 #include "formats/text/text_layout.h"
+#include "formats/sharp_art.h"
 
 #include <SDL3/SDL_render.h>
 
@@ -97,6 +98,8 @@ private:
     SDL_Texture* atlas_[kFontVariants] = {};
     // Atlas pixels per glyph-rect pixel (an HD atlas is larger than the disc's).
     float atlas_scale_[kFontVariants][2] = {{1, 1}, {1, 1}}; // texels per glyph-table unit (texture packs)
+    std::shared_ptr<const SharpPicture> sharp_[kFontVariants]; // the disc's atlas enlarged, once it is ready
+    void take_sharp(size_t v);
 };
 
 class GameFonts {

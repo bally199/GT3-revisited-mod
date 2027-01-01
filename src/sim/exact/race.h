@@ -350,6 +350,9 @@ public:
     // step is GT3's.
     void set_posed(int i, bool on);
     bool posed(int i) const;
+    // The cars' own work of a step also on the frame's helper threads (base/threads.h): for the race the main thread runs.
+    // The same race, bit for bit.
+    void share_work(bool on) { race_.shared = on; }
     // Car i's motion at the end of the coming step (pose_motion from src, e.g. a prediction of the car on its own one-car
     // race). The collision step starts its body back along it (position - velocity x dt, heading - yaw rate x dt).
     void pose(int i, const Car& src, bool owner_in_pits = false);

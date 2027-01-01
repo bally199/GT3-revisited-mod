@@ -119,6 +119,8 @@ public:
     void handle_event(const SDL_Event& e);
     void update(double dt); // call once per frame
 
+    void set_photo_mode(bool active);
+    const Profile* photo_bindings() const { return photo_mode_ ? &photo_ : nullptr; }
     const PadState& pad(int player) const { return players_[player].state; }
     // The pad a race reads while driving: buttons in GT3's race meaning (race_action_name),
     // driven by the player's race layout. With the "gt3" layout it reads pad()'s bindings (its
@@ -221,6 +223,9 @@ public:
     bool is_race_custom(int player) const;
     const Profile& race_profile(int player) const; // the effective one (gt3: the menu profile)
     bool bind_race(int player, const PadTarget& target, const InputSource& source, bool replace, float rest = 0.0f);
+    // After binding a race key, offer to remove just that key from another steering row.
+    std::optional<PadTarget> steering_conflict(int player, const PadTarget& target, const InputSource& source) const;
+    void remove_race_key(int player, const PadTarget& target, const InputSource& source);
     void clear_race_target(int player, const PadTarget& target, BindingSet set);
     std::string device_name(int player) const; // "Keyboard" (or "No device") without one
     // Races steer with GT3's wheel path: the device Steer (LX) is bound to is a wheel (a tagged
@@ -445,6 +450,8 @@ private:
     std::array<Player, kMaxPlayers> players_;
     PadState any_pad_; // any_device_pad()
     bool menu_rescue_ = false; // menu_pad()
+    bool photo_mode_ = false;
+    Profile photo_;
     Profile fallback_keys_; // default keys not bound on player 1's menu pad
     std::vector<float> any_ramps_; // its keyboard bindings' ramps
     SDL_Sensor* device_accel_ = nullptr; // phone/tablet accelerometer

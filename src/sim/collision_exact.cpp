@@ -3,6 +3,7 @@
 // are commutative bit for bit, so only the grouping matters). Comparisons are the program's
 // strict / non-strict ones; where it branches past a test the code below says so.
 
+#include "base/threads.h"
 #include "sim/collision_exact.h"
 
 #include "base/ee_math.h"
@@ -1026,7 +1027,7 @@ F wrap_heading(F h, const Behaviour& bh) {
 
 } // namespace fn
 
-void step_all(std::vector<Body>& bd, Trace* trace, int rounds) {
+void step_all(std::vector<Body>& bd, Trace* trace, int rounds, bool shared) {
     using namespace fn;
     const int n = int(bd.size());
     // A car leaving the lane needs every other body's current start points.
@@ -1047,15 +1048,23 @@ void step_all(std::vector<Body>& bd, Trace* trace, int rounds) {
         for (Body& b : bd) end_pose(b);
         int hit = -1;
         F best = kTwo;
-        for (int i = 0; i < n; ++i) {
-            Body& b = bd[size_t(i)];
+        // Each body's sweeps write its own hit and read the others' poses and outlines, which none of them moves.
+        static thread_local std::vector<std::pair<bool, F>> walls;
+        walls.assign(size_t(n), {});
+        frame_parallel_if(shared, size_t(n), [&bd, n, w = walls.data()](size_t i) {
+            Body& b = bd[i];
             reset_hit(b);
-            if (wall_sweep(b) && b.t < best) {
-                best = b.t;
+            w[i].first = wall_sweep(b);
+            w[i].second = b.t;
+            for (int j = 0; j < n; ++j)
+                if (j != int(i)) pair_sweep(bd, int(i), j);
+        });
+        for (int i = 0; i < n; ++i) {
+            const Body& b = bd[size_t(i)];
+            if (const auto& [met, t] = walls[size_t(i)]; met && t < best) {
+                best = t;
                 hit = i + 0x200;
             }
-            for (int j = 0; j < n; ++j)
-                if (j != i) pair_sweep(bd, i, j);
             if (b.pair && b.t < best) {
                 best = b.t;
                 hit = i;
@@ -1075,12 +1084,13 @@ void step_all(std::vector<Body>& bd, Trace* trace, int rounds) {
             pair_response(bd, hit, trace);
         }
     }
-    for (Body& b : bd) {
+    frame_parallel_if(shared, bd.size(), [&](size_t i) {
+        Body& b = bd[i];
         stuck(b, last);
         push_out(b);
         commit(b);
         effects(b);
-    }
+    });
 }
 
 void step_walls(std::vector<Body>& bd, int i, Trace* trace, int rounds) {

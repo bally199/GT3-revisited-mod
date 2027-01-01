@@ -25,6 +25,7 @@
 #include "vfs/vfs.h"
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <memory>
 
@@ -543,6 +544,31 @@ TEST(big_field_race_record) {
         CHECK(current[4] == ex::RaceRecord::kPitVersion);
         CHECK(ex::RaceRecord::parse(current).pit_ghosting);
         CHECK(ex::RaceRecord::parse(current).serialize() == current);
+    }
+}
+
+// ExactRace::share_work: a race whose cars' work is shared with the frame's helper threads is the same race, to the last bit.
+TEST(big_field_shared_work) {
+    if (!test::database() || !test::program()) SKIP("needs GT3R_DISC");
+    for (const int opponents : {5, 31}) {
+        BigField a = make_field("Gsunday_e_0001", opponents, true), b = make_field("Gsunday_e_0001", opponents, true);
+        CHECK(a.race && b.race);
+        if (!a.race || !b.race) return;
+        const_cast<ex::ExactRace*>(a.race)->share_work(true), const_cast<ex::ExactRace*>(b.race)->share_work(false);
+        double ms[2]{};
+        bool same = true;
+        for (int k = 0; k < 90 && same; ++k) {
+            int which = 0;
+            for (BigField* f : {&a, &b}) {
+                const auto start = std::chrono::steady_clock::now();
+                run(*f, 60);
+                ms[which++] += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
+            }
+            same = ex::race_hash(*a.race) == ex::race_hash(*b.race);
+            CHECK(same);
+        }
+        std::printf("  %d cars: %.2f ms a step shared, %.2f ms on one thread; the race %llx\n", opponents + 1, ms[0] / 5400, ms[1] / 5400,
+                    static_cast<unsigned long long>(ex::race_hash(*a.race)));
     }
 }
 

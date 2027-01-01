@@ -1,6 +1,7 @@
 #include "race/race_scene.h"
 
 #include "base/threads.h"
+#include "formats/model/batch_model.h"
 #include "formats/model/build_cache.h"
 
 #include "base/log.h"
@@ -9,6 +10,7 @@
 #include "race/car_lamp_list.h"
 #include "race/interp.h"
 #include "race/replay_cameras.h"
+#include "platform/render_scale.h"
 
 #include <algorithm>
 #include <chrono>
@@ -126,6 +128,24 @@ bool same_drawing(const scene::Model& a, const scene::Model& b) {
 }
 
 // One GPU model for a car's parts that draw the same (its left wheels' are, and often all four).
+// `from`'s meshes of level `lod` onto the end of `to` (there of level `as`), moved by `by`, with the textures they use.
+void add_level(scene::Model& to, const scene::Model& from, int lod, int as, const render::Vec3& by = {}) {
+    std::vector<int> moved(from.textures.size(), -1);
+    for (const scene::Mesh& m : from.meshes) {
+        if (m.lod != lod) continue;
+        to.meshes.push_back(m);
+        scene::Mesh& n = to.meshes.back();
+        n.lod = as;
+        for (scene::Vertex& v : n.vertices) v.pos[0] += by.x, v.pos[1] += by.y, v.pos[2] += by.z;
+        for (scene::Primitive& p : n.primitives) {
+            if (p.texture < 0 || size_t(p.texture) >= moved.size()) continue;
+            int& at = moved[size_t(p.texture)];
+            if (at < 0) at = int(to.textures.size()), to.textures.push_back(from.textures[size_t(p.texture)]);
+            p.texture = at;
+        }
+    }
+}
+
 class PartModels {
 public:
     explicit PartModels(render::GpuContext& ctx) : ctx_(ctx) {}
@@ -748,9 +768,23 @@ CarVisual::CarVisual(render::GpuContext& ctx, ByteSpan car_file, const std::stri
     }
     hood_profile_ = make_hood_camera_profile(body, ws.wheelbase);
     if (build.driver_seat) driver_seat_ = find_driver_seat(body);
-    body_ = std::make_unique<render::GpuModel>(ctx, body);
     occluder_.add(body);
     occluder_.build();
+    const bool batch = platform::lean_defaults(); // (its hundred draws made a few: formats/model/batch_model.h)
+    if (batch) {
+        const scene::Model lit_body = scene::extract(lit, [](const scene::Mesh& m) { return m.name.rfind("node", 0) != 0; });
+        lit.meshes.clear();
+        lit_level_ = lit_body.meshes.empty() ? 0 : gt3r::model::kOtherState;
+        for (int l = 0; lit_level_ && l < lods_; ++l) add_level(body, lit_body, l, l + lit_level_);
+        if (lods_ > kFarLod) {
+            far_ = std::make_unique<FarCar>();
+            far_->body.name = body.name + "_far";
+            for (int l = kFarLod; l <= kFarLod + lit_level_; l += gt3r::model::kOtherState) add_level(far_->body, body, l, l);
+        }
+        const gt3r::model::BatchResult b = gt3r::model::batch_model(body);
+        LOG_INFO("Car %s: body %zu draws, %zu joined (sheet %u x %u)", model.c_str(), b.before, b.after, b.sheet_width, b.sheet_height);
+    }
+    body_ = std::make_unique<render::GpuModel>(ctx, body);
     if (!morphs_.empty()) {
         scene::Model mm; // the textures the morph parts use, then their meshes at the defaults
         mm.name = model + "_morph";
@@ -879,6 +913,7 @@ CarVisual::CarVisual(render::GpuContext& ctx, ByteSpan car_file, const std::stri
                 rim_spin_texture_[size_t(axle)] = int(rim.textures.size()); // (the same index in the axle's wheels' models)
                 rim.textures.push_back(*spin);
             }
+            if (far_) add_level(far_->wheels[size_t(i)], rim, kFarLod, kFarLod);
             rims_[size_t(i)] = parts.of(std::move(rim));
         }
         scene::Model tyre = hub_model(n + "_tyre");
@@ -894,8 +929,10 @@ CarVisual::CarVisual(render::GpuContext& ctx, ByteSpan car_file, const std::stri
                 spin_masks_[size_t(i)][size_t(side)] =
                     std::make_unique<render::GpuModel>(ctx, spin_mask_shape(d, ring, side == 0, kMaskOut));
         }
+        if (far_) add_level(far_->wheels[size_t(i)], tyre, kFarLod, kFarLod);
         if (!tyre.meshes.empty()) tyres_[size_t(i)] = parts.of(std::move(tyre));
         scene::Model band = hub_model(n + "_band");
+        if (far_) add_level(far_->wheels[size_t(i)], band, kFarLod, kFarLod);
         if (!band.meshes.empty()) bands_[size_t(i)] = parts.of(std::move(band));
     }
     // The turning rims (CarBodyMod::rim_blur), for the axles whose glTF race rim has one: built as the race rims are,
@@ -1092,6 +1129,30 @@ size_t CarVisual::triangles(int lod, int copies) const {
     return n;
 }
 
+float car_shadow_bias(const sim::VehicleState& s, const sim::Vec3& center, const sim::Vec3& eye,
+                      const sim::TrackQuery* road) {
+    constexpr float base = 0.02f;
+    if (!road) return base;
+    // On a kerb the plane through the wheels cuts into the upper pavement. Measure
+    // the step perpendicular to the local road so a continuous bank adds no bias.
+    const sim::SurfaceHit h = road->probe(center.x, center.z, center.y + 0.3f);
+    if (!h.hit || h.normal.y < 0.5f) return base;
+    const sim::Vec3 ground{center.x, h.height, center.z};
+    float low = 0, high = 0;
+    for (const auto& w : s.wheels) {
+        const float d = (w.contact - ground).dot(h.normal);
+        low = std::min(low, d);
+        high = std::max(high, d);
+    }
+    // Scaling about the eye closes this much of the normal distance to the
+    // pavement. Limit the pull for low cameras and distant cars behind barriers.
+    const sim::Vec3 view = eye - ground;
+    const float height = view.dot(h.normal);
+    if (height <= 0 || high - low <= base * height) return base;
+    const float limit = std::min(0.15f, 1.0f / view.length());
+    return std::max(base, std::min(limit, std::min(high - low, 0.2f) / height));
+}
+
 size_t CarVisual::add_items(std::vector<render::DrawItem>& items, const sim::VehicleState& s,
                             const sim::VehicleSetup& setup, const render::Vec3& eye, const CarLook& look) const {
     if (look.lit && lit_) return lit_->add_items(items, s, setup, eye, look);
@@ -1121,10 +1182,14 @@ size_t CarVisual::add_items(std::vector<render::DrawItem>& items, const sim::Veh
             render::Mat4 sh = shear(shadow_params_.shear);
             render::Mat4 flat;
             flat.at(1, 1) = 1e-3f;
-            // Depth bias (GT3 nudges the shadow's near/far planes): pull it 2 % towards the eye
-            // along the view rays, which leaves its screen position unchanged.
-            render::Mat4 bias = render::translate(eye) * render::scale({0.98f, 0.98f, 0.98f}) *
-                                render::translate(render::Vec3{0, 0, 0} - eye);
+            // Move along the view rays, leaving screen positions unchanged. The
+            // headlamp pool extends well beyond the car, so keep its usual bias.
+            auto biased = [&](float pull) {
+                const float k = 1 - pull;
+                return render::translate(eye) * render::scale({k, k, k}) *
+                       render::translate(render::Vec3{0, 0, 0} - eye) * g;
+            };
+            const render::Mat4 projected = biased(car_shadow_bias(s, c, {eye.x, eye.y, eye.z}, look.shadow_road));
             // GT3 draws them before the body (node 1, then 5, then 6), so the body and wheels
             // cover them: each is drawn whole at its place (in_order), ahead of the body items
             // (presentation §I7).
@@ -1137,10 +1202,10 @@ size_t CarVisual::add_items(std::vector<render::DrawItem>& items, const sim::Veh
             };
             for (int k = 0; shadow_[0] && look.cast_shadow && k < look.lamp_shadows && k < 4; ++k)
                 if (look.lamp_alpha[k] > 0.01f)
-                    shadow(shadow_[0].get(), bias * g * shear(look.lamp_shear[k]), look.lamp_alpha[k]);
+                    shadow(shadow_[0].get(), projected * shear(look.lamp_shear[k]), look.lamp_alpha[k]);
             if (shadow_[0] && look.cast_shadow && look.lamp_shadows == 0 && look.shadow > 0.01f)
-                shadow(shadow_[0].get(), bias * g * sh, look.shadow); // > 1: blend clamps
-            if (shadow_[2] && look.headlamp_pool) shadow(shadow_[2].get(), bias * g * flat, 1);
+                shadow(shadow_[0].get(), projected * sh, look.shadow); // > 1: blend clamps
+            if (shadow_[2] && look.headlamp_pool) shadow(shadow_[2].get(), biased(0.02f) * flat, 1);
             if (beam_[0] && look.headlamp_pool) { // (each stretch on the road under it: its height, and its slope across)
                 std::array<float, kBeam.size()> rise{}, cant{};
                 for (size_t i = 0; i < kBeam.size() && look.road; ++i) {
@@ -1162,10 +1227,10 @@ size_t CarVisual::add_items(std::vector<render::DrawItem>& items, const sim::Veh
                     const float slope = (rise[i + 2] - rise[i]) / (kBeam[i + 2] - kBeam[i]);
                     lie.at(1, 0) = cant[i + 1], lie.at(1, 1) = 1e-3f;
                     lie.at(1, 2) = -slope, lie.at(1, 3) = rise[i + 1] + 0.03f - slope * kBeam[i + 1];
-                    shadow(beam_[i].get(), bias * g * lie, 1);
+                    shadow(beam_[i].get(), biased(0.02f) * lie, 1);
                 }
             }
-            if (shadow_[1]) shadow(shadow_[1].get(), bias * g * flat, look.cast_shadow ? 1.0f : 0.85f);
+            if (shadow_[1]) shadow(shadow_[1].get(), projected * flat, look.cast_shadow ? 1.0f : 0.85f);
         }
     }
     const size_t body = items.size();
@@ -1267,6 +1332,22 @@ CarOccluder CarVisual::occluder(const sim::VehicleState& s, const sim::VehicleSe
     return out;
 }
 
+// The car far off (kFarLod), its wheels where they stand on it: one model, made when its springs are first known.
+const render::GpuModel* CarVisual::far_model(const sim::VehicleSetup& setup) const {
+    std::array<float, 4> y;
+    for (size_t i = 0; i < 4; ++i) y[i] = setup.wheels[i].rest_center.y - body_lift(setup);
+    FarCar& f = *far_;
+    if (!f.gpu || y != f.y) {
+        f.y = y;
+        scene::Model m = f.body;
+        for (int l = kFarLod; l <= kFarLod + lit_level_; l += gt3r::model::kOtherState)
+            for (size_t i = 0; i < 4; ++i) add_level(m, f.wheels[i], kFarLod, l, {wheel_center_[i].x, y[i], wheel_center_[i].z});
+        gt3r::model::batch_model(m);
+        f.gpu = std::make_unique<render::GpuModel>(*ctx_, m);
+    }
+    return f.gpu->valid() ? f.gpu.get() : nullptr;
+}
+
 void CarVisual::add_body_items(std::vector<render::DrawItem>& items, const sim::VehicleState& s,
                                const sim::VehicleSetup& setup, const CarLook& look, const render::Mat4& pre,
                                int lod, bool wheel_fx) const {
@@ -1279,8 +1360,14 @@ void CarVisual::add_body_items(std::vector<render::DrawItem>& items, const sim::
         it.lights = look.lights;
         return it;
     };
+    const int lit_level = look.brake_now ? lit_level_ : 0; // (joined: the lit body is in the same model)
+    const render::GpuModel* whole = far_ && morphs_.empty() ? far_model(setup) : nullptr; // (near too: made at the race's start, not in it)
+    if (whole && lod >= kFarLod && wheel_fx) {
+        items.push_back(styled({whole, world * render::translate({0, body_lift(setup), 0}), kFarLod + lit_level}));
+        return;
+    }
     const render::GpuModel* body = look.brake_now && body_brake_ ? body_brake_.get() : body_.get();
-    items.push_back(styled({body, world * render::translate({0, body_lift(setup), 0}), lod}));
+    items.push_back(styled({body, world * render::translate({0, body_lift(setup), 0}), lod + lit_level}));
     if (!morphs_.empty()) {
         Morph& mo = morph_of(look.slot, look.instance);
         const gtm1::CarCallback v = car_callback_values(s, setup);

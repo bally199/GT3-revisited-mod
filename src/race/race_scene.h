@@ -189,6 +189,10 @@ private:
     float ground_[3] = {0.18f, 0.17f, 0.16f};
 };
 
+// Fraction to pull a projected car shadow towards the eye along its view rays.
+float car_shadow_bias(const sim::VehicleState& s, const sim::Vec3& center, const sim::Vec3& eye,
+                      const sim::TrackQuery* road);
+
 // Car shadows (GT3 car model nodes 1 and 6; colour and direction from the course's Env0):
 // node 1 is sheared along the light (x' = x + d.x y, y' = 0, z' = z + d.z y in the car's ground
 // frame), node 6 is the contact shadow under the car; both are lifted 2 cm, blended over the
@@ -227,6 +231,7 @@ struct WheelTrack {
 struct CarLook {
     float light_scale[3] = {1, 1, 1};
     float reflection = 1;
+    const sim::TrackQuery* shadow_road = nullptr;
     float shadow = 1; // F (Env0 +0xAB0 / +0xAB8 by road shade)
     float lamp = 0; // brake-lamp factor k/4 (lamp materials' emission)
     bool brake_now = false; // the brake pedal is pressed this frame (the lit-lens geometry)
@@ -356,6 +361,18 @@ private:
     WheelLook wheel_look(int i, int lod, const render::Mat4& at, const render::Mat4& hub, const sim::WheelState& w,
                          const CarLook& look) const;
     std::unique_ptr<render::GpuModel> body_, body_brake_;
+    // Where draw calls are dear (platform::lean_defaults): the car's farthest level as one model, wheels and all (they
+    // neither turn nor steer there, a dozen pixels across). Null elsewhere.
+    static constexpr int kFarLod = 2;
+    struct FarCar {
+        scene::Model body;                  // (with lit_level_)
+        std::array<scene::Model, 4> wheels; // about their hubs
+        std::array<float, 4> y{};           // the hubs' heights the model was made for
+        std::unique_ptr<render::GpuModel> gpu;
+    };
+    std::unique_ptr<FarCar> far_;
+    const render::GpuModel* far_model(const sim::VehicleSetup& setup) const;
+    int lit_level_ = 0; // joined (formats/model/batch_model.h): body_'s levels with the brake lamps lit start here; 0: none, body_brake_ has them
     // The draws the car's callback morphs (mud flaps, aerials, steering, wings) and the draws under its branches (the
     // pod's tail, lamps and faces), per LOD, drawn from models of morph_model_ (its textures, then its meshes at the
     // defaults), one per drawing of a car (CarLook::slot, instance), rebuilt when the values change. The CLUT animations

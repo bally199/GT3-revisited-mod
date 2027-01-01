@@ -3,6 +3,7 @@
 #include "sim/exact/tick.h"
 
 #include "base/ee_math.h"
+#include "base/threads.h"
 #include "sim/exact/build_math.h"
 
 #include "sim/exact/pit_lane.h"
@@ -68,6 +69,28 @@ ChassisOutputs chassis(Car& c, const ChassisInputs& in) {
 void tick_until_collision(std::span<Car> cars, std::span<const CarInputs> in, const RaceInputs& race, AiPlan& plan) {
     const size_t n = cars.size();
     auto run = [&](size_t i) { return !in[i].posed; };
+    if (race.shared && n != 0 && !later_step(cars[0]) && gt3_program(cars[0].behaviour.rule(Rule::PodStop))) {
+        // No car's phases here read another's record (the AI's view of the others is last step's proximity and `in`), nor
+        // anything they write: one car after another through all of them comes to the same.
+        const u8 kind = course_category(race.aids.course_category);
+        frame_parallel(n, [&](size_t i) {
+            if (!run(i)) return;
+            Car& c = cars[i];
+            save_previous(c);
+            prep(c, race.prep);
+            if (in[i].own_grip)
+                for (size_t k = 0; k < 4; ++k)
+                    if (sealed_surface(c.w[k].surface)) c.w[k].peak_force = c.w[k].peak_force * in[i].road_grip[k];
+            driver_input(c, race.pad, in[i].pad, kind, in[i].ai, plan);
+            wheel_steer(c);
+            slip_ratios(c, race.statics);
+            aids(c, race.aids);
+            dynamics(c, race.statics, race.gears, race.class_grip);
+            brake_heat(c, race.brake_heat);
+            clear_feedback(c);
+        });
+        return;
+    }
     for (size_t i = 0; i < n; ++i)
         if (run(i)) save_previous(cars[i]);
     // The later builds' special cars (special.h): GT3's step has no such calls.
@@ -114,7 +137,7 @@ void tick_after_collision(std::span<Car> cars, std::span<const CarInputs> in, co
                           Vu0Random& rng, const EmitHook& emit) {
     const size_t n = cars.size();
     auto run = [&](size_t i) { return !in[i].posed; };
-    if (k) proximity(cars, *k);
+    if (k) proximity(cars, *k, race.shared);
     if (n != 0 && later_step(cars[0]))
         for (size_t i = 0; i < n; ++i)
             if (run(i)) wing_step(cars[i]);
@@ -123,11 +146,23 @@ void tick_after_collision(std::span<Car> cars, std::span<const CarInputs> in, co
     ch.course_kind = race.aids.course_category, ch.sound_scales = race.sound_scales, ch.condition = race.prep.condition;
     ch.course_out = race.course_out.on ? &race.course_out : nullptr;
     ch.ride = race.ride.on ? &race.ride : nullptr;
-    for (size_t i = 0; i < n; ++i) {
-        if (!run(i)) continue;
-        ch.mark_flagged = in[i].mark_flagged, ch.road_flags = in[i].road_flags, ch.box_heading = in[i].box_heading;
-        ch.x70 = in[i].x70, ch.ghost_switch = in[i].ghost_switch;
-        emit(int(i), chassis(cars[i], ch), rng);
+    const auto chassis_of = [&](size_t i) {
+        ChassisInputs own = ch;
+        own.mark_flagged = in[i].mark_flagged, own.road_flags = in[i].road_flags, own.box_heading = in[i].box_heading;
+        own.x70 = in[i].x70, own.ghost_switch = in[i].ghost_switch;
+        return chassis(cars[i], own);
+    };
+    if (race.shared) { // (each car's own; the emitter draws the random register, in the cars' order)
+        static thread_local std::vector<ChassisOutputs> outs;
+        outs.resize(n);
+        frame_parallel(n, [&, to = outs.data()](size_t i) {
+            if (run(i)) to[i] = chassis_of(i);
+        });
+        for (size_t i = 0; i < n; ++i)
+            if (run(i)) emit(int(i), outs[i], rng);
+    } else {
+        for (size_t i = 0; i < n; ++i)
+            if (run(i)) emit(int(i), chassis_of(i), rng);
     }
     for (size_t i = 0; i < n; ++i)
         if (run(i)) tire_wear(cars[i], race.prep.wear);

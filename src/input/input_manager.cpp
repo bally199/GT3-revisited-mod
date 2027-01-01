@@ -225,20 +225,28 @@ bool InputManager::is_race_custom(int player) const {
     return p.bindings.custom(p.kind, true);
 }
 
+void InputManager::set_photo_mode(bool active) {
+    if (photo_mode_ == active) return;
+    photo_mode_ = active;
+    refresh(players_[0]);
+}
+
 void InputManager::refresh(Player& p) {
     p.menu = p.bindings.combined(p.kind, false);
+    p.race_reads_menu = p.bindings.race_reads_menu(p.kind);
+    p.race = p.race_reads_menu ? Profile{} : p.bindings.combined(p.kind, true);
     if (&p == &players_[0]) {
+        if (photo_mode_) photo_ = photo_profile(p.menu, race_profile(0));
+        const Profile& active = photo_mode_ ? photo_ : p.menu;
         // Settings and menu rescue add default keys to player 1's pad. A key already
         // driving that pad must not also press its default button (W = Up AND Cross).
         fallback_keys_ = make_preset("keyboard");
         std::erase_if(fallback_keys_.bindings, [&](const Binding& key) {
-            return std::any_of(p.menu.bindings.begin(), p.menu.bindings.end(),
+            return std::any_of(active.bindings.begin(), active.bindings.end(),
                                [&](const Binding& b) { return same_physical_input(b.source, key.source); });
         });
         any_ramps_.clear();
     }
-    p.race_reads_menu = p.bindings.race_reads_menu(p.kind);
-    p.race = p.race_reads_menu ? Profile{} : p.bindings.combined(p.kind, true);
     p.ramp_values.clear(); // other bindings: their ramps start at rest
     p.race_ramps.clear();
     // Mouse steering: its own small race set, merged into the race pad (evaluate). The width is
@@ -344,6 +352,25 @@ bool InputManager::bind_race(int player, const PadTarget& target, const InputSou
     if (source.device.empty()) refresh(p);
     else assign_devices(); // the other player's Auto can't keep the device this binding names
     return true;
+}
+
+std::optional<PadTarget> InputManager::steering_conflict(int player, const PadTarget& target, const InputSource& source) const {
+    if (source.kind != InputSource::Kind::Key) return std::nullopt;
+    for (const Binding& b : race_profile(player).bindings) {
+        if (b.source != source || b.target == target) continue;
+        if (b.target.kind == PadTarget::Kind::Axis && b.target.axis == PadAxis::LX) return b.target;
+        if (b.target.kind == PadTarget::Kind::Button && (b.target.button == PadButton::Left || b.target.button == PadButton::Right) &&
+            !wheel_steering(player)) return b.target;
+    }
+    return std::nullopt;
+}
+
+void InputManager::remove_race_key(int player, const PadTarget& target, const InputSource& source) {
+    Player& p = players_[player];
+    auto& keys = p.bindings.keyboard_race;
+    if (!keys || source.kind != InputSource::Kind::Key) return;
+    std::erase_if(keys->bindings, [&](const Binding& b) { return b.target == target && b.source == source; });
+    refresh(p);
 }
 
 void InputManager::clear_race_target(int player, const PadTarget& target, BindingSet set) {
@@ -930,7 +957,8 @@ void InputManager::evaluate(Player& p, double dt) {
     const Device* dev = find_device(p.device);
     const bool keyboard = keyboard_active(int(&p - players_.data()));
     update_tilt(p, dev, dt);
-    evaluate_profile(p, dev, keyboard, p.menu, p.ramp_values, p.state, dt);
+    const bool photo = photo_mode_ && &p == &players_[0];
+    evaluate_profile(p, dev, keyboard, photo ? photo_ : p.menu, p.ramp_values, p.state, dt);
     evaluate_profile(p, dev, keyboard, p.race_reads_menu ? p.menu : p.race, p.race_ramps, p.race_state, dt, true);
     if (!p.mouse.bindings.empty()) { // mouse steering: the stronger steer, gas and brake win
         static const Player none{}; // (its mouse only: no overlay)

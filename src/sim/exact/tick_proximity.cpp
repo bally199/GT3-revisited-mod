@@ -1,5 +1,6 @@
 // Phase 11, car-car proximity: the AI's zone cells and contact intensity, relative-position codes and slipstream; see tick.h.
 
+#include "base/threads.h"
 #include "sim/exact/build_math.h"
 #include "sim/exact/tick.h"
 
@@ -129,16 +130,25 @@ F slipstream_factor(const Car& leader, F x, F y) {
     return F();
 }
 
-void proximity(std::span<Car> cars, Proximity& k) {
+void proximity(std::span<Car> cars, Proximity& k, bool shared) {
     const size_t n = cars.size();
     for (Car& c : cars) {
         c.ai.contact = F();
         c.ai.zone = {};
     }
-    for (size_t i = 0; i < n; ++i)
+    // What each pair is to each other reads their records alone and writes their own two places in the matrices; the cars'
+    // zones and contact then take it up in the pairs' order.
+    struct Near {
+        PairView v;
+        size_t i, j;
+    };
+    static thread_local std::vector<std::vector<Near>> rows;
+    if (rows.size() < n) rows.resize(n);
+    frame_parallel_if(shared, n, [&, near = rows.data()](size_t i) {
+        near[i].clear();
         for (size_t j = i + 1; j < n; ++j) {
-            Car& a = cars[i];
-            Car& b = cars[j];
+            const Car& a = cars[i];
+            const Car& b = cars[j];
             PairView pv;
             if (!pair_view(a, b, pv)) {
                 k.slip[i][j] = k.slip[j][i] = F();
@@ -147,17 +157,27 @@ void proximity(std::span<Car> cars, Proximity& k) {
             }
             const F w = (a.p.body_width + b.p.body_width) * kHalf;
             const F ahead = a.p.body_front + b.p.body_rear, behind = a.p.body_rear + b.p.body_front;
-            zone_cells(a, pv.dist, pv.ua, pv.va, ahead, behind, w);
-            zone_cells(b, pv.dist, pv.ub, pv.vb, behind, ahead, w);
+            if (!(kContactRange < pv.dist)) near[i].push_back({pv, i, j});
             k.code[i][j] = position_code(pv.dist, pv.ua, pv.va, ahead, behind, w);
             k.code[j][i] = position_code(pv.dist, pv.ub, pv.vb, behind, ahead, w);
+            k.slip[i][j] = slipstream_factor(b, pv.ub, pv.vb);
+            k.slip[j][i] = slipstream_factor(a, pv.ua, pv.va);
+        }
+    });
+    for (size_t r = 0; r < n; ++r)
+        for (const Near& q : rows[r]) {
+            Car& a = cars[q.i];
+            Car& b = cars[q.j];
+            const PairView& pv = q.v;
+            const F w = (a.p.body_width + b.p.body_width) * kHalf;
+            const F ahead = a.p.body_front + b.p.body_rear, behind = a.p.body_rear + b.p.body_front;
+            zone_cells(a, pv.dist, pv.ua, pv.va, ahead, behind, w);
+            zone_cells(b, pv.dist, pv.ub, pv.vb, behind, ahead, w);
             if (pv.dist < kContactRange) {
                 F gap, closing;
                 if (gap_closing(a, b, pv.ua, pv.va, gap, closing)) contact_intensity(a, gap, closing);
                 if (gap_closing(b, a, pv.ub, pv.vb, gap, closing)) contact_intensity(b, gap, closing);
             }
-            k.slip[i][j] = slipstream_factor(b, pv.ub, pv.vb);
-            k.slip[j][i] = slipstream_factor(a, pv.ua, pv.va);
         }
     for (size_t i = 0; i < n; ++i) {
         F s;

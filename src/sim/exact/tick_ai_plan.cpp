@@ -1,6 +1,8 @@
 // The AI's lines and speed plan; see tick.h. 0x1F79A0, 0x1F6678, 0x1F6958, 0x1F6A20, 0x1F8958, 0x1F8980, 0x1F7088 (with the
 // point helpers 0x1F8848 / 0x1F8868, 0x1F7078 and 0x1F6B48), 0x1F7948, 0x1F7658, 0x1F7520 and 0x1F7590.
 
+#include <cmath>
+#include <algorithm>
 #include "sim/exact/course_query.h"
 #include "sim/exact/build_math.h"
 #include "sim/exact/tick.h"
@@ -292,7 +294,12 @@ AiRoom ai_room(std::span<const Car> cars, size_t i, const AiCourse& k) {
     for (size_t j = 0; j < cars.size(); ++j) {
         const Car& b = cars[j];
         PairView p;
-        if (j == i || !pair_view(a, b, p)) continue;
+        if (j == i) continue;
+        // One behind it, farther than any below looks (a metre to spare for the rounding): half the field, most of the time.
+        const auto along = [&](const Vec3& q) { return q.x.host() * a.fwd.x.host() + q.y.host() * a.fwd.y.host() + q.z.host() * a.fwd.z.host(); };
+        const float behind = along(a.pos) - along(b.pos), gains = along(b.vel) - v.host();
+        if (behind > a.p.body_rear.host() + b.p.body_front.host() + 2.0f + 0.5f * std::max(gains, 0.0f) + 0.001f * (std::abs(along(a.pos)) + std::abs(along(b.pos)))) continue;
+        if (!pair_view(a, b, p)) continue;
         const F u = p.ua, w = (a.p.body_width + b.p.body_width) * kHalf;
         const F front = a.p.body_front + b.p.body_rear, back = a.p.body_rear + b.p.body_front;
         const F vb = b.vel.x * a.fwd.x + b.vel.y * a.fwd.y + b.vel.z * a.fwd.z; // its speed along this car, and aside

@@ -4,13 +4,16 @@ An open-source reimplementation of the *Gran Turismo 3 A-Spec* engine for
 modern platforms: **Windows, macOS, Linux, Android, iOS, Meta Quest and PC VR**.
 
 [Download the latest release](../../releases/latest) ·
-[Installing](#installing) · [FAQ](#faq) · [Modding](docs/MODDING.md) ·
+[Installing](#installing) · [FAQ](#faq) · [Modding](docs/MODDING.md) · [Publish your mod](docs/MODDING.md#publish-your-mod) ·
 [Controllers](docs/INPUT.md) · [Discussions](../../discussions)
 
 [Join the official GT Revisited Discord](https://discord.gg/BaxPA5DRA7)
 
 **Mods on GameBanana** · [GT3 Revisited](https://gamebanana.com/games/26834) ·
 [GT4 Revisited](https://gamebanana.com/games/26837) · [TT Revisited](https://gamebanana.com/games/26838)
+
+**Made a mod?** [Package it for GT3 Revisited](docs/MODDING.md#publish-your-mod) and
+[upload it to GameBanana](https://gamebanana.com/mods/add?gameid=26834) so players can find it in **Browse Mods**.
 
 You need a disc image (`.iso` or `.chd`) of your own copy of the game. Nothing
 from the game is included here. Cars, courses, menus, movies and music are
@@ -57,7 +60,9 @@ PS2.
   or a controller
 - Wheels with force feedback, DualSense adaptive triggers, Xbox impulse
   triggers, and every control remappable
-- Quick race: any event with any car, nothing to unlock. In a custom race you
+- Quick race: any event with any car, nothing to unlock. For races, choose
+  **Standing** from the grid, **Rolling** with a five-second run-up, or
+  **Default** for the event's original start. In a custom race you
   pick the track, the laps, up to 31 opponents with their cars, colors and
   skill, and your grid slot. Any car can race on any tires it has: stock,
   sports, a racing compound, simulation or the arcade's racing and drift sets.
@@ -517,11 +522,16 @@ the main menu. The disc's Arcade shortcut opens the same lobby.
   the same course before the race can start. The game keeps the download
   for next time. A different course with the same label stays untouched.
 - Mod car downloads are optional. If you skip one, a stock car stands in.
-- Courses, cars, wheels and liveries can each be **128 MiB on a direct
-  connection** or **32 MiB through the relay**. Joining by code can still
-  give you a direct connection. If a required course is too large for the
-  relay, install the matching mod before joining or connect directly.
-  Optional downloads over the limit are skipped.
+- If a mod came from the in-game GameBanana browser, you can choose
+  **GameBanana (full ZIP)** or download from the host or player. A ZIP
+  can include several mods. The game installs only the requested items
+  after verifying that they match the lobby's version. If the file changed
+  or disappeared, you can still use the player transfer when available.
+  Both routes keep the original file ID for the next time you share it.
+- Courses, cars, wheels and liveries each have a **128 MiB** package limit.
+  Player transfers through the relay are limited to **32 MiB**. Joining
+  by code can still give you a direct connection. For larger courses, use
+  GameBanana when offered, install the matching mod first or connect directly.
 - Players on any Gran Turismo 3 release (NTSC-U, PAL or NTSC-J) race together.
   Any other disc, such as a Gran Turismo Concept release or a modified copy,
   races only against the same disc: the host turns other players away and

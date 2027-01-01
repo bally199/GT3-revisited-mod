@@ -765,6 +765,13 @@ private:
             needs_gpu(order);
         }
 
+        toggle("Sharp HUD and text",
+               "The race display and the game's lettering are redrawn with clean edges for your screen. HD textures, where "
+               "you have them, come first. Off: the original 640x448 art. Changes from the next start of the game.",
+               app.sharp_hud(), [a](bool v) {
+                   a->config().set("video", "sharp_hud", v ? "on" : "off");
+                   a->save_config();
+               });
         Row& sharp = toggle("Sharp cars and prizes in menus",
                             platform::is_mobile()
                                 ? "Cars and prizes in the menus are drawn at your screen's resolution, except license "
@@ -1538,10 +1545,11 @@ private:
                                    button(PadButton::R1), button(PadButton::L1), axis(PadAxis::RX),
                                    axis(PadAxis::RY), axis(PadAxis::RX, InputSource::Half::Negative),
                                    axis(PadAxis::RX, InputSource::Half::Positive), button(PadButton::Start),
-                                   axis(PadAxis::LX), button(PadButton::Left), button(PadButton::Right),
+                                   axis(PadAxis::LX), axis(PadAxis::LX, InputSource::Half::Negative),
+                                   axis(PadAxis::LX, InputSource::Half::Positive), button(PadButton::Left), button(PadButton::Right),
                                    button(PadButton::R3)}) {
             // Look left / right lists its stick only: its halves have rows of their own.
-            Row& r = binding(app, p, true, t, t.kind == PadTarget::Kind::Axis && t.axis == PadAxis::RX);
+            Row& r = binding(app, p, true, t, t.kind == PadTarget::Kind::Axis && (t.axis == PadAxis::RX || t.axis == PadAxis::LX));
             if (!gt3) continue;
             // GT3 original: the race reads the menu pad, so the menu button's inputs drive it. R3 (the
             // right stick's click) looks back as well as L1 (race::look_back_held), so no input shows
@@ -1748,19 +1756,20 @@ private:
     // The replace-Custom question: Left/Right and Cross, Triangle cancels, or a tap on a button.
     void update_confirm(const MenuInput& m) {
         if (m.horizontal()) confirm_.replace = m.horizontal() > 0;
-        if (m.pressed(PadButton::Triangle) || m.pressed(PadButton::Circle)) confirm_.active = false;
+        if (m.pressed(PadButton::Triangle) || m.pressed(PadButton::Circle)) return answer_confirm(false);
         if (m.pressed(PadButton::Cross)) answer_confirm(confirm_.replace);
     }
 
     void answer_confirm(bool replace) {
         confirm_.active = false;
+        confirm_.no_label = "Cancel";
         if (replace && confirm_.yes) confirm_.yes();
         confirm_.yes = nullptr;
     }
 
     void draw_confirm(Ui& ui) {
         const std::string lines[] = {confirm_.text};
-        menu_dialog(ui, "Confirm change", lines, "Cancel", confirm_.yes_label, confirm_.replace, confirm_.cancel_rect, confirm_.replace_rect);
+        menu_dialog(ui, "Confirm change", lines, confirm_.no_label, confirm_.yes_label, confirm_.replace, confirm_.cancel_rect, confirm_.replace_rect);
     }
 
     // --- binding capture ---------------------------------------------------------------------
@@ -1817,6 +1826,21 @@ private:
             const bool bound =
                 capture_.race ? in.bind_race(capture_.player, capture_.target, c->source, !capture_.append, c->rest)
                               : in.bind(capture_.player, capture_.target, c->source, !capture_.append, c->rest);
+            if (bound && capture_.race) {
+                const int player = capture_.player;
+                if (auto other = in.steering_conflict(player, capture_.target, c->source)) {
+                    confirm_.text = in.describe(player, c->source) + " now controls " + capture_.what + " and " +
+                                    std::string(race_action_name(*other)) + ". Remove it from the other steering control?";
+                    confirm_.yes_label = "Remove";
+                    confirm_.no_label = "Keep both";
+                    confirm_.yes = [&app, player, t = *other, key = c->source] {
+                        app.input().remove_race_key(player, t, key);
+                        app.save_config();
+                    };
+                    confirm_.replace = false;
+                    confirm_.active = true;
+                }
+            }
             if (!bound) {
                 const PadAxis axis = capture_.target.axis;
                 note_ = !capture_.race           ? "A button or key can't move a stick both ways: use the D-pad rows."
@@ -2948,7 +2972,7 @@ private:
     bool access_refused_ = false; // Android: music access refused at the last pick
     struct Confirm {
         bool active = false, replace = false; // replace: the focused answer (Cancel first)
-        std::string text, yes_label;
+        std::string text, yes_label, no_label = "Cancel";
         std::function<void()> yes;
         UiRect cancel_rect, replace_rect;
     } confirm_;

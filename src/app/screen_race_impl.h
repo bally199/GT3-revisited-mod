@@ -15,6 +15,7 @@
 #include "app/screen_registry.h"
 #include "app/screen_online.h"
 #include "app/screen_race.h"
+#include "overlay/sound_queue.h"
 #include "app/video_export.h"
 #include "menu/flow/game_hooks.h"
 #include "menu/flow/options.h"
@@ -53,6 +54,7 @@
 #include "race/exact_demo.h"
 #include "render/detail_plan.h"
 #include "render/prize_view.h"
+#include "render/screen_batch.h"
 #include "race/license.h"
 #include "race/machine_test.h"
 #include "track/track.h"
@@ -264,6 +266,7 @@ public:
     bool follows_aspect() const override;
     void render(App& app, Ui& ui) override;
     bool landscape_ui() const override { return stage_ == Stage::Select && !from_menu_ && !online_ && !launch_failed_; }
+    bool uses_photo_keys() const override { return photo_ && !export_setup_ && !export_; }
     bool menu_input_any_device() const override { return landscape_ui(); }
     bool waits_for_picture() const override { return (from_menu_ || online_) && (!init_ || begin_pending_); } // (update: the loading picture first)
     bool clickable(float x, float y) const override;
@@ -800,6 +803,7 @@ private:
     // changed the menu (the caller's update stops there).
     bool menu_pointer(App& app);
     void online_pause_note(Ui& ui);
+    void dim_beside_menu(Ui& ui, const SDL_FRect& dst);
     // An online race: the names over the cars in the view drawn into `rect`, and the list of the players.
     void draw_online_field(Ui& ui, const SDL_FRect& rect);
     void render_pause(Ui& ui);
@@ -1228,6 +1232,10 @@ private:
     // the GPU has their pipelines (App::prepare_rendering_passes), and none in a split screen, a headset or a picture
     // made of several renders (photo mode's shutter, the video export, Super Sampled PS2).
     race::RenderingPasses passes_;
+    render::SpriteTexture road_sun_;
+    float road_sun_x_ = 0, road_sun_z_ = 0;
+    bool night_for_passes() const;
+    void prepare_road_sun(App& app);
     struct PassesFrame {
         bool on = false;    // any tier
         bool cars = false;  // the cars' items marked for the passes (tiers 2 to 4)
@@ -1690,10 +1698,14 @@ private:
     CameraRig camera_;
     Hud hud_;
     bool reset_overlays_ = true;
+    std::shared_ptr<const overlay::CarSheet> overlay_car_; // this race's, for Lua HUD mods
+    std::shared_ptr<const overlay::CourseSheet> overlay_course_; // likewise
     std::vector<overlay::Entry> overlay_entries_;
+    overlay::SoundQueue overlay_sounds_; // the overlays' sound.play
     bool overlay_manual_ = false, overlay_follow_ = false;
     bool can_direct_overlay() const;
     bool overlay_view() const;
+    overlay::Session overlay_session() const;
     void sample_overlay(App& app);
     std::span<const overlay::Command> prepare_overlays(App& app, Ui& ui, HudData& d);
     EngineSound engine_;

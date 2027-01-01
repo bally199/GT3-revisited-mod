@@ -161,7 +161,8 @@ using Trace = std::vector<Response>;
 
 // 0x1FA8F8: the step of all bodies (walls and car-car contact). `rounds` (at most 2, the program's) caps the hits
 // answered; `trace` (optional) gets the responses.
-void step_all(std::vector<Body>& bodies, Trace* trace = nullptr, int rounds = 2);
+// `shared`: the bodies' own work goes to the frame's helper threads too (base/threads.h); the result is the same.
+void step_all(std::vector<Body>& bodies, Trace* trace = nullptr, int rounds = 2, bool shared = false);
 // 0x1FACB8: the walls-only step of body i (car-car contact switched off).
 void step_walls(std::vector<Body>& bodies, int i, Trace* trace = nullptr, int rounds = 2);
 

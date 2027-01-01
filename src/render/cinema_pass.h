@@ -127,6 +127,9 @@ struct CinemaOptions {
     // Scene metadata
     bool wet_road = false;
     bool night_course = false;
+    SDL_GPUTexture* road_sun = nullptr; // race-owned RoadSunMap, daylight only
+    float road_sun_x = 0, road_sun_z = 0; // world corner
+    float road_sun_scale = 1; // texels per metre
     bool on_board = false; // an on-board camera: motion blur's shutter shorter and its streaks capped lower
     bool has_shadow_dir = false;
     Vec3 shadow_dir{0.4f, 0.8f, 0.4f}; // toward the sun, from the course's own shadows, so the cars' fall the same way
@@ -156,6 +159,8 @@ struct CinemaOptions {
 
     bool operator==(const CinemaOptions&) const = default;
     bool any() const { return tier1 || tier2 || tier3 || tier4; }
+    // Blend GT3's tyre puffs once, after all effects which depend on the surface behind them.
+    bool late_smoke() const { return tier3 || (tier2 && gtao); }
     bool needs_aux() const { return (tier2 && (gtao || motion_blur || bokeh_dof)) || tier3 || (tier4 && volumetric_spray); }
 };
 
@@ -181,6 +186,7 @@ struct CinemaPipelines {
     SDL_GPUShader* fs_lighting_nort_ = nullptr; // (for frames without ray tracing)
     SDL_GPUShader* fs_ssgi_ = nullptr;
     SDL_GPUShader* fs_gtao_ = nullptr;
+    SDL_GPUShader* vs_veil_ = nullptr;
     SDL_GPUShader* fs_veil_ = nullptr;
     SDL_GPUShader* vs_spray_ = nullptr;
     SDL_GPUShader* fs_spray_ = nullptr;

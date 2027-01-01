@@ -65,9 +65,23 @@ SDL_FRect GameFont::draw_game(float x, float y, ByteSpan game_text, const TextSt
     return render(layout_game(x, y, game_text, style), style);
 }
 
+// The enlarged atlas in place of the disc's, from the first text drawn after it is done.
+void GameFont::take_sharp(size_t v) {
+    if (!sharp_[v] || !sharp_[v]->ready.load(std::memory_order_acquire)) return;
+    const SharpPicture& p = *sharp_[v];
+    if (SDL_Texture* t = make_texture(owner_->renderer(), int(p.width), int(p.height), p.rgba.data())) {
+        if (atlas_[v]) SDL_DestroyTexture(atlas_[v]);
+        atlas_[v] = t;
+        atlas_scale_[v][0] = float(p.width) / float(data_->atlas[v].width);
+        atlas_scale_[v][1] = float(p.height) / float(data_->atlas[v].height);
+    }
+    sharp_[v].reset();
+}
+
 SDL_FRect GameFont::render(const TextLayout& lay, const TextStyle& style) {
     SDL_Renderer* r = owner_->renderer();
     size_t v = size_t(style.variant) % kFontVariants;
+    take_sharp(size_t(v));
     SDL_Texture* atlas = atlas_[v];
     if (atlas) {
         SDL_SetTextureColorMod(atlas, style.color.r, style.color.g, style.color.b);
@@ -159,6 +173,7 @@ bool GameFonts::load(const Vfs& vfs, SDL_Renderer* renderer) {
                 f->atlas_scale_[v][0] = float(shown.width) / float(img.width);
                 f->atlas_scale_[v][1] = float(shown.height) / float(img.height);
                 if (hd && f->atlas_[v]) ++hd_atlases;
+                if (!hd && !lf.pack_atlas[v].width) f->sharp_[v] = sharp_art_soon(img.rgba, img.width, img.height);
             }
             fonts_.push_back(std::move(f));
         }

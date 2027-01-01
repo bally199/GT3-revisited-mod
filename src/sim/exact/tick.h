@@ -456,7 +456,7 @@ void clear_feedback(Car& c);
 // Phase 11 (0x1EC098): for every pair of the race's cars (in order; up to kMaxCars, GT3's own races at most 8): the AI's
 // zone cells and contact intensity, the relative-position codes and slipstream factors (k), then each car's slipstream
 // target [physics §5.1, §5.2; ai §14].
-void proximity(std::span<Car> cars, Proximity& k);
+void proximity(std::span<Car> cars, Proximity& k, bool shared = false);
 // 0x1EBBC8: whether cars a and b see each other (both active, the same pit-surface bit, within 100 m and the height window),
 // with b's centre in a's frame (ua, va), a's in b's (ub, vb) and the centre distance.
 struct PairView {
@@ -819,6 +819,7 @@ struct RaceInputs {
     LaterInputs later;         // the later builds' special cars (special.h); unused under GT3's rules
     ClassGrip class_grip{};    // phase 7 (2002 Tokyo-Geneva's): the rule block's +0x18 .. +0x1B
     Kind7Ride ride;            // phase 12 (2002 Tokyo-Geneva's special kind 7)
+    bool shared = false;       // ours: the cars' own work also on the frame's helper threads (base/threads.h); the results are the same
 };
 // Whether the race's build has the later builds' own routines of the race step (Rule::HybridStep and the three after it).
 inline bool later_step(const Car& c) { return !gt3_program(c.behaviour.rule(Rule::HybridStep)); }

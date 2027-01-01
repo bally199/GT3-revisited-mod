@@ -25,6 +25,7 @@
 #include "platform/crash_handlers.h"
 #include "disc/region.h"
 #include "gt3r_version.h"
+#include "formats/sharp_art.h"
 #include "formats/png_reader.h"
 #include "formats/png_writer.h"
 #include "formats/texture_pack.h"
@@ -382,7 +383,12 @@ bool App::init(int argc, char** argv) {
     if (windowless_) win_flags = (win_flags & ~SDL_WINDOW_FULLSCREEN) | SDL_WINDOW_HIDDEN | SDL_WINDOW_NOT_FOCUSABLE;
     // The device test's copy on a computer: a window over the game's, its size (device_test_setup).
     else if (device_test && !platform::is_mobile()) win_flags &= ~SDL_WINDOW_FULLSCREEN;
-    window_ = SDL_CreateWindow("GT3 Revisited", phone_sim_ ? 1170 : 1280, phone_sim_ ? 540 : 720, win_flags);
+    int ask_w = phone_sim_ ? 1170 : 1280, ask_h = phone_sim_ ? 540 : 720;
+    if (const char* size = SDL_getenv("GT3R_WINDOW")) { // ("3840x2160": another size, for tests and pictures)
+        int w = 0, h = 0;
+        if (std::sscanf(size, "%dx%d", &w, &h) == 2 && w >= 320 && h >= 240 && w <= 7680 && h <= 4320) ask_w = w, ask_h = h;
+    }
+    window_ = SDL_CreateWindow("GT3 Revisited", ask_w, ask_h, win_flags);
     if (!window_) {
         LOG_ERROR("Window creation failed: %s", SDL_GetError());
         return false;
@@ -793,10 +799,12 @@ void App::set_language(const std::string& code) {
     save_config();
     if (vfs_->language() == *l) return;
     vfs_->set_language(*l);
+    overlays.set_language(code);
     game::close_gt_mode(); // its data follows the language (units, money, names)
 }
 
 void App::apply_mod_effects() {
+    overlays.set_language(language());
     overlays.reload(vfs_.get(), config_);
     if (gpu_) gpu_->set_mod_shaders(vfs_ ? vfs_->shader_passes() : std::vector<render::ModShaderPass>{});
 }
@@ -1041,6 +1049,15 @@ void App::apply_texture_packs() {
     // set_texture_packs rebuilds; set_image_pack waits for their calls to end.)
     menu::MenuRenderer::set_image_pack({});
     text::GameFonts::set_atlas_pack({});
+    // The HUD's and the fonts' own art, enlarged for this display where no pack has it ([video] sharp_hud).
+    int lines = 0;
+    if (const SDL_DisplayMode* m = SDL_GetDesktopDisplayMode(SDL_GetDisplayForWindow(window_)))
+        lines = int(float(std::min(m->w, m->h)) * std::max(m->pixel_density, 1.0f));
+    if (window_) {
+        int w = 0, h = 0;
+        if (SDL_GetWindowSizeInPixels(window_, &w, &h)) lines = std::max(lines, h);
+    }
+    set_sharp_art(sharp_hud() ? sharp_art_times_for(lines) : 1);
     host_make_dir(data_dir_ + "textures");
     host_make_dir(data_dir_ + "movies_hd"); // HD movies outside the mods (video::open_movie)
     video::set_hd_movie_folder(data_dir_ + "movies_hd");
@@ -1481,6 +1498,8 @@ std::string App::depth_of_field() const {
     return to_lower(config_.get("video", "depth_of_field").value_or(platform::lean_defaults() ? "off" : "high"));
 }
 
+bool App::sharp_hud() const { return to_lower(config_.get("video", "sharp_hud").value_or("on")) != "off"; }
+
 bool App::sharp_menu_models() const {
     return to_lower(config_.get("video", "sharp_menu_models").value_or("on")) == "on";
 }
@@ -1780,6 +1799,7 @@ SDL_AppResult App::iterate() {
     touch_.controls().set_menu_top_row(!top || top->touch_top_row());
     touch_.controls().set_switches(top ? top->touch_switches() : TouchSwitches{});
     touch_.update(dt, touch_layout, !modal && top && top->touch_fades(), *input_);
+    input_->set_photo_mode(!modal && !was_waiting && top && top->uses_photo_keys());
     input_->update(dt);
 #if GT3R_XR
     if (xr_)

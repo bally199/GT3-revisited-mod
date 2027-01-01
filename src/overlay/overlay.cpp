@@ -1,4 +1,5 @@
 #include "overlay/overlay.h"
+#include "overlay/sound_queue.h"
 
 #include "base/app_identity.h"
 #include "base/config.h"
@@ -59,7 +60,7 @@ u64 thread_cpu_ns() {
 }
 
 // The registry keys of a state's callbacks, and of the tables on_camera is given each time.
-const char kMainCallback = 0, kCameraCallback = 0, kCameraTables = 0, kContactCallback = 0;
+const char kMainCallback = 0, kCameraCallback = 0, kCameraTables = 0, kContactCallback = 0, kCarTable = 0, kCourseTable = 0;
 enum CameraTable { kViewTable = 1, kAccelTable, kBoxTable, kWheelsTable, kWheelTable }; // (kWheelTable .. + 3)
 
 // One picture as on_camera sees it: Camera plus what the host works out from it.
@@ -88,17 +89,26 @@ struct Vm {
     std::vector<Emission>* emissions = nullptr;
     const Contact* contact = nullptr;
     int remaining = 0;
+    const GameBindings* bindings = nullptr;
+    OfflineCall* pending = nullptr;
+    OfflineCall* running = nullptr;
     const RaceFeed* feed = nullptr;
+    std::shared_ptr<const CarSheet> car; // what the table at kCarTable was made from
+    std::shared_ptr<const CourseSheet> course; // and the one at kCourseTable
     unsigned hidden = 0;
     Cut cut;
     bool save_results = false;
+    const SoundQueue* sound_queue = nullptr; // on_hud of a game that plays sounds
+    std::vector<std::vector<SoundRequest>> phrases;
+    size_t asked = 0; // files in `phrases`
+    bool stop_sounds = false, clear_pending = false;
     bool opponents_available = false;
     size_t used = 0, growth = 0, start = 0;
     int ticks = 0;
     u64 deadline = 0;
     size_t text_bytes = 0;
 
-    Vm(const Extension& m, std::vector<Command>& out) : mod(m), commands(out) {}
+    Vm(const Extension& m, std::vector<Command>& out, const GameBindings* game) : mod(m), commands(out), bindings(game) {}
     ~Vm() { if (state) lua_close(state); }
 
     static void* alloc(void* data, void* ptr, size_t old, size_t size) {
@@ -310,8 +320,28 @@ struct Vm {
     static void optional(lua_State* l, const char* name, double n) {
         if (n >= 0 && std::isfinite(n)) field(l, name, n);
     }
+    static void session(lua_State* l, const Session& s) {
+        lua_createtable(l, 0, 7);
+        string(l, "kind", s.kind);
+        if (s.targets[0] > 0 || s.targets[1] > 0 || s.targets[2] > 0) {
+            lua_createtable(l, 0, 3);
+            static constexpr const char* medals[] = {"gold", "silver", "bronze"};
+            for (size_t i = 0; i < 3; ++i)
+                if (s.targets[i] > 0) field(l, medals[i], s.targets[i]);
+            lua_setfield(l, -2, "targets");
+        }
+        if (s.cones_total > 0) {
+            integer(l, "cones_total", s.cones_total);
+            if (s.cones >= 0) integer(l, "cones", s.cones);
+        }
+        if (s.sections > 0) integer(l, "sections", s.sections);
+        flag(l, "wrong_way", s.wrong_way);
+        if (s.penalty_left >= 0) integer(l, "penalty_left", s.penalty_left);
+        lua_setfield(l, -2, "session");
+    }
     static void race_data(lua_State* l, const RaceFeed& feed) {
         const Race& r = feed.race();
+        session(l, r.session);
         string(l, "mode", r.mode == Mode::Replay ? "replay" : r.mode == Mode::Watch ? "watch" : "drive");
         string(l, "course", r.course);
         field(l, "elapsed", r.elapsed);
@@ -321,6 +351,7 @@ struct Vm {
         integer(l, "focus", r.focus);
         flag(l, "started", r.started);
         flag(l, "complete", r.complete);
+        flag(l, "position_final", r.position_final);
         flag(l, "can_direct", r.can_direct && get(l).mod.director);
         integer(l, "cameras", r.cameras);
         lua_createtable(l, int(r.standings.size()), 0);
@@ -380,12 +411,13 @@ struct Vm {
         lua_createtable(l, int(feed.events().size()), 0);
         i = 0;
         for (const Event& e : feed.events()) {
-            lua_createtable(l, 0, 6);
+            lua_createtable(l, 0, 7);
             string(l, "type", e.type);
             field(l, "time", e.time);
             if (e.id) integer(l, "id", e.id);
             if (e.other) integer(l, "other", e.other);
             if (e.lap) integer(l, "lap", e.lap);
+            if (e.section) integer(l, "section", e.section);
             optional(l, "lap_time", e.lap_time);
             lua_rawseti(l, -2, ++i);
         }
@@ -431,12 +463,162 @@ struct Vm {
         lua_pushboolean(l, ok);
         return 1;
     }
+    static int play_fn(lua_State* l) {
+        auto& vm = get(l);
+        if (!vm.hud) return luaL_error(l, "sound.play outside on_hud");
+        // One name, or a list of them: a phrase. All of it is checked before any of it is kept.
+        const bool list = lua_istable(l, 1);
+        const size_t count = list ? size_t(lua_rawlen(l, 1)) : 1;
+        if (count < 1 || count > kMaxSoundsWaiting) return luaL_argerror(l, 1, "a phrase has 1 to 16 sounds");
+        const double volume = luaL_optnumber(l, 2, 1);
+        if (!(volume >= 0 && volume <= 1)) return luaL_argerror(l, 2, "volume out of range (0..1)");
+        std::array<const std::string*, kMaxSoundsWaiting> files{};
+        for (size_t i = 0; i < count; ++i) {
+            if (list) lua_rawgeti(l, 1, lua_Integer(i + 1));
+            else lua_pushvalue(l, 1);
+            if (lua_type(l, -1) != LUA_TSTRING) return luaL_argerror(l, 1, "expected a sound name or a list of them");
+            size_t len;
+            const char* name = lua_tolstring(l, -1, &len);
+            const auto it = vm.mod.sounds.find(std::string_view(name, len));
+            if (it == vm.mod.sounds.end()) return luaL_argerror(l, 1, "unknown sound");
+            files[i] = &it->second;
+            lua_pop(l, 1);
+        }
+        bool room = vm.sound_queue && !vm.mod.muted;
+        if (room) {
+            const size_t free = vm.stop_sounds ? kMaxSoundsWaiting : vm.sound_queue->room(vm.mod.id, vm.clear_pending);
+            room = vm.asked + count <= free;
+        }
+        if (room) {
+            auto& phrase = vm.phrases.emplace_back();
+            for (size_t i = 0; i < count; ++i) phrase.push_back({*files[i], float(volume)});
+            vm.asked += count;
+        }
+        lua_pushboolean(l, room);
+        return 1;
+    }
+    static int busy_fn(lua_State* l) {
+        auto& vm = get(l);
+        const bool queued = vm.sound_queue && !vm.mod.muted && !vm.stop_sounds && vm.sound_queue->busy(vm.mod.id, vm.clear_pending);
+        lua_pushboolean(l, queued || vm.asked);
+        return 1;
+    }
+    static int clear_fn(lua_State* l) {
+        auto& vm = get(l);
+        if (!vm.hud) return luaL_error(l, "sound.clear outside on_hud");
+        vm.phrases.clear();
+        vm.asked = 0;
+        vm.clear_pending = true;
+        return 0;
+    }
+    static int stop_fn(lua_State* l) {
+        auto& vm = get(l);
+        if (!vm.hud) return luaL_error(l, "sound.stop outside on_hud");
+        vm.phrases.clear();
+        vm.asked = 0;
+        vm.stop_sounds = true;
+        return 0;
+    }
 
     static void vehicle(lua_State* l, const Vehicle& v) {
         lua_createtable(l, 0, 7);
         field(l, "width", v.width);
         field(l, "length", v.length);
         if (get(l).mod.broadcast && v.id) integer(l, "id", get(l).opponents_available ? v.id : 1);
+    }
+    // frame.car: made once for each sheet, as its curve is long and does not change during a race.
+    static void car_table(lua_State* l, const CarSheet& c) {
+        lua_createtable(l, 0, 10);
+        field(l, "mass", c.mass);
+        integer(l, "idle", c.idle);
+        integer(l, "rev_limit", c.rev_limit);
+        integer(l, "upshift", c.upshift);
+        flag(l, "turbo", c.turbo);
+        string(l, "gearbox", c.gearbox == Gearbox::Stepless ? "stepless" : c.gearbox == Gearbox::Single ? "single" : "stepped");
+        field(l, "reverse", c.reverse);
+        lua_createtable(l, int(c.torque.size()), 0);
+        int i = 0;
+        for (const auto& p : c.torque) {
+            lua_createtable(l, 0, 2);
+            field(l, "rpm", p.rpm);
+            field(l, "torque", p.torque);
+            lua_rawseti(l, -2, ++i);
+        }
+        lua_setfield(l, -2, "torque");
+        lua_createtable(l, int(c.ratios.size()), 0);
+        i = 0;
+        for (const float r : c.ratios) {
+            lua_pushnumber(l, r);
+            lua_rawseti(l, -2, ++i);
+        }
+        lua_setfield(l, -2, "ratios");
+    }
+    static void car_data(lua_State* l, const Hud& h) {
+        if (h.gauges) string(l, "gauges", h.gauges);
+        if (!h.car) return;
+        auto& vm = get(l);
+        if (vm.car != h.car) {
+            car_table(l, *h.car);
+            lua_rawsetp(l, LUA_REGISTRYINDEX, &kCarTable);
+            vm.car = h.car;
+        }
+        lua_rawgetp(l, LUA_REGISTRYINDEX, &kCarTable);
+        lua_setfield(l, -2, "car");
+        flag(l, "clutch_closed", h.clutch_closed);
+        static constexpr const char* aids[] = {"off", "on", "active"};
+        if (h.tcs >= 0 && h.tcs < 3) string(l, "tcs", aids[h.tcs]);
+        if (h.asm_ >= 0 && h.asm_ < 3) string(l, "asm", aids[h.asm_]);
+        if (h.suggested_gear > 0) integer(l, "suggested_gear", h.suggested_gear);
+        if (h.boost) field(l, "boost", *h.boost);
+        if (h.nitrous) field(l, "nitrous", *h.nitrous);
+        if (h.lateral_g) field(l, "lateral_g", *h.lateral_g);
+    }
+    // frame.course_data: made once for each sheet, as the car's is.
+    static void course_table(lua_State* l, const CourseSheet& c) {
+        lua_createtable(l, 0, 8);
+        flag(l, "loop", c.loop);
+        optional(l, "start", c.start);
+        optional(l, "finish", c.finish);
+        int i = 0;
+        if (!c.sectors.empty()) {
+            lua_createtable(l, int(c.sectors.size()), 0);
+            for (const float d : c.sectors) {
+                lua_pushnumber(l, d);
+                lua_rawseti(l, -2, ++i);
+            }
+            lua_setfield(l, -2, "sectors");
+        }
+        if (c.pit_entry >= 0 && c.pit_exit >= 0) {
+            lua_createtable(l, 0, 2);
+            field(l, "entry", c.pit_entry);
+            field(l, "exit", c.pit_exit);
+            lua_setfield(l, -2, "pit");
+        }
+        if (c.line.empty()) return;
+        field(l, "line_start", c.line_start);
+        field(l, "line_step", c.line_step);
+        lua_createtable(l, int(c.line.size()), 0);
+        i = 0;
+        for (const auto& p : c.line) {
+            lua_createtable(l, 0, 4);
+            field(l, "x", p.x);
+            field(l, "y", p.y);
+            field(l, "z", p.z);
+            field(l, "width", p.width);
+            lua_rawseti(l, -2, ++i);
+        }
+        lua_setfield(l, -2, "line");
+    }
+    static void course_data(lua_State* l, const Hud& h) {
+        if (!h.course) return;
+        auto& vm = get(l);
+        if (vm.course != h.course) {
+            course_table(l, *h.course);
+            lua_rawsetp(l, LUA_REGISTRYINDEX, &kCourseTable);
+            vm.course = h.course;
+        }
+        lua_rawgetp(l, LUA_REGISTRYINDEX, &kCourseTable);
+        lua_setfield(l, -2, "course_data");
     }
     static void frame(lua_State* l, const Hud& h) {
         lua_createtable(l, 0, 20);
@@ -480,6 +662,7 @@ struct Vm {
         }
         lua_setfield(l, -2, "opponents");
         if (get(l).feed) race_data(l, *get(l).feed);
+        if (get(l).mod.broadcast) car_data(l, h), course_data(l, h);
     }
     static void curve(lua_State* l, const Graph& g) {
         lua_createtable(l, 0, 7);
@@ -592,6 +775,18 @@ struct Vm {
             lua_setfield(l, -2, "save_results");
         }
         lua_setglobal(l, "hud");
+        if (!mod.sounds.empty()) {
+            lua_newtable(l);
+            lua_pushcfunction(l, play_fn);
+            lua_setfield(l, -2, "play");
+            lua_pushcfunction(l, busy_fn);
+            lua_setfield(l, -2, "busy");
+            lua_pushcfunction(l, clear_fn);
+            lua_setfield(l, -2, "clear");
+            lua_pushcfunction(l, stop_fn);
+            lua_setfield(l, -2, "stop");
+            lua_setglobal(l, "sound");
+        }
         if (mod.effects) {
             lua_newtable(l);
             lua_pushcfunction(l, emit);
@@ -624,14 +819,18 @@ struct Vm {
         lua_setglobal(l, "settings");
         lua_pushstring(l, app_identity().file_stem.c_str());
         lua_setglobal(l, "game");
+        lua_pushstring(l, mod.language.c_str());
+        lua_setglobal(l, "language");
         if (luaL_loadbufferx(l, reinterpret_cast<const char*>(mod.source.data()), mod.source.size(), "@overlay", "t") != LUA_OK)
             return lua_error(l);
         lua_call(l, 0, 0);
-        // Camera and effects mods may also draw with on_hud.
+        // Camera, effects and GT Auto mods may also draw with on_hud.
         const char* callback = mod.hook == Hook::Hud ? "on_hud" : "on_engine_curve";
         lua_getglobal(l, callback);
-        if (!lua_isfunction(l, -1) && !mod.camera && !mod.effects) return luaL_error(l, "expected function %s", callback);
+        if (!lua_isfunction(l, -1) && !mod.camera && !mod.effects && !mod.gtauto)
+            return luaL_error(l, "expected function %s", callback);
         lua_rawsetp(l, LUA_REGISTRYINDEX, &kMainCallback);
+        if (get(l).bindings) get(l).bindings->bind(l, mod);
         if (mod.effects) {
             lua_getglobal(l, "on_contact");
             if (!lua_isfunction(l, -1)) return luaL_error(l, "expected function on_contact");
@@ -654,6 +853,10 @@ struct Vm {
 
     static int invoke(lua_State* l) {
         auto& vm = get(l);
+        if (vm.pending) {
+            vm.running = vm.pending;
+            return vm.running->invoke(l, vm.mod);
+        }
         if (!vm.contacts.empty()) {
             for (const Contact& c : vm.contacts) {
                 lua_rawgetp(l, LUA_REGISTRYINDEX, &kContactCallback);
@@ -696,6 +899,9 @@ struct Vm {
         start = commands.size();
         cut = {};
         hidden = 0;
+        phrases.clear();
+        asked = 0;
+        stop_sounds = clear_pending = false;
         save_results = false;
         if (!state) {
             growth = 2 * kHeap;
@@ -747,8 +953,25 @@ struct Host::Instance : Extension {
     bool stopped = false;
 };
 
-Host::Host() = default;
+OfflineCall* current_call(lua_State* l) { return Vm::get(l).running; }
+
+Host::Host(const GameBindings* bindings) : bindings_(bindings) {}
 Host::~Host() = default;
+
+void Host::set_language(std::string_view code) {
+    // (GT3's codes and GT4's; both games' other English ones are US, GB, UK and BR)
+    static constexpr std::pair<std::string_view, const char*> kCodes[] = {
+        {"JP", "ja"}, {"FR", "fr"}, {"GR", "de"}, {"DE", "de"}, {"IT", "it"}, {"SP", "es"},
+        {"ES", "es"}, {"PT", "pt"}, {"KR", "ko"}, {"CN", "zh"}, {"TW", "zh"}};
+    const auto it = std::find_if(std::begin(kCodes), std::end(kCodes), [&](const auto& c) { return c.first == code; });
+    const std::string_view language = it == std::end(kCodes) ? "en" : it->second;
+    if (language == language_) return;
+    language_ = language;
+    for (auto& m : mods_) {
+        m->language = language_;
+        m->vm.reset();
+    }
+}
 
 void Host::reload(const Vfs* vfs, const IniDocument& config, std::string_view disc) {
     // Opening the Mods page rescans the directory. Preserve each unchanged instance,
@@ -767,11 +990,10 @@ void Host::reload(const Vfs* vfs, const IniDocument& config, std::string_view di
         e.id = m.id;
         e.hook = m.overlay->hook;
         e.broadcast = m.overlay->broadcast;
-        e.director = m.overlay->director;
-        e.results = m.overlay->results;
-        e.camera = m.overlay->camera;
-        e.effects = m.overlay->effects;
+        static_cast<Permissions&>(e) = *m.overlay;
+        e.after_finish = m.overlay->after_finish;
         e.error = m.overlay->error;
+        if (!bindings_ && e.gtauto) e.error = "This game does not support the requested menu hooks.";
         if (!e.error.empty()) continue;
         const auto file = File::open(m.root + "/" + m.overlay->script);
         if (!file || !file->size() || file->size() > kMaxSource) {
@@ -788,14 +1010,20 @@ void Host::reload(const Vfs* vfs, const IniDocument& config, std::string_view di
         // An API 1 approval can never turn into a camera or file permission through
         // an edit to mod.ini. Reskinning a PNG doesn't change the executable permissions.
         if (e.broadcast) {
-            // (A camera mod's key differs, so its approval never carries over from a script without it.)
-            const std::string key = std::string("hud2:") + (e.director ? "1" : "0") + (e.results ? "1:" : "0:") +
-                                    (e.camera ? "camera:" : "") + (e.effects ? "effects:" : "") + e.digest;
+            // Every permission is in the key, so an approval never carries over to one that was not there. The first two
+            // have places of their own, as the approvals already given do.
+            std::string key = std::string("hud2:") + (e.director ? "1" : "0") + (e.results ? "1:" : "0:");
+            for (const Permission& p : permission_list())
+                if (e.*p.on && p.on != &Permissions::director && p.on != &Permissions::results) key += std::string(p.key) + ":";
+            key += e.digest;
             e.digest = sha256_hex({reinterpret_cast<const u8*>(key.data()), key.size()});
         }
         e.section = section_for(key, m.id);
         e.approved = config.get(e.section, "approved") == e.digest;
         e.settings = m.overlay->settings;
+        e.language = language_;
+        e.muted = config.get(e.section, "muted") == "on";
+        for (const auto& [name, sound] : m.overlay->sounds) e.sounds.emplace(name, m.root + "/" + sound);
         if (e.approved && m.enabled) {
             if (active++ >= kMaxExtensions) e.error = "Too many overlays enabled (maximum 8).";
             else {
@@ -821,8 +1049,12 @@ void Host::reload(const Vfs* vfs, const IniDocument& config, std::string_view di
                 }
                 e.active = true;
                 for (auto& old : previous) {
-                    if (old && old->section == e.section && old->digest == e.digest && old->hook == e.hook && old->settings == e.settings) {
+                    if (old && old->section == e.section && old->digest == e.digest && old->hook == e.hook && old->settings == e.settings &&
+                        old->sounds.empty() == e.sounds.empty()) {
                         old->images = std::move(e.images);
+                        old->sounds = std::move(e.sounds);
+                        old->muted = e.muted;
+                        old->after_finish = e.after_finish;
                         mods_.back() = std::move(old);
                         break;
                     }
@@ -868,12 +1100,46 @@ bool Host::effects_active() const {
            std::any_of(mods_.begin(), mods_.end(), [](const auto& m) { return m->effects && m->active; });
 }
 
+bool Host::offline_active(bool Permissions::*permission) const {
+    return bindings_ && access(Hook::Hud, false) == net::HudPolicy::Full &&
+           std::any_of(mods_.begin(), mods_.end(), [permission](const auto& m) { return (*m).*permission && m->active; });
+}
+
+void Host::run_offline(bool Permissions::*permission, OfflineCall& call, std::string_view only) {
+    if (!offline_active(permission)) return;
+    for (auto& e : mods_) {
+        if (!((*e).*permission) || !e->active || (!only.empty() && e->id != only)) continue;
+        if (!e->vm) e->vm = std::make_unique<Vm>(*e, commands_, bindings_);
+        const auto start = commands_.size();
+        Vm& vm = *e->vm;
+        vm.feed = nullptr;
+        vm.pending = &call;
+        e->error = vm.call(nullptr, nullptr);
+        vm.pending = vm.running = nullptr;
+        commands_.resize(start);
+        call.finish(e->error.empty());
+        if (!e->error.empty()) {
+            e->active = false;
+            e->stopped = true;
+            e->vm.reset();
+            LOG_WARN("Overlay %s stopped: %s", e->id.c_str(), e->error.c_str());
+        }
+    }
+}
+
+std::shared_ptr<const PngImage> Host::find_image(std::string_view mod, std::string_view name) const {
+    for (const auto& e : mods_)
+        if (e->id == mod)
+            if (const auto it = e->images.find(name); it != e->images.end()) return it->second;
+    return nullptr;
+}
+
 std::span<const Emission> Host::contacts(std::span<const Contact> step) {
     emissions_.clear();
     if (step.empty() || !effects_active()) return {};
     for (auto& e : mods_) {
         if (!e->effects || !e->active) continue;
-        if (!e->vm) e->vm = std::make_unique<Vm>(*e, commands_);
+        if (!e->vm) e->vm = std::make_unique<Vm>(*e, commands_, bindings_);
         const auto start = commands_.size(), before = emissions_.size();
         Vm& vm = *e->vm;
         vm.feed = nullptr;
@@ -988,7 +1254,7 @@ bool Host::camera(const Camera& in, CameraPose& out) {
         if (!e->camera || !e->active) continue;
         if (!e->vm) {
             LOG_INFO("Starting Lua overlay '%s' (%.12s)", e->id.c_str(), e->digest.c_str());
-            e->vm = std::make_unique<Vm>(*e, commands_);
+            e->vm = std::make_unique<Vm>(*e, commands_, bindings_);
         }
         const auto start = commands_.size();
         e->vm->opponents_available = true;
@@ -1051,28 +1317,41 @@ void Host::begin_race(std::string_view data_dir) {
         if (m->hook == Hook::Hud) m->vm.reset();
 }
 
-std::span<const Command> Host::draw(const Hud& hud) { return run(Hook::Hud, &hud, nullptr); }
+std::span<const Command> Host::draw(const Hud& hud, SoundQueue* sounds) { return run(Hook::Hud, &hud, nullptr, sounds); }
 std::span<const Command> Host::draw(const Graph& graph) { return run(Hook::EngineCurve, nullptr, &graph); }
 
-std::span<const Command> Host::run(Hook hook, const Hud* hud, const Graph* graph) {
+std::span<const Command> Host::run(Hook hook, const Hud* hud, const Graph* graph, SoundQueue* sounds) {
     commands_.clear();
     hidden_ = 0;
     cut_ = {};
     const auto policy = access(hook, hud && hud->online);
     if (policy == net::HudPolicy::Off) return {};
+    // The player's finish, not yet seen by a script.
+    const bool under_results = hud && hud->results_time >= 0;
+    const bool finish_event = under_results &&
+        std::any_of(feed_.events().begin(), feed_.events().end(), [&](const Event& event) {
+            return std::string_view(event.type) == "finish" &&
+                   std::any_of(feed_.race().standings.begin(), feed_.race().standings.end(),
+                               [&](const Entry& p) { return p.player && p.id == event.id; });
+        });
     for (auto& e : mods_) {
+        if (sounds && e->muted) sounds->stop(e->id);
         if (e->hook != hook || !e->active) continue;
         if (hud && !e->broadcast && (hud->mode != Mode::Drive || hud->finished)) continue;
         if (e->broadcast && (feed_.race().online != hud->online || feed_.race().mode != hud->mode ||
             feed_.full() != (policy == net::HudPolicy::Full))) continue;
+        const bool shown = !under_results || (e->after_finish && hud->results_time < kAfterFinishSeconds + kAfterFinishFade);
+        if (!shown && !(finish_event && e->broadcast)) continue;
         if (!e->vm) {
             LOG_INFO("Starting Lua overlay '%s' (%.12s)", e->id.c_str(), e->digest.c_str());
-            e->vm = std::make_unique<Vm>(*e, commands_);
+            e->vm = std::make_unique<Vm>(*e, commands_, bindings_);
         }
         const auto start = commands_.size();
         e->vm->opponents_available = policy == net::HudPolicy::Full;
+        e->vm->sound_queue = sounds;
         e->vm->feed = e->broadcast ? &feed_ : nullptr;
         e->error = e->vm->call(hud, graph);
+        e->vm->sound_queue = nullptr;
         if (!e->error.empty()) {
             commands_.resize(start);
             e->active = false;
@@ -1080,9 +1359,18 @@ std::span<const Command> Host::run(Hook hook, const Hud* hud, const Graph* graph
             e->vm.reset();
             LOG_WARN("Overlay %s stopped: %s", e->id.c_str(), e->error.c_str());
         } else {
-            hidden_ |= e->vm->hidden;
-            if (e->vm->cut.id) cut_ = e->vm->cut;
+            if (shown) {
+                hidden_ |= e->vm->hidden;
+                if (e->vm->cut.id) cut_ = e->vm->cut;
+            } else {
+                commands_.resize(start);
+            }
             save_results_ |= e->vm->save_results;
+            if (sounds) {
+                if (e->vm->stop_sounds) sounds->stop(e->id);
+                else if (e->vm->clear_pending) sounds->stop(e->id, true);
+                for (auto& phrase : e->vm->phrases) sounds->add(e->id, std::move(phrase));
+            }
         }
     }
     if (hud) {

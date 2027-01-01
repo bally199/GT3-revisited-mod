@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <condition_variable>
 #include <exception>
 #include <mutex>
@@ -52,14 +53,40 @@ struct FrameWorkers {
     void (*work)(void*, size_t) = nullptr;
     void* context = nullptr;
     size_t count = 0;
-    unsigned serial = 0, inside = 0;
+    std::atomic<unsigned> serial{0}, inside{0};
     std::atomic<size_t> next{0};
+    std::atomic<bool> busy{false};
+
+    static void rest() {
+#if defined(__aarch64__) && !defined(_MSC_VER)
+        __asm__ __volatile__("yield");
+#elif defined(__x86_64__) && !defined(_MSC_VER)
+        __builtin_ia32_pause();
+#endif
+    }
+    // Waits awake for `ready`, a tenth of a millisecond at most: a sleeping thread takes about as long to wake.
+    template <class Ready>
+    static bool spin(const Ready& ready) {
+        const auto start = std::chrono::steady_clock::now();
+        do {
+            for (int k = 0; k < 64; ++k) {
+                if (ready()) return true;
+                rest();
+            }
+        } while (std::chrono::steady_clock::now() - start < std::chrono::microseconds(100));
+        return false;
+    }
 
     void run(int index) {
         worker_thread_started(index);
         unsigned seen = 0;
         std::unique_lock lock(mutex);
         for (;;) {
+            if (seen) {
+                lock.unlock();
+                spin([&] { return serial.load(std::memory_order_relaxed) != seen; });
+                lock.lock();
+            }
             wake.wait(lock, [&] { return stop || (work && serial != seen); });
             if (stop) return;
             seen = serial;
@@ -82,7 +109,15 @@ FrameWorkers& frame_workers() {
 
 void frame_parallel(size_t n, void (*work)(void*, size_t), void* context) {
     FrameWorkers& w = frame_workers();
-    if (n > 1 && !w.started) {
+    if (n < 2 || w.busy.exchange(true, std::memory_order_acquire)) {
+        for (size_t k = 0; k < n; ++k) work(context, k);
+        return;
+    }
+    struct Free {
+        std::atomic<bool>& busy;
+        ~Free() { busy.store(false, std::memory_order_release); }
+    } const free{w.busy};
+    if (!w.started) {
         w.started = true;
         const unsigned helpers = std::clamp(cpu_threads(), 1u, 4u) - 1;
         for (unsigned i = 0; i < helpers; ++i) {
@@ -93,7 +128,7 @@ void frame_parallel(size_t n, void (*work)(void*, size_t), void* context) {
             }
         }
     }
-    if (n < 2 || w.threads.empty()) {
+    if (w.threads.empty()) {
         for (size_t k = 0; k < n; ++k) work(context, k);
         return;
     }
@@ -105,8 +140,12 @@ void frame_parallel(size_t n, void (*work)(void*, size_t), void* context) {
     }
     w.wake.notify_all();
     for (size_t k; (k = w.next.fetch_add(1)) < n;) work(context, k);
+    {
+        std::lock_guard lock(w.mutex);
+        w.work = nullptr; // (none joins any more)
+    }
+    if (FrameWorkers::spin([&] { return w.inside.load(std::memory_order_acquire) == 0; })) return;
     std::unique_lock lock(w.mutex);
-    w.work = nullptr;
     w.done.wait(lock, [&] { return w.inside == 0; });
 }
 

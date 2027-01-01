@@ -8,7 +8,9 @@
 #include <cmath>
 #include <cstdlib>
 #include <map>
+#include <optional>
 #include <sstream>
+#include <unordered_map>
 
 namespace gt3r::course {
 
@@ -188,6 +190,107 @@ scene::Texture day_front(const scene::Texture& t, bool far_off) {
     out.rgba = std::move(px);
     return out;
 }
+
+// Daylight for a course painted for the night. Its own light is that of the lamps that stood there, bright pools with the
+// dark between them, which no brightness turns into a day: it goes, all but a trace, and the surfaces are lit by where they
+// look and what stands over them. What is left of the paint is how bright each picture was meant to be.
+class Daylight {
+public:
+    Daylight(const scene::Model& m, size_t pictures) : typical_(pictures + 1, 0.0f) {
+        std::vector<std::vector<std::pair<float, float>>> seen(pictures + 1); // brightness, area
+        for (const scene::Mesh& me : m.meshes)
+            for (const scene::Primitive& p : me.primitives) {
+                if (p.flags & (scene::kDestAlphaAdd | scene::kAlphaOnly | scene::kAdditive)) continue;
+                const float one = p.flags & scene::kVertexColor2x ? 128.0f : 255.0f;
+                for (u32 i = p.first_index; i + 2 < p.first_index + p.index_count; i += 3) {
+                    float w[3][3], light = 0;
+                    for (u32 k = 0; k < 3; ++k) {
+                        const scene::Vertex& v = me.vertices[me.indices[i + k]];
+                        place(me, v.pos, w[k]);
+                        light += brightness(v.color, one) / 3;
+                    }
+                    float n[3];
+                    const float area = normal(w, n);
+                    if (!(area > 1e-4f)) continue;
+                    seen[slot(p.texture)].push_back({light, area});
+                    if (std::fabs(n[1]) > 0.35f) roof(w);
+                }
+            }
+        std::vector<std::pair<float, float>> all;
+        for (auto& s : seen) all.insert(all.end(), s.begin(), s.end());
+        const float whole = percentile(all);
+        for (size_t i = 0; i < seen.size(); ++i) // (a picture only ever seen in the dark: near the rest's)
+            typical_[i] = std::clamp(seen[i].empty() ? whole : percentile(seen[i]), 0.65f * whole, 1.5f * whole);
+    }
+    static void place(const scene::Mesh& me, const float p[3], float out[3]) {
+        for (size_t k = 0; k < 3; ++k) out[k] = me.transform[k] * p[0] + me.transform[4 + k] * p[1] + me.transform[8 + k] * p[2] + me.transform[12 + k];
+    }
+    // The light on a vertex of a picture's (`p`, `n`: in the world; `was`: its paint).
+    float at(int picture, const float p[3], const float n[3], float was) const {
+        const float usual = typical_[slot(picture)];
+        const float trace = 0.90f + 0.10f * std::min(was / std::max(usual, 0.02f), 1.5f);
+        const float len = std::sqrt(n[0] * n[0] + n[1] * n[1] + n[2] * n[2]);
+        float side = 1.0f;
+        if (len > 0.1f) side = 0.80f + 0.12f * n[1] / len + 0.20f * std::max(0.0f, (kSun[0] * n[0] + kSun[1] * n[1] + kSun[2] * n[2]) / len);
+        float q[3] = {p[0], p[1], p[2]};
+        if (len > 0.1f) // (from in front of a wall: what is over the road beside it, not its own roof)
+            for (int k = 0; k < 3; k += 2) q[k] += 3.0f * n[k] / len;
+        return usual * trace * side * (1 - 0.58f * covered(q));
+    }
+
+private:
+    static constexpr float kCell = 2.5f, kSun[3] = {0.46f, 0.76f, 0.46f};
+    size_t slot(int picture) const { return picture >= 0 && size_t(picture) + 1 < typical_.size() ? size_t(picture) : typical_.size() - 1; }
+    static float brightness(u32 c, float one) { return float((c & 0xFF) + ((c >> 8) & 0xFF) + ((c >> 16) & 0xFF)) / (3 * one); }
+    static float normal(const float w[3][3], float n[3]) {
+        const float a[3] = {w[1][0] - w[0][0], w[1][1] - w[0][1], w[1][2] - w[0][2]}, b[3] = {w[2][0] - w[0][0], w[2][1] - w[0][1], w[2][2] - w[0][2]};
+        n[0] = a[1] * b[2] - a[2] * b[1], n[1] = a[2] * b[0] - a[0] * b[2], n[2] = a[0] * b[1] - a[1] * b[0];
+        const float len = std::sqrt(n[0] * n[0] + n[1] * n[1] + n[2] * n[2]);
+        for (int k = 0; k < 3; ++k) n[k] /= std::max(len, 1e-9f);
+        return len / 2;
+    }
+    // The brightness that seven tenths of the area are below: that of its lit parts.
+    static float percentile(std::vector<std::pair<float, float>> v) {
+        if (v.empty()) return 0.5f;
+        std::sort(v.begin(), v.end());
+        float sum = 0, run = 0;
+        for (const auto& [l, a] : v) sum += a;
+        for (const auto& [l, a] : v)
+            if ((run += a) >= 0.7f * sum) return l;
+        return v.back().first;
+    }
+    static s64 key(int x, int z) { return s64(x) << 32 | u32(z); }
+    void roof(const float w[3][3]) {
+        const float lo_x = std::min({w[0][0], w[1][0], w[2][0]}), hi_x = std::max({w[0][0], w[1][0], w[2][0]});
+        const float lo_z = std::min({w[0][2], w[1][2], w[2][2]}), hi_z = std::max({w[0][2], w[1][2], w[2][2]});
+        if (hi_x - lo_x > 400 || hi_z - lo_z > 400) return; // (the ground far off)
+        const float d = (w[1][2] - w[2][2]) * (w[0][0] - w[2][0]) + (w[2][0] - w[1][0]) * (w[0][2] - w[2][2]);
+        if (std::fabs(d) < 1e-6f) return;
+        for (int z = int(std::floor(lo_z / kCell)); z <= int(std::floor(hi_z / kCell)); ++z)
+            for (int x = int(std::floor(lo_x / kCell)); x <= int(std::floor(hi_x / kCell)); ++x) {
+                const float px = (float(x) + 0.5f) * kCell, pz = (float(z) + 0.5f) * kCell;
+                const float s = ((w[1][2] - w[2][2]) * (px - w[2][0]) + (w[2][0] - w[1][0]) * (pz - w[2][2])) / d;
+                const float t = ((w[2][2] - w[0][2]) * (px - w[2][0]) + (w[0][0] - w[2][0]) * (pz - w[2][2])) / d;
+                if (s < 0 || t < 0 || s + t > 1) continue;
+                roofs_[key(x, z)].push_back(s * w[0][1] + t * w[1][1] + (1 - s - t) * w[2][1]);
+            }
+    }
+    // The share of the sky a bridge or a tunnel takes: 0 in the open, 1 well inside.
+    float covered(const float p[3]) const {
+        const int cx = int(std::floor(p[0] / kCell)), cz = int(std::floor(p[2] / kCell));
+        int n = 0;
+        for (int z = cz - 2; z <= cz + 2; ++z)
+            for (int x = cx - 2; x <= cx + 2; ++x) {
+                const auto it = roofs_.find(key(x, z));
+                if (it == roofs_.end()) continue;
+                n += std::any_of(it->second.begin(), it->second.end(), [&](float y) { return y > p[1] + 2.2f && y < p[1] + 14.0f; });
+            }
+        const float f = float(n) / 25;
+        return f * f * (3 - 2 * f);
+    }
+    std::vector<float> typical_; // by picture, the last one for none
+    std::unordered_map<s64, std::vector<float>> roofs_;
+};
 
 // Splits the long edges near a lamp, by the edge alone, so that the faces at both its sides stay joined.
 void refine(scene::Mesh& m, const Light& light, float kLong) {
@@ -408,6 +511,8 @@ void apply_night(scene::Model& m, const NightLook& look, const std::vector<Night
     for (size_t i = 0; i < old; ++i)
         if (const auto it = look.rules.find(picture_key(m.textures[i])); it != look.rules.end()) rule[i] = &it->second;
     constexpr int kFronts = 3;
+    std::optional<Daylight> daylight;
+    if (std::max({look.ambient[0], look.ambient[1], look.ambient[2]}) > 1.0f) daylight.emplace(m, old);
     std::map<std::pair<int, int>, int> fronts; // (a front's picture, which) -> its night picture
     // (`from`: for a mesh that keeps its vertices, which one each of the new ones was.)
     const auto relight = [&](scene::Mesh& me, bool keep, std::vector<u32>* from, float cut) {
@@ -444,7 +549,8 @@ void apply_night(scene::Model& m, const NightLook& look, const std::vector<Night
                 if (panes) kind = 1 + Rule::Windows; // (lit the same way)
             }
             // (Daylight over a night course: brighter than its pictures alone can be.)
-            const bool lifted = kind == 0 && !mask && !sheen && std::max({look.ambient[0], look.ambient[1], look.ambient[2]}) > 1.0f;
+            const bool lifted = kind == 0 && !mask && !sheen && daylight;
+            const bool glows = p.flags & scene::kAdditive; // (a pool of lamp light laid over the ground: faint by day)
             if (lifted) p.flags |= scene::kVertexColor2x;
             // (A brightness of its own: part of the key.)
             const int key = kind * 4096 + (r ? int(std::lround((r->a + 4) * 100)) : 0) + (twice ? 2048 * 4096 : 0) + (mask ? 4096 * 4096 : 0);
@@ -460,6 +566,14 @@ void apply_night(scene::Model& m, const NightLook& look, const std::vector<Night
                     if (mask) {
                     } else if (kind == 0 || kind == 1 + Rule::Glass) {
                         const std::array<float, 3> l = light.lamps(v.pos);
+                        if (lifted && !glows) {
+                            float at[3], n[3];
+                            Daylight::place(me, v.pos, at);
+                            for (size_t k = 0; k < 3; ++k) n[k] = me.transform[k] * v.normal[0] + me.transform[4 + k] * v.normal[1] + me.transform[8 + k] * v.normal[2];
+                            const float day = daylight->at(p.texture, at, n, (c[0] + c[1] + c[2]) / 3);
+                            c[0] = c[1] = c[2] = day;
+                        } else if (lifted)
+                            for (int k = 0; k < 3; ++k) c[k] *= 0.1f;
                         // (The day's shade evened out: its sun is gone.)
                         const float mean = (c[0] + c[1] + c[2]) / 3;
                         for (int k = 0; k < 3; ++k) c[k] = (0.6f * c[k] + 0.4f * mean) * (look.ambient[size_t(k)] + l[size_t(k)]);

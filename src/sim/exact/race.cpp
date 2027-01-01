@@ -1,6 +1,7 @@
 // A whole race in GT3's arithmetic; see race.h.
 
 #include "sim/exact/race.h"
+#include "base/threads.h"
 #include "base/ee_math.h"
 
 #include "formats/course/course_file.h"
@@ -392,7 +393,7 @@ void ExactRace::collide(size_t first) {
     }
     static thread_local cx::Trace trace;
     trace.clear();
-    if (first == 0 && all_bodies(kind_)) cx::step_all(bodies_, &trace);
+    if (first == 0 && all_bodies(kind_)) cx::step_all(bodies_, &trace, 2, race_.shared);
     else
         for (size_t i = first; i < n; ++i) cx::step_walls(bodies_, int(i), &trace);
     for (size_t i = 0; i < n; ++i) {
@@ -795,7 +796,7 @@ void ExactRace::run(std::span<const PadFrame> pads, int mode) {
             k.ai.course_category = category_;
             k.ai.start_speed = cfg_[0];
             if (free_stuck_) k.ai.back_away = back_away(cars_[i], flow_.clock > 9000); // (3 s)
-            if (field_traffic_) k.ai.field_traffic = true, k.ai.room = ai_room(cars_, i, ai());
+            k.ai.field_traffic = field_traffic_;
             k.mark_flagged = pits;
             k.box_heading = pit_box_heading(ai(), c.pit_box);
             // 0x1E0668 reads the switch only with +0x70 clear; NTSC-J's (0x1DE040) reads only the switch
@@ -803,6 +804,10 @@ void ExactRace::run(std::span<const PadFrame> pads, int mode) {
             else k.x70 = x70_, k.ghost_switch = x70_ ? 0 : ghost_switch_;
             k.pit = {pits, pmode, flow_byte_};
             k.posed = posed_[i] != 0;
+        }
+        if (field_traffic_) {
+            const AiCourse& lines = ai();
+            frame_parallel_if(race_.shared, n, [&](size_t i) { in[i].ai.room = ai_room(cars_, i, lines); });
         }
         const std::span<const CarInputs> ins(in.data() + first, n - first);
         const std::span<Car> run_cars = std::span<Car>(cars_).subspan(first);

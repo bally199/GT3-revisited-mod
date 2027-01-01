@@ -201,13 +201,19 @@ void Hud::load(const Vfs& vfs, SDL_Renderer* r, const std::string& language) {
                         }
                         Image& dst = k < 4 ? tire_body_[size_t(k)] : tire_outline_;
                         dst = {make_texture(r, img.width, img.height, px), float(img.width), float(img.height)};
+                        sharpen(dst, img.width, img.height, px);
                     }
                 }
                 // Laid out at the disc picture's size; a texture pack's picture (not for the coded
                 // tyre gauge) only draws it sharper.
                 const float w = float(img.width), h = float(img.height);
-                if (imgs.entries[i].name != "tire_gage") texture_pack::replace_decoded(imgs.set(*data, i), 0, img);
-                if (SDL_Texture* t = make_hd_texture(r, img.width, img.height, img.rgba, &hd)) images_[imgs.entries[i].name] = {t, w, h};
+                if (imgs.entries[i].name != "tire_gage" && texture_pack::replace_decoded(imgs.set(*data, i), 0, img)) ++hd;
+                const int before = hd;
+                const bool disc = float(img.width) == w && float(img.height) == h;
+                if (SDL_Texture* t = make_hd_texture(r, img.width, img.height, img.rgba, &hd)) {
+                    Image& im = images_[imgs.entries[i].name] = {t, w, h};
+                    if (disc && hd == before) sharpen(im, img.width, img.height, img.rgba);
+                }
             }
         } catch (const std::exception& e) {
             LOG_WARN("HUD: %s", e.what());
@@ -267,7 +273,32 @@ void Hud::set_course_map(SDL_Renderer* r, ByteSpan g) {
     map_ox_ = m.ox, map_oz_ = m.oz, map_scale_ = m.scale, map_rot_ = m.rot;
     map_.w = float(m.w);
     map_.h = float(m.h);
-    map_.tex = make_hd_texture(r, m.w, m.h, m.rgba);
+    int hd = 0;
+    map_.tex = make_hd_texture(r, m.w, m.h, m.rgba, &hd);
+    std::erase_if(sharper_, [&](const auto& s) { return s.first == &map_; }); // (the last course's)
+    if (!hd && map_.tex) sharpen(map_, m.w, m.h, m.rgba);
+}
+
+void Hud::sharpen(Image& im, u32 w, u32 h, const std::vector<u32>& rgba) {
+    if (std::shared_ptr<const SharpPicture> p = sharp_art_soon(rgba, w, h)) sharper_.push_back({&im, std::move(p)});
+}
+
+// A few a frame: a picture at 4K is some megabytes to hand over.
+void Hud::take_sharper(SDL_Renderer* r) {
+    int most = 2;
+    for (size_t i = 0; i < sharper_.size() && most > 0;) {
+        auto& [im, p] = sharper_[i];
+        if (!p->ready.load(std::memory_order_acquire)) {
+            ++i;
+            continue;
+        }
+        if (SDL_Texture* t = make_texture(r, p->width, p->height, p->rgba)) {
+            if (im->tex) SDL_DestroyTexture(im->tex);
+            im->tex = t;
+        }
+        sharper_.erase(sharper_.begin() + std::ptrdiff_t(i));
+        --most;
+    }
 }
 
 const Hud::Image* Hud::image(const std::string& name) const {
@@ -861,6 +892,7 @@ void Hud::draw_rank(SDL_Renderer* r, const HudData& d, int view) {
 }
 
 void Hud::draw(SDL_Renderer* r, const HudData& d, const SDL_FRect* viewport) {
+    take_sharper(r);
     g_vp = viewport ? *viewport : screen_;
     g_43 = d.four_three;
     ++blink_;

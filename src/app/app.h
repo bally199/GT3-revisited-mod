@@ -59,6 +59,7 @@ public:
     virtual void on_event(App&, const SDL_Event&) {}
     // Screens that consume raw input (rebinding) disable menu navigation.
     virtual bool wants_menu_input() const { return true; }
+    virtual bool uses_photo_keys() const { return false; }
     // Menu input from any device (InputManager::any_device_pad) instead of player 1's pad alone:
     // our Settings, so a preset or bindings that leave player 1's controller dead can be undone
     // with any controller or the keyboard.
@@ -226,6 +227,8 @@ public:
     // the screen's resolution (menu::MenuCanvas); off: in the game's 640 x 448 page. Phones and
     // tablets keep models with depth of field in the page either way.
     bool sharp_menu_models() const;
+    // [video] sharp_hud = on | off (default on): the HUD's and the fonts' art enlarged for the display.
+    bool sharp_hud() const;
     // The size in pixels of the menus' page on the screen, for the models; 0 x 0 when they stay
     // in the page.
     SDL_Point menu_model_size() const;
