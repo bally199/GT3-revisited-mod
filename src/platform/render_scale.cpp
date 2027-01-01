@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <charconv>
 #include <cmath>
+#include <cstdlib>
 #include <string>
 
 namespace gt3r::platform {
@@ -59,6 +60,8 @@ int default_msaa(bool mobile) {
 }
 
 bool lean_defaults() {
+    static const bool asked = std::getenv("GT3R_LEAN") != nullptr; // (to see on a PC what a console or phone draws)
+    if (asked) return true;
 #if GT3R_SWITCH
     return true; // (a Tegra X1: a phone's chip of 2015)
 #else
